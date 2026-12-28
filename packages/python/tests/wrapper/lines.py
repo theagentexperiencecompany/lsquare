@@ -38,6 +38,10 @@ LINE: str | None = (
 #: The official SDK's major version underneath.
 MAJOR = 2 if LINE in ("mcp2", "fastmcp4") else 1
 FAST = LINE in ("fastmcp3", "fastmcp4")
+#: mcp 2.4.0 or later, and its own high-level server.
+MCP_2_4 = LINE == "mcp2" and tuple(int(part) for part in str(MCP).split(".")[:2]) >= (2, 4)
+#: A tool's refusal of its arguments quotes them. MCPServer's doesn't since 2.4.0.
+QUOTES_ARGUMENTS = not MCP_2_4
 
 needs_line = pytest.mark.skipif(LINE is None, reason="no MCP SDK installed")
 

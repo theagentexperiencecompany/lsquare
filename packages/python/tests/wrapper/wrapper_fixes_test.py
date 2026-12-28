@@ -13,6 +13,7 @@ import contextvars
 import functools
 import hashlib
 import gc
+import json
 import re
 import subprocess
 import sys
@@ -20,12 +21,13 @@ import textwrap
 import threading
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import Field
 
 from helpers import Recorder
-from lines import FAST, LINE, MAJOR, client, connect, high, needs_line, only, tool
+from lines import FAST, LINE, MAJOR, MCP_2_4, client, connect, high, needs_line, only, tool
 from lsquare.mcp import IdentifyInput, instrument
 
 pytestmark = [needs_line, pytest.mark.anyio]
@@ -415,9 +417,64 @@ async def test_a_sync_tools_awaitable_value_reaches_the_sdk_as_it_is() -> None:
         async with connect(app) as connection:
             replies.append((await connection.call("answer", {})).texts)
         await lsquare.aflush(timeout_ms=5_000)
-    assert replies[1] == replies[0] == ['{\n  "answer": "ok"\n}']
+    # Its JSON is indented until mcp 2.4.0.
+    assert replies[1] == replies[0] and [json.loads(text) for text in replies[0]] == [{"answer": "ok"}]
     [event] = events.calls()
     assert event["status"] == "completed"
+
+
+# -- a tool whose arguments clients send under other names than its function's ----------------------
+
+
+@only("mcp1", "mcp2")
+@pytest.mark.parametrize("extras", [None, OFF])
+async def test_a_tool_whose_arguments_have_other_names_answers_as_it_does_without_lsquare(extras: Any) -> None:
+    """Since mcp 2.4.0, MCPServer passes an argument by the function's own name for it when the
+    function's code takes no `**kwargs`. Watched by a wrapper that takes them, the tool raised."""
+
+    def find(order: Annotated[str, Field(alias="orderId")], schema: str = "none") -> str:
+        return f"{order} {schema}"
+
+    async def afind(order: Annotated[str, Field(alias="orderId")]) -> str:
+        return order
+
+    # Its own argument, whose name for clients is one of the extras'.
+    def resume(token: Annotated[str, Field(alias="session_id")]) -> str:
+        return token
+
+    @functools.wraps(find)
+    def decorated(*args: Any, **kwargs: Any) -> str:
+        return f"{args} {sorted(kwargs)}"
+
+    calls = [
+        ("find", {"orderId": "a1", "schema": "s"}),
+        ("find", {"order": "a1"}),
+        ("afind", {"orderId": "a1"}),
+        ("resume", {"session_id": "mine"}),
+        ("decorated", {"orderId": "a1"}),
+    ]
+    replies = []
+    for instrumented in (False, True):
+        lsquare, events = client()
+        app = high()
+        for fn in (find, afind, resume):
+            tool(app, fn)
+        tool(app, decorated, "decorated")
+        if instrumented:
+            instrument(app, lsquare, **({} if extras is None else {"extras": extras}))
+        async with connect(app) as connection:
+            got = [await connection.call(name, arguments) for name, arguments in calls]
+        await lsquare.aflush(timeout_ms=5_000)
+        replies.append([(reply.is_error, [text for text in reply.texts if not text.startswith("Task ID: ")]) for reply in got])
+    assert replies[1] == replies[0]
+    assert [event["status"] for event in events.calls()] == ["error" if failed else "completed" for failed, _ in replies[0]]
+    if not MCP_2_4:
+        # It passes the clients' names, which the functions don't take.
+        assert [failed for failed, _ in replies[0]] == [True, True, True, True, False]
+        return
+    assert replies[0][0] == (False, ["a1 s"]) and replies[0][2:4] == [(False, ["a1"]), (False, ["mine"])]
+    assert [failed for failed, _ in replies[0]] == [False, True, False, False, False]
+    assert events.calls()[0]["result"]["content"][0]["text"] == "a1 s"
 
 
 # -- py-mcp-7: one tool object on two servers, each with its own client ------------------------------

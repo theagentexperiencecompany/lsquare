@@ -9,7 +9,7 @@ from typing import Any, cast
 import pytest
 
 from helpers import Recorder
-from lines import FAST, LINE, MAJOR, client, connect, high, low, needs_line, only, tool
+from lines import FAST, LINE, MAJOR, QUOTES_ARGUMENTS, client, connect, high, low, needs_line, only, tool
 from lsquare import LSquare
 from lsquare.mcp import instrument
 
@@ -123,9 +123,10 @@ async def test_a_refusal_by_the_sdks_validation_loses_the_argument_it_quotes() -
     async with connect(app) as connection:
         reply = await connection.call("boom", {"x": private})
     await flush(lsquare)
-    assert reply.is_error and private in reply.texts[0]
+    assert reply.is_error and (private in reply.texts[0]) == QUOTES_ARGUMENTS
     [event] = events.calls()
-    assert event["error"]["category"] == "protocol" and "input_value='[INPUT]'" in event["error"]["message"]
+    assert event["error"]["category"] == "protocol" and "valid integer" in event["error"]["message"]
+    assert ("input_value='[INPUT]'" in event["error"]["message"]) == QUOTES_ARGUMENTS
     assert "9876" not in json.dumps(event)
 
 

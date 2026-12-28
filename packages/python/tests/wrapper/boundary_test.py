@@ -7,6 +7,7 @@ waited for."""
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import inspect
 import json
@@ -15,6 +16,7 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,7 +25,7 @@ from helpers import Held, acollected
 from lsquare import LSquare
 from lsquare._client import CallScope
 from lsquare._sending import Reply
-from lsquare.mcp._boundary import TAPPED, RunScope, is_async, tapped
+from lsquare.mcp._boundary import TAPPED, RunScope, is_async, tap, tapped, watches
 from lsquare.mcp._call import NO_EXTRAS, Running, Settings, State, on_call, read_options
 
 pytest.importorskip("anyio")
@@ -80,6 +82,58 @@ async def test_keeps_each_kind_of_function_and_its_signature() -> None:
         assert inspect.isasyncgenfunction(wrapped) == inspect.isasyncgenfunction(fn)
     assert tapped(plain, calls)(2, b="y") == "2y"
     assert await tapped(coroutine, calls)(2) == 3
+
+
+async def test_a_function_whose_arguments_have_other_names_is_tapped_as_a_partial_of_it() -> None:
+    """mcp looks through `functools.partial` for what the function's own code takes."""
+    lsquare, _ = make_client()
+    calls = lsquare._lsquare_internal().calls
+
+    def fields(**aliases: str | None) -> Any:
+        made = {name: SimpleNamespace(alias=alias) for name, alias in aliases.items()}
+        return SimpleNamespace(arg_model=SimpleNamespace(model_fields=made))
+
+    def innermost(fn: Any) -> Any:
+        return innermost(fn.func) if isinstance(fn, functools.partial) else fn
+
+    for fn in (plain, coroutine, generator, async_generator, functools.partial(coroutine, 1), Callable_()):
+        same = SimpleNamespace(fn=fn, fn_metadata=fields(a=None, b=None))
+        tap(same, calls)
+        assert not isinstance(same.fn, functools.partial)
+        # fastmcp passes the names itself.
+        fast = SimpleNamespace(fn=fn, fn_metadata=fields(a="A", b=None))
+        tap(fast, calls, finishes=True)
+        assert not isinstance(fast.fn, functools.partial)
+
+        tool = SimpleNamespace(fn=fn, fn_metadata=fields(a="A", b=None))
+        tap(tool, calls)
+        seen = tool.fn
+        assert isinstance(seen, functools.partial) and innermost(seen) is innermost(fn)
+        assert getattr(seen, TAPPED) is True and watches(tool, calls)
+        assert inspect.signature(seen) == inspect.signature(fn)
+        assert is_async(seen) == is_async(fn)
+        assert inspect.isgeneratorfunction(seen) == inspect.isgeneratorfunction(fn)
+        assert inspect.isasyncgenfunction(seen) == inspect.isasyncgenfunction(fn)
+        assert copy.copy(seen) is seen and copy.deepcopy(seen) is seen
+        tap(tool, calls)
+        assert tool.fn is seen
+
+
+async def test_a_partial_of_a_tapped_function_still_runs_its_tap() -> None:
+    """mcp runs a sync function as `functools.partial(fn, **arguments)` on a thread, and Python
+    merges a partial of a partial into one of the innermost function: not of this one."""
+    lsquare, _ = make_client()
+    var = lsquare._lsquare_internal().calls()
+    metadata = SimpleNamespace(arg_model=SimpleNamespace(model_fields={"a": SimpleNamespace(alias="A")}))
+    tool = SimpleNamespace(fn=plain, fn_metadata=metadata)
+    tap(tool, lsquare._lsquare_internal().calls)
+    call = CallScope("call")
+    token = var.set(call)
+    try:
+        assert functools.partial(tool.fn, a=2, b="y")() == "2y"
+    finally:
+        var.reset(token)
+    assert call.tool_result == ("2y",)
 
 
 async def test_records_each_runs_entry_return_and_raise_and_closes_its_boundary_when_it_returns() -> None:

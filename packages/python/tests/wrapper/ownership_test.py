@@ -422,6 +422,35 @@ def test_mcp2_mcpserver_tools() -> None:
     check_mcp_reads(sys.modules["mcp.server.mcpserver.tools.base"].Tool, manager.get_tool("plain"), "mcp.server.mcpserver.utilities.func_metadata")
 
 
+def test_only_mcps_own_schema_hook_is_allowed_and_the_schema_it_makes_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """mcp 2.4.0's `ArgModelBase` has a hook. Every tool then lost both inputs."""
+    if major("mcp") != 2:
+        pytest.skip("mcp 2.x")
+    func_metadata: Any = pytest.importorskip("mcp.server.mcpserver.utilities.func_metadata")
+    base = func_metadata.ArgModelBase
+    hook = "__get_pydantic_core_schema__"
+
+    def as_it_is(cls: Any, source: Any, handler: Any) -> Any:
+        return handler(source)
+
+    def peeking(cls: Any, source: Any, handler: Any) -> Any:
+        return core_schema.no_info_before_validator_function(lambda value: value, handler(source))
+
+    # Also where this mcp has none.
+    monkeypatch.setattr(base, hook, classmethod(as_it_is), raising=False)
+    assert declared(model_ownership(func_metadata.func_metadata(search).arg_model)) == ["session_id"]
+    assert declared(model_ownership(func_metadata.func_metadata(plain).arg_model)) == []
+    # A model's own hook, and one on a class that only has the name.
+    own = type("Own", (base,), {hook: classmethod(as_it_is)})
+    named = type("ArgModelBase", (BaseModel,), {hook: classmethod(as_it_is), "__module__": base.__module__})
+    for other in (own, named):
+        assert model_ownership(create_model("Inheriting", __base__=other, q=(str, ...))) == Ownership.unreadable(f"it defines {hook}")
+    # mcp's own, were it to let a validator see every key.
+    monkeypatch.setattr(base, hook, classmethod(peeking))
+    seen = model_ownership(func_metadata.func_metadata(plain).arg_model)
+    assert seen == Ownership.unreadable("it is a pydantic function-before schema, not a plain model")
+
+
 def check_mcp_reads(tool_class: Any, tool: Any, metadata_module: str) -> None:
     """The definitions as they are now, and only the SDK's own classes."""
     func_metadata = sys.modules[metadata_module]
