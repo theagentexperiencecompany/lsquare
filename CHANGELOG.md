@@ -1,9 +1,9 @@
 # Changes
 
 What each release changes, newest first: `lsquare` on npm, `lsquare` on PyPI, and `@lsquare/node`,
-the 0.1 SDK, on npm.
+the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Rust's 0.2.0-beta.7.
 
-## Unreleased
+## `lsquare` 0.2.5 on npm, 0.2.0b11 on PyPI, 0.1.0-beta.2 for Go, 0.2.0-beta.7 on crates.io
 
 ### Why a call failed, without its inputs and results
 

@@ -38,7 +38,7 @@ folder.
    The second is for a new project: a server on `rmcp` 3.11 or 3.12 already keeps the
    requirement it has. `lsquare` is a beta: its only version on crates.io is a pre-release, which
    `cargo add` picks while there is no stable one. A requirement written by hand needs the version in full, as
-   `cargo add` writes it (`lsquare = "0.2.0-beta.6"`): one such as `"0.2"` doesn't match a
+   `cargo add` writes it (`lsquare = "0.2.0-beta.7"`): one such as `"0.2"` doesn't match a
    pre-release.
 
 2. **Instrument the server:**
