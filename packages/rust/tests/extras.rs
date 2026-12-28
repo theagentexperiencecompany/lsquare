@@ -1586,6 +1586,28 @@ impl Strict {
 impl ServerHandler for Strict {}
 
 #[tokio::test]
+async fn a_failures_text_is_blanked_of_the_arguments_and_not_of_the_extras_inputs() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let options = InstrumentOptions::new().inputs(false).errors(true);
+    let mcp = modern(instrument(Strict, &lsquare, options)).await;
+    // rmcp's own words, which quote the argument.
+    let sent = json!({ "word": 81723, "intent": "expected" });
+    let refused = call(&mcp, "look_up", sent).await.unwrap();
+    assert_eq!(
+        texts(&refused),
+        ["failed to deserialize parameters: invalid type: integer `81723`, expected a string"]
+    );
+    settled(&lsquare).await;
+    let event = &ingestion.events()[0];
+    assert_eq!(
+        event["error"]["message"],
+        "failed to deserialize parameters: invalid type: integer `[INPUT]`, expected a string"
+    );
+    assert_eq!(event["intent"], "expected");
+}
+
+#[tokio::test]
 async fn a_server_made_with_rmcps_macros_gets_the_inputs() {
     let ingestion = Ingestion::accepting().await;
     let (lsquare, seen) = client(&ingestion, |options| options);

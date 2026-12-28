@@ -142,9 +142,11 @@ run unrecorded, which is reported once.
 The tool runs unchanged, and its reply or error goes back as it came, but for what
 [the extras](#what-the-defaults-change-in-your-server) do. Before the tool, the wrapper
 reads the call (its tool, the calling app, the protocol version), copies its arguments when they
-are recorded (up to 256 KB; larger ones are read as the tool returns), copies them all for
-`Identify` when you set one, and asks your `Inputs`, `Results`, `Descriptions` and `Instructions`
-functions, which must answer at once. As the tool returns, it reads how the call ended and notes what the result holds. The event
+are recorded (up to 256 KB; larger ones are read as the tool returns), or when
+[`Errors`](#why-a-call-failed-with-inputs-or-results-off) may have to take them out of a failure's
+text (larger ones are read then), copies them all for `Identify` when you set one, and asks your
+`Inputs`, `Results`, `Errors`, `Descriptions` and `Instructions` functions, which must answer at
+once. As the tool returns, it reads how the call ended and notes what the result holds. The event
 is built from there, in a goroutine of its own, so the reply doesn't wait for `Identify`, redaction
 or the network, unless it is asked to ([inside a tool](#inside-a-tool)). A call the SDK refuses before the middleware, such as one whose JSON it can't
 read, makes no event.
@@ -201,7 +203,8 @@ asks your server for its tools. [The extras](#the-extras) says exactly what each
 | `Identify` | | `func(ctx, call) (*Identity, error)`: who the call is for ([below](#who-the-call-is-for)) |
 | `Inputs` | every tool | `lsquaremcp.Off` for none, or your own `func(toolName string) bool` |
 | `Results` | every tool | The same |
-| `Descriptions` | every tool | The same |
+| `Errors` | the tools with both `Inputs` and `Results` on | A failed call's message: `lsquaremcp.On`, `lsquaremcp.Off`, or your own function ([below](#why-a-call-failed-with-inputs-or-results-off)) |
+| `Descriptions` | every tool | As `Inputs` |
 | `Instructions` | every tool | `lsquaremcp.Off` leaves the server's instructions out of its calls' events; a function of your own chooses per tool, as for the others ([below](#server-instructions)) |
 | `Tools` | | The tools you registered, for their descriptions ([below](#tool-descriptions)) |
 | `ServerInfo` | | What you gave `mcp.NewServer`, for the event's `server`. Without it, the server's name is learned from the first `initialize` it answers, which a client on protocol 2026-07-28 never sends |
@@ -224,9 +227,34 @@ arguments it refuses, and the two can't be told apart from the middleware, so bo
 `tool_error` here, where the TypeScript SDK says `thrown` and `protocol`.
 
 A failed call's text, in `error.message` and in its result, can quote what the tool was sent and
-what it would have returned, so it's recorded only with both `Inputs` and `Results` on. The event
-still says how the call failed: `category`, `type` and `code`. A cancelled call's message is the
-SDK's own sentence, which quotes nothing, so it is there whatever `Inputs` and `Results` say.
+what it would have returned, so it's recorded only with both `Inputs` and `Results` on. Without it,
+the event still says how the call failed, by its `category` and the `code` or `type` the table
+gives (a result marked as an error has only its `category`), but not why.
+[`Errors: lsquaremcp.On`](#why-a-call-failed-with-inputs-or-results-off) keeps the message. A
+cancelled call's message is the SDK's own sentence, which quotes nothing, so it is there whatever
+the options say.
+
+### Why a call failed, with inputs or results off
+
+```go
+lsquaremcp.Instrument(server, client, &lsquaremcp.Options{
+	Inputs: lsquaremcp.Off, Results: lsquaremcp.Off, Errors: lsquaremcp.On,
+})
+```
+
+`Errors: lsquaremcp.On` records `error.message` whatever `Inputs` and `Results` say, or for chosen
+tools with a function. Where a tool's inputs aren't recorded, `[INPUT]` replaces what the message
+quotes of what the call was sent: `No customer called Acme Ltd` is sent as
+`No customer called [INPUT]`. The usual redaction then runs on the rest. `lsquaremcp.Off` never
+records the message, nor a result marked as an error, even with both on.
+
+Turn it on only for tools whose messages you'd be happy to send. A message is your tool's own text,
+so it can still hold your customers' data, such as a name it looked up, and the replacing can't
+catch everything: not a value your tool wrote another way first, nor under 12 characters of a longer
+one. There is no message when the arguments aren't valid JSON, or hold more than 5,000 values or
+100,000 characters of text and numbers.
+[The exact rule](https://github.com/theagentexperiencecompany/lsquare/blob/main/packages/contract/REDACTION.md#a-failed-calls-text)
+says what is replaced.
 
 ### Who the call is for
 

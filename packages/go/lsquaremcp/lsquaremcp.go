@@ -21,7 +21,8 @@
 // intent, which never reach its handler, and its result may end with a line giving the agent a
 // task ID. Before the tool, the wrapper reads the
 // call (its tool, the calling app, the protocol version), copies its arguments when they are
-// recorded, and asks the Choice functions; as the tool returns, it reads how the call ended and
+// recorded or may have to be taken out of a failure's text (see Options.Errors), and asks the
+// Choice functions; as the tool returns, it reads how the call ended and
 // notes what the result holds, without waiting on anything; the event is built from there, in a
 // goroutine of its own, which may end before or after the reply reaches the client. Whatever
 // fails in recording only drops the event.
@@ -101,9 +102,26 @@ type Options struct {
 	// Inputs says which tools' arguments are recorded: nil, every tool's.
 	Inputs Choice
 	// Results says which tools' results are recorded: nil, every tool's. Strings are cut at 4,000
-	// characters, and files are only their size. A failed call's result and error message are
-	// recorded only when both its inputs and its results are, since an error can quote either.
+	// characters, and files are only their size. A failed call's result is recorded only when both
+	// its inputs and its results are, since an error can quote either, and Errors doesn't turn it
+	// off.
 	Results Choice
+	// Errors says which tools' failures are recorded with their text, the event's error.message.
+	// Nil is different here: not every tool's, but those whose inputs and results are both
+	// recorded, since the text can quote either.
+	//
+	// On, or a function that answers true, records it whatever Inputs and Results say, and it
+	// alone: the result of a failed call still needs both. Where the inputs aren't recorded,
+	// [INPUT] replaces what the text quotes of the call's arguments, before BeforeSend gets it,
+	// and there is no text when that can't be told: the arguments aren't valid JSON, or hold more
+	// than 5,000 values or 100,000 characters of strings and numbers. It can't catch everything:
+	// not an argument the tool changed before quoting it, and not what the text says of the
+	// customer's own data, such as a name the tool looked up.
+	//
+	// Off, or a function that answers false, records neither the text nor the failed call's
+	// result, even with Inputs and Results both on. A cancelled call's message is the wrapper's
+	// own sentence, which quotes nothing: it is always there.
+	Errors Choice
 	// Descriptions says which tools' descriptions are recorded with their calls, cut at 1,000
 	// characters: nil, every tool's.
 	Descriptions Choice
@@ -143,9 +161,13 @@ type Options struct {
 }
 
 // Choice says which tools something is recorded for: a function that is asked once per call,
-// before the tool runs, so it must answer at once (the call waits for it). Nil records it for
-// every tool, Off for none. If it panics, it isn't recorded for that call.
+// before the tool runs, so it must answer at once (the call waits for it). On records it for
+// every tool, Off for none. Nil is On, but for Options.Errors, where it leaves the choice to
+// Inputs and Results. If it panics, it isn't recorded for that call.
 type Choice func(toolName string) bool
+
+// On is the Choice that records it for every tool.
+func On(toolName string) bool { return true }
 
 // Off is the Choice that records it for no tool.
 func Off(toolName string) bool { return false }
@@ -504,6 +526,10 @@ type running struct {
 	copied  bool
 	inputs  bool
 	results bool
+	// The text of its failure is recorded: whole, or, without the inputs, less what it quotes of
+	// given, what the call was sent.
+	errors bool
+	given  *core.Sent
 	// The tool's description as agents were listed it when the call arrived.
 	description string
 	// The server's instructions as it gave them to clients when the call arrived.
@@ -1021,6 +1047,16 @@ func (w *instrumented) start(ctx context.Context, typed *mcp.CallToolRequest, no
 	if !w.extras.DisableSessions {
 		call.connection = grouped
 	}
+	call.errors = call.inputs && call.results
+	if w.options.Errors != nil {
+		call.errors = w.choose(w.options.Errors, "Errors", toolName)
+	}
+	if call.errors && !call.inputs {
+		// Now: the tool may change the bytes it is given. With nothing to tell what a text quotes
+		// by, there is none.
+		call.given = core.KeepSent(took.arguments)
+		call.errors = call.given != nil
+	}
 	if w.choose(w.options.Descriptions, "Descriptions", toolName) {
 		call.description = w.description(toolName)
 	}
@@ -1197,6 +1233,8 @@ type outcome struct {
 	round   string
 	// How long the error's text is: held until the event is built.
 	text int
+	// The error's message is a text that can quote the call, not the wrapper's own sentence.
+	quotes bool
 	// Whether the result is recorded.
 	recorded bool
 	result   *snapshot
@@ -1217,10 +1255,14 @@ func (w *instrumented) finish(call *running, result mcp.Result, err error, panic
 	w.settle(call)
 	typed, _ := result.(*mcp.CallToolResult)
 	how := w.outcomeOf(call, typed, err, panicked)
+	if !how.quotes {
+		// No text to take it out of.
+		call.given = nil
+	}
 	// Room is taken before anything of the call is kept, and tracked before the reply: a Flush
 	// right after it waits for this call's event.
 	// The captured turn as the event will hold it, already shaped.
-	held := int64(len(call.arguments)) + int64(len(call.intent)) + int64(how.text) + int64(call.agent.Bytes())
+	held := int64(len(call.arguments)) + int64(len(call.intent)) + int64(how.text) + int64(call.given.Size()) + int64(call.agent.Bytes())
 	var plan resultPlan
 	if how.recorded {
 		plan = planResult(typed)
@@ -1253,10 +1295,6 @@ func (w *instrumented) finish(call *running, result mcp.Result, err error, panic
 	}()
 }
 
-// errorText reports whether a failed call's text is recorded. It can quote what the tool would
-// have returned, and what it was sent: a validator's message does.
-func errorText(call *running) bool { return call.results && call.inputs }
-
 // What a Go type's name looks like. An unnamed type's, such as a struct written in place, holds
 // its fields and their tags, which are the app's.
 var typeName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]{0,127}$`)
@@ -1282,7 +1320,8 @@ func errorType(err error) (string, bool) {
 // tool's own error and of arguments it refused, so the two can't be told apart here.
 //
 // The error is read as the MCP SDK reads it to write its reply: a JSON-RPC error by its fields,
-// any other by errors.As and, when its text is recorded, one call of Error.
+// any other by errors.As and, when its text is recorded, one call of Error. The text can quote what
+// the tool would have returned, and what it was sent: a validator's message does.
 func (w *instrumented) outcomeOf(call *running, result *mcp.CallToolResult, err error, panicked bool) outcome {
 	how := outcome{status: "completed"}
 	fail := func(category string) *jsonv.Object {
@@ -1307,10 +1346,10 @@ func (w *instrumented) outcomeOf(call *running, result *mcp.CallToolResult, err 
 	}
 	if err != nil {
 		message := func(text string) {
-			if errorText(call) {
+			if call.errors {
 				// As it is, until the call is admitted: see build.
 				how.failure.Set("message", text)
-				how.text = textSize(text)
+				how.text, how.quotes = textSize(text), true
 			}
 		}
 		if wire, plain := err.(*jsonrpc.Error); plain {
@@ -1327,7 +1366,7 @@ func (w *instrumented) outcomeOf(call *running, result *mcp.CallToolResult, err 
 		var wrapped *jsonrpc.Error
 		if errors.As(err, &wrapped) && wrapped != nil {
 			fail("protocol")
-			if errorText(call) {
+			if call.errors {
 				// As the client gets it: the whole error's text, with the wrapped error's code.
 				message(err.Error())
 			}
@@ -1335,7 +1374,7 @@ func (w *instrumented) outcomeOf(call *running, result *mcp.CallToolResult, err 
 			return how
 		}
 		fail("thrown")
-		if errorText(call) {
+		if call.errors {
 			message(err.Error())
 		}
 		if name, ok := errorType(err); ok {
@@ -1354,13 +1393,15 @@ func (w *instrumented) outcomeOf(call *running, result *mcp.CallToolResult, err 
 			category = "protocol"
 		}
 		failure := fail(category)
-		how.recorded = errorText(call)
-		if how.recorded {
+		// It has the text too, and more: only with the inputs and the results both on besides.
+		how.recorded = call.errors && call.inputs && call.results
+		if call.errors {
 			if text, index, ok := firstText(result.Content); ok {
 				failure.Set("message", text)
-				if index >= maxBlocks || !utf8.ValidString(text) {
-					// Past the blocks the result's own measure counts, or made valid UTF-8 for the
-					// message apart from the block's own copy.
+				how.quotes = true
+				if !how.recorded || index >= maxBlocks || !utf8.ValidString(text) {
+					// Without the result, past the blocks its own measure counts, or made valid
+					// UTF-8 for the message apart from the block's own copy.
 					how.text = textSize(text)
 				}
 			}
@@ -2081,7 +2122,15 @@ func (w *instrumented) build(call *running, how outcome, took time.Duration) {
 	if how.failure != nil {
 		if message, ok := how.failure.Get("message"); ok {
 			if text, isText := message.(string); isText {
-				how.failure.Set("message", jsonv.ValidString(text))
+				text, known := jsonv.ValidString(text), true
+				if how.quotes && !call.inputs {
+					text, known = call.given.TakenOut(text)
+				}
+				if known {
+					how.failure.Set("message", text)
+				} else {
+					how.failure.Delete("message")
+				}
 			}
 		}
 		record.Set("error", how.failure)

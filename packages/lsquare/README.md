@@ -120,10 +120,31 @@ off the same way ([where it comes from](REFERENCE.md#tool-descriptions)). And it
 instructions your server gives clients, when it has some (`serverInstructions`, cut at 2,000
 characters); `instructions: false` turns that off ([details](REFERENCE.md#server-instructions)).
 A failed call's text, in `error.message` and in an `isError` result, can quote what the tool was
-sent and what it would have returned, so it's recorded only with both on. The event still says how
-the call failed: `category`, `type` and `code`. A cancelled call's fixed sentence stays.
+sent and what it would have returned, so it's recorded only with both on. Without it, the event
+still says how the call failed, by its `category`, with the error's `type` or `code` when the tool
+threw one, but not why. [`errors: true`](#why-a-call-failed-with-inputs-or-results-off) keeps the
+message. A cancelled call's fixed sentence stays.
 A call the SDK's HTTP layer refuses before dispatch, such as one on SDK 2.x whose `Mcp-Param`
 headers don't match its arguments, never reaches the handler and makes no event.
+
+### Why a call failed, with inputs or results off
+
+```ts
+instrument(server, lsquare, { inputs: false, results: false, errors: true })
+```
+
+`errors: true` records `error.message` whatever `inputs` and `results` say, or for chosen tools with
+a function. Where a tool's inputs aren't recorded, `[INPUT]` replaces what the message quotes of
+them: `No customer called Acme Ltd` is sent as `No customer called [INPUT]`. The usual redaction
+then runs on the rest. `errors: false` never records the message, even with both on.
+
+Turn it on only for tools whose messages you'd be happy to send. A message is your tool's own text,
+so it can hold data from your systems, such as a name it looked up, and the replacing can't catch
+everything: not a value your tool wrote another way first, under 12 characters of a longer one, or
+what your tool asked the user for during the call. A call whose arguments hold more than 5,000
+values or 100,000 characters has no message.
+[The exact rule](https://github.com/theagentexperiencecompany/lsquare/blob/main/packages/contract/REDACTION.md#a-failed-calls-text)
+says what it does.
 
 ### What the defaults change in your server
 
@@ -162,6 +183,7 @@ they're off unless you turn them on ([in the reference](REFERENCE.md#low-level-s
 | `identify` | | `({ toolName, args, context, signal }) => ({ orgId, userId, conversationId, metadata })` ([how it works](REFERENCE.md#who-the-call-is-for-identify)) |
 | `inputs` | `true` | `false`, or `(toolName) => boolean`. Off for `get_more_tools`, the server doesn't get that tool |
 | `results` | `true` | `false`, or `(toolName) => boolean` |
+| `errors` | on where inputs and results both are | `true`, `false`, or `(toolName) => boolean`: whether a failed call's message is recorded ([what that sends](#why-a-call-failed-with-inputs-or-results-off)) |
 | `descriptions` | `true` | `false`, or `(toolName) => boolean`. On a low-level `Server`, a call has the description its instance last listed ([details](REFERENCE.md#tool-descriptions)) |
 | `instructions` | `true` | `false`: calls don't carry the server's instructions ([details](REFERENCE.md#server-instructions)) |
 | `extras` | all on (high-level), all off (low-level) | `{ sessions, intent, missingTools }`; one left out keeps its default. `false`: all off |
@@ -256,7 +278,7 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
   version before 2026-07-28, a SHA-256 hash of a stateful HTTP server's `Mcp-Session-Id` or an SSE
   connection's ID, as `sessionId`. The hash groups a task's calls, and `extras: { sessions: false }` stops it. The wrapper
   doesn't record the ID itself, but what an agent or a tool writes can hold it: an argument under `inputs`,
-  `intent`, or a result or error text under `results` (with `inputs`, for a failed call). So can an ID an
+  `intent`, or a result or error text under `results` (with `inputs`, for a failed call) or `errors`. So can an ID an
   agent sends on another connection, if your IDs have the SDK's own `ses_` format. `identify` can read
   the rest; only what it returns is sent, its IDs and `metadata`, shaped and redacted like the rest.
 - IDs (`orgId`, `userId`, `conversationId`, `turnId`, `sessionId`, `toolName`) are never redacted.
@@ -266,6 +288,8 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
 ## Privacy checklist
 
 - Turn results off for tools that return customer records: `results: (tool) => tool !== 'get_customer'`.
+- Turn `errors` on only for tools whose error messages hold nothing of your customers'. It is off
+  wherever inputs or results are, unless you turn it on.
 - Tool descriptions are sent as you wrote them, redacted like any text. If one names an internal
   system you'd rather keep to yourself, leave it out: `descriptions: (tool) => tool !== 'admin_sql'`.
 - Your server's instructions are sent with each call, redacted like any text. To keep them to

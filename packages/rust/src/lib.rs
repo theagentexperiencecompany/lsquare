@@ -51,6 +51,8 @@
 #![cfg_attr(not(feature = "rmcp"), allow(dead_code))]
 #![warn(missing_docs)]
 
+#[cfg(feature = "rmcp")]
+mod blanking;
 mod client;
 mod event;
 #[cfg(feature = "rmcp")]

@@ -63,6 +63,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::blanking::{sent_values, without_sent};
 use crate::client::{
     both, CallScope, Captured, Client, Error, ErrorCode, Followed, Inner, Left, Level, CALL,
     CONVERSATION, IDENTIFYING, ORG, USER,
@@ -223,6 +224,8 @@ pub struct InstrumentOptions {
     identify: Option<Identify>,
     inputs: Choice,
     results: Choice,
+    /// `None`: left to `inputs` and `results`.
+    errors: Option<Choice>,
     descriptions: Choice,
     instructions: bool,
     sessions: bool,
@@ -238,6 +241,7 @@ impl Default for InstrumentOptions {
             identify: None,
             inputs: Choice::All,
             results: Choice::All,
+            errors: None,
             descriptions: Choice::All,
             instructions: true,
             sessions: true,
@@ -305,6 +309,32 @@ impl InstrumentOptions {
         record: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> InstrumentOptions {
         self.results = Choice::PerTool(Arc::new(record));
+        self
+    }
+
+    /// Record the text of a failure, `error.message`: everywhere or nowhere. Not called, it is
+    /// recorded for the tools whose inputs and results both are, since it can quote either.
+    ///
+    /// Everywhere is whatever `inputs` and `results` say. Where inputs aren't recorded, `[INPUT]`
+    /// replaces what the text quotes of the call's arguments, before `before_send` sees it. That
+    /// can't catch everything: not a value the tool changed before quoting it, nor fewer than 12
+    /// characters of a longer one. And what the tool says of your own data stays: a name it looked
+    /// up is still there.
+    ///
+    /// An `isError` result, which holds the text too, is recorded only with inputs and results
+    /// both on, and never with this off.
+    pub fn errors(mut self, record: bool) -> InstrumentOptions {
+        self.errors = Some(Choice::of(record));
+        self
+    }
+
+    /// Record the text of a failure, as [`errors`](Self::errors) does, for the tools this returns
+    /// true for, and for no other.
+    pub fn errors_for(
+        mut self,
+        record: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> InstrumentOptions {
+        self.errors = Some(Choice::PerTool(Arc::new(record)));
         self
     }
 
@@ -1016,14 +1046,32 @@ enum Identification {
     Skipped,
 }
 
+/// What is recorded of the text of a call's failure.
+enum FailureText {
+    None,
+    Whole,
+    /// All but what it quotes of these, the values the call was sent.
+    Without(Vec<String>),
+}
+
+impl FailureText {
+    fn of(&self, text: &str) -> Option<Value> {
+        match self {
+            FailureText::None => None,
+            FailureText::Whole => Some(text.into()),
+            FailureText::Without(sent) => without_sent(text, sent).map(Value::String),
+        }
+    }
+}
+
 /// A call under way: what was read of it as it arrived.
 struct Call {
     call_id: String,
     captured_at: String,
     started: Instant,
     tool_name: String,
-    inputs: bool,
     results: bool,
+    failure_text: FailureText,
     description: Option<Value>,
     /// Its arguments, read already when they are recorded, and the rest to come.
     shaper: CallShaper,
@@ -1497,6 +1545,19 @@ impl<H: ServerHandler> Instrumented<H> {
         let tool_name = request.name.to_string();
         let inputs = inputs.unwrap_or_else(|| self.chooses(&options.inputs, "inputs", &tool_name));
         let results = self.chooses(&options.results, "results", &tool_name);
+        // A failure's text can quote what the tool would have returned, and what it was sent:
+        // unless `errors` says, it is kept only when both are recorded.
+        let errors = match &options.errors {
+            Some(errors) => self.chooses(errors, "errors", &tool_name),
+            None => inputs && results,
+        };
+        let failure_text = match (errors, inputs) {
+            (false, _) => FailureText::None,
+            (true, true) => FailureText::Whole,
+            // Copied now: the tool takes the call's arguments.
+            (true, false) => sent_values(request.arguments.as_ref())
+                .map_or(FailureText::None, FailureText::Without),
+        };
         // The wrapper's own tool has none: its text is LSquare's, the same on every server.
         let description =
             if !answer && self.chooses(&options.descriptions, "descriptions", &tool_name) {
@@ -1530,8 +1591,8 @@ impl<H: ServerHandler> Instrumented<H> {
             captured_at: iso(now_ms()),
             started: Instant::now(),
             tool_name,
-            inputs,
             results,
+            failure_text,
             description,
             shaper,
             continued: request.input_responses.is_some() || request.request_state.is_some(),
@@ -1954,9 +2015,6 @@ impl<H: ServerHandler> Instrumented<H> {
                     .then_some((followed, reply_by.min(send_by))),
             }
         };
-        // A failed call's text can quote what the tool would have returned, and what it was sent:
-        // it is kept only when both are recorded.
-        let error_text = call.inputs && call.results;
         let mut status = "completed";
         let mut failure: Option<Map<String, Value>> = None;
         let mut task: Option<Value> = None;
@@ -1970,8 +2028,8 @@ impl<H: ServerHandler> Instrumented<H> {
         };
         let protocol = |error: &McpError| {
             let mut failure = failed("protocol");
-            if error_text {
-                failure.insert("message".into(), error.message.to_string().into());
+            if let Some(text) = call.failure_text.of(&error.message) {
+                failure.insert("message".into(), text);
             }
             failure.insert("type".into(), "ErrorData".into());
             failure.insert("code".into(), error.code.0.into());
@@ -1983,8 +2041,8 @@ impl<H: ServerHandler> Instrumented<H> {
                 Err(panic) => {
                     status = "error";
                     let mut thrown = failed("thrown");
-                    if error_text {
-                        thrown.insert("message".into(), panic_text(panic.as_ref()).into());
+                    if let Some(text) = call.failure_text.of(&panic_text(panic.as_ref())) {
+                        thrown.insert("message".into(), text);
                     }
                     thrown.insert("type".into(), "panic".into());
                     failure = Some(thrown);
@@ -2024,14 +2082,16 @@ impl<H: ServerHandler> Instrumented<H> {
                         } else {
                             "tool_error"
                         });
-                        if error_text {
-                            if let Some(text) = first_text(complete) {
-                                returned.insert("message".into(), text.into());
-                            }
+                        if let Some(text) =
+                            first_text(complete).and_then(|text| call.failure_text.of(text))
+                        {
+                            returned.insert("message".into(), text);
                         }
                         failure = Some(returned);
                     }
-                    if call.results && (!is_error || error_text) {
+                    // An error result has the text too: only where that is kept whole.
+                    let kept = !is_error || matches!(call.failure_text, FailureText::Whole);
+                    if call.results && kept {
                         result = Some(typed(complete, &mut unknown));
                     }
                 }

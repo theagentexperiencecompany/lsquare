@@ -1304,7 +1304,7 @@ func TestAnErrorTextMadeValidIsCountedTwice(t *testing.T) {
 	text := strings.Repeat("\xff", 2_048)
 	result := &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 	h := newHarness(t, nil, lsquare.Options{})
-	how := newInstrumented(bridgeOf(h.client), nil).outcomeOf(&running{inputs: true, results: true}, result, nil, false)
+	how := newInstrumented(bridgeOf(h.client), nil).outcomeOf(&running{inputs: true, results: true, errors: true}, result, nil, false)
 	if held := int64(how.text) + planResult(result).size; held < 2*3*2_048 {
 		t.Errorf("room for %d bytes, for two texts of %d", held, 3*2_048)
 	}

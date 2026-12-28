@@ -28,7 +28,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from .._client import DELIVERED_GRACE_S, CallScope, HookRun, Internal, LSquareError, Origin, Signal
 from .._normalize import app_ids
@@ -48,6 +48,7 @@ from ._extras import (
     missing_tools_tool,
     new_session_id,
 )
+from ._blanking import sent_values, without_sent
 from ._boundary import tap, watches
 from ._lists import Lists, Reader, Snapshot, Wait, describe, described, fresh, mark, wait_once, with_snapshot
 from ._read import attr, cancelled, close, item, plain_text, scope_cancelled, wire
@@ -101,7 +102,9 @@ class Settings:
     #: How `inputs` was given, for dry run, which runs outside any request and so doesn't ask a function.
     inputs_mode: str
     results: Callable[[str], bool]
-    #: Whether a call carries its tool's description, asked once per call, as the other two.
+    #: Whether the text of a failure is recorded; None leaves it to `inputs` and `results`.
+    errors: Callable[[str], bool] | None
+    #: Whether a call carries its tool's description, asked once per call, as the others.
     descriptions: Callable[[str], bool]
     #: How `descriptions` was given: "off" (passed False: no listed tool's description is ever
     #: read), "asked" (a function) or "on".
@@ -223,6 +226,7 @@ def read_options(
     flush_before_reply: Any,
     descriptions: Any = True,
     instructions: Any = True,
+    errors: Any = None,
 ) -> Settings:
     # A function that raises, or answers with an awaitable (which can't be waited for), records
     # nothing for that call: the field stays out of its event, and one warning per option says so.
@@ -233,7 +237,8 @@ def read_options(
             try:
                 answer = value(tool_name)
                 if not inspect.isawaitable(answer):
-                    return answer is not False
+                    # What `errors` turns on is off unless asked for: only True turns it on.
+                    return answer is True if key == "errors" else answer is not False
                 close(answer)
             except Exception:
                 pass
@@ -244,6 +249,10 @@ def read_options(
             return False
 
         return decide
+
+    chosen = errors is True or errors is False or callable(errors)
+    if not chosen and errors is not None:
+        internal.warn_once("errors-ignored", "[lsquare] errors is neither True, False nor a function: it is ignored.")
 
     flush = flush_before_reply is True
     if callable(wait_until) and flush:
@@ -272,6 +281,7 @@ def read_options(
         ),
         inputs_mode="off" if inputs is False else "asked" if callable(inputs) else "on",
         results=choice("results", results),
+        errors=choice("errors", errors) if chosen else None,
         descriptions=choice("descriptions", descriptions),
         descriptions_mode="off" if descriptions is False else "asked" if callable(descriptions) else "on",
         # Only False turns them off: no function is asked, as the instructions are the server's, not a tool's.
@@ -438,6 +448,10 @@ class Running:
     args: Any
     inputs: bool
     results: bool
+    #: The text of its failure is recorded: whole, or without what it quotes of the arguments.
+    text: Literal["whole", "blanked", "none"]
+    #: For a text to blank, what the call was sent, as it arrived (see sent_values()).
+    sent: frozenset[str] | None
     client: Any
     protocol_version: Any
     continued: bool
@@ -812,7 +826,7 @@ async def on_call(state: State, dispatch: Dispatch, tap: Callable[[State, str, R
     try:
         calls = state.internal.calls()
         if recorded is not None:
-            running = start(state, prepared, dispatch, arrived, recorded[0], recorded[1])
+            running = start(state, prepared, dispatch, arrived, recorded[0], recorded[1], recorded[3])
             # In this step too, from the same read: the description the tool has as its call
             # arrives. The wrapper's own get_more_tools has none of the server's.
             if recorded[2] and not prepared.answer:
@@ -906,14 +920,16 @@ async def on_call(state: State, dispatch: Dispatch, tap: Callable[[State, str, R
     return reply
 
 
-def recording(state: State, dispatch: Dispatch) -> tuple[bool, bool, bool] | None:
-    """Whether a call's inputs, its result and its tool's description are recorded, as the app's
-    `inputs`, `results` and `descriptions` answer for its tool. None when they can't be asked: the
-    call then goes on unrecorded."""
+def recording(state: State, dispatch: Dispatch) -> tuple[bool, bool, bool, bool] | None:
+    """Whether a call's inputs, its result, its tool's description and the text of its failure are
+    recorded, as the app's `inputs`, `results`, `descriptions` and `errors` answer for its tool.
+    None when they can't be asked: the call then goes on unrecorded."""
     try:
         tool_name = dispatch.tool_name if isinstance(dispatch.tool_name, str) else ""
         settings = state.settings
-        return settings.inputs(tool_name), settings.results(tool_name), settings.descriptions(tool_name)
+        inputs, results = settings.inputs(tool_name), settings.results(tool_name)
+        errors = settings.errors(tool_name) if settings.errors is not None else inputs and results
+        return inputs, results, settings.descriptions(tool_name), errors
     except Exception:
         return None
 
@@ -957,7 +973,7 @@ def note_listed(state: State, tools: Any, name_of: Callable[[Any], Any], descrip
         pass
 
 
-def start(state: State, prepared: Prepared, dispatch: Dispatch, arrived: tuple[float, str], inputs: bool, results: bool) -> Running:
+def start(state: State, prepared: Prepared, dispatch: Dispatch, arrived: tuple[float, str], inputs: bool, results: bool, errors: bool) -> Running:
     tool_name = dispatch.tool_name if isinstance(dispatch.tool_name, str) else ""
     loop: asyncio.AbstractEventLoop | None
     try:
@@ -974,6 +990,9 @@ def start(state: State, prepared: Prepared, dispatch: Dispatch, arrived: tuple[f
         args=prepared.arguments,
         inputs=inputs,
         results=results,
+        text="none" if not errors else "whole" if inputs else "blanked",
+        # Read now: the tool may change its arguments while it runs.
+        sent=sent_values(prepared.arguments) if errors and not inputs else None,
         client=dispatch.client(),
         protocol_version=version,
         continued=dispatch.continued(),
@@ -1598,7 +1617,7 @@ def build_record(
     if call.inputs:
         record["input"] = {"value": call.args}
     if outcome.error is not None:
-        record["error"] = outcome.error
+        record["error"] = blanked(outcome.error, call.sent) if call.text == "blanked" else outcome.error
     if outcome.round is not None:
         record["round"] = outcome.round
     if outcome.task is not None:
@@ -1628,8 +1647,8 @@ def outcome_of(state: State, call: Running, dispatch: Dispatch, result: Any, thr
     raised (the SDK turned it into the result), `protocol` when the SDK made it (the tool never
     ran, or its output failed the SDK's checks), and `tool_error` when the tool returned it. A
     cancelled call is `timeout`. An isError result's message is its first text block. A failed call's
-    text, in the error and an isError result, is kept only under `error_text`; its category, type and
-    code always are."""
+    text is kept only as `call.text` says, and an isError result, which has it too, only with inputs
+    and results both on besides; its category, and a type and code where there is one, always are."""
     scope = call.scope
     outcome = Outcome()
     if thrown is None:
@@ -1664,7 +1683,7 @@ def outcome_of(state: State, call: Running, dispatch: Dispatch, result: Any, thr
         outcome.result = call.results
     if dispatch.read(result, "isError") is True:
         outcome.status = "error"
-        outcome.result = outcome.result and error_text(call)
+        outcome.result = outcome.result and call.inputs and error_text(call)
         if scope.thrown is not None:
             outcome.error = error_of(scope.thrown[0], "thrown", None, None, error_text(call))
         else:
@@ -1728,9 +1747,22 @@ def cancel_requested(dispatch: Dispatch) -> bool:
 
 
 def error_text(call: Running) -> bool:
-    """Whether a failed call's text is recorded. It can quote what the tool would have returned, and
-    what it was sent: a validator's message does, and it can't always be told from the tool's own."""
-    return call.results and call.inputs
+    """Whether a failed call's text is recorded, whole or not. It can quote what the tool would have
+    returned, and what it was sent: a validator's message does, and it can't always be told from the
+    tool's own."""
+    return call.text != "none"
+
+
+def blanked(error: dict[str, Any], sent: frozenset[str] | None) -> dict[str, Any]:
+    """An error without what its message quotes of the arguments. The sentence of a cancelled call,
+    the wrapper's own, stays."""
+    if "message" not in error or error["category"] == "timeout":
+        return error
+    kept = {key: value for key, value in error.items() if key != "message"}
+    text = without_sent(error["message"], sent)
+    if text is not None:
+        kept["message"] = text
+    return kept
 
 
 def error_of(error: BaseException, category: str, code: int | None, message: str | None, text: bool) -> dict[str, Any]:

@@ -280,6 +280,109 @@ describe.each([sdk1, sdk2])('$name, high-level', (sdk) => {
     expect(empty).toMatchObject({ error: { message: 'the private note', category: 'tool_error' }, result: text('the private note') })
   })
 
+  // Failures that quote what they were sent.
+  const quoting: Record<string, Tool> = {
+    thrown: async ({ q }) => {
+      throw new TypeError(`No customer called ${q}`)
+    },
+    returned: async ({ q }) => ({ ...text(`No customer called ${q}`), isError: true }),
+    other: async ({ q }) => {
+      throw new Error(`Sign in for ${q}`)
+    },
+    fine: async ({ q }) => text(`3 orders for ${q}`),
+  }
+
+  it('with errors on and inputs off, records why a call failed without what it quotes of the arguments', async () => {
+    const seen: string[] = []
+    const lsquare = setup({
+      beforeSend: (event) => {
+        seen.push(JSON.stringify(event))
+        return event
+      },
+    })
+    const { connection, client, calls, logs, errors } = await serve(quoting, { extras: OFF, inputs: false, results: false, errors: true }, lsquare)
+    const replies = []
+    for (const name of ['thrown', 'returned', 'fine']) replies.push(JSON.stringify(await connection.call(name, { q: 'Acme Ltd' })))
+    // Refused by the SDK's own validation, which quotes the arguments' names, and what it expected.
+    await connection.call('thrown', { q: 81723 as never })
+    await client.flush()
+    // The client got the tool's own text.
+    for (const reply of replies) expect(reply).toContain('Acme Ltd')
+    const [thrown, returned, fine, refused] = calls()
+    expect(thrown!.error).toEqual({ message: 'No customer called [INPUT]', type: 'TypeError', category: 'thrown' })
+    expect(returned!.error).toEqual({ message: 'No customer called [INPUT]', category: 'tool_error' })
+    expect(fine).toMatchObject({ status: 'completed' })
+    expect(refused!.error).toMatchObject({ category: 'protocol', message: expect.stringContaining('expected string') })
+    for (const event of calls()) {
+      expect(event).not.toHaveProperty('input')
+      expect(event).not.toHaveProperty('result')
+    }
+    expect(JSON.stringify([seen, calls(), logs, errors])).not.toMatch(/Acme|81723/)
+  })
+
+  it('with errors on and only results off, records the text whole, and not the isError result', async () => {
+    const { connection, client, calls } = await serve(quoting, { extras: OFF, results: false, errors: true })
+    await connection.call('returned', { q: 'Acme Ltd' })
+    await client.flush()
+    expect(calls()[0]).toMatchObject({ input: { q: 'Acme Ltd' }, error: { message: 'No customer called Acme Ltd', category: 'tool_error' } })
+    expect(calls()[0]).not.toHaveProperty('result')
+  })
+
+  it('with errors on and only inputs off, records no isError result, which quotes them too', async () => {
+    const { connection, client, calls } = await serve(quoting, { extras: OFF, inputs: false, errors: true })
+    await connection.call('returned', { q: 'Acme Ltd' })
+    await connection.call('fine', { q: 'x' })
+    await client.flush()
+    const [returned, fine] = calls()
+    expect(returned!.error).toEqual({ message: 'No customer called [INPUT]', category: 'tool_error' })
+    expect(returned).not.toHaveProperty('result')
+    expect(fine).toMatchObject({ result: text('3 orders for x') })
+  })
+
+  it('with errors off, records none of the text, whatever inputs and results say', async () => {
+    const { connection, client, calls } = await serve(quoting, { extras: OFF, errors: false })
+    for (const name of ['thrown', 'returned']) await connection.call(name, { q: 'Acme Ltd' })
+    await client.flush()
+    const [thrown, returned] = calls()
+    expect(thrown!.error).toEqual({ type: 'TypeError', category: 'thrown' })
+    expect(returned!.error).toEqual({ category: 'tool_error' })
+    expect(returned).toHaveProperty('input', { q: 'Acme Ltd' })
+    expect(returned).not.toHaveProperty('result')
+  })
+
+  it('asks an errors function per tool, and only true turns it on', async () => {
+    const answers: Record<string, unknown> = { thrown: true, returned: 'yes' }
+    const { connection, client, calls, logs } = await serve(quoting, {
+      extras: OFF,
+      inputs: false,
+      errors: ((name: string) => {
+        if (name === 'other') throw new Error('no policy')
+        return answers[name]
+      }) as unknown as () => boolean,
+    })
+    for (const name of ['thrown', 'returned', 'other', 'other']) await connection.call(name, { q: 'Acme Ltd' })
+    await client.flush()
+    const [thrown, returned, ...failed] = calls()
+    expect(thrown!.error).toHaveProperty('message', 'No customer called [INPUT]')
+    for (const event of [returned, ...failed]) expect(event!.error).not.toHaveProperty('message')
+    expect(logs.filter((line) => line.includes('The errors function threw'))).toHaveLength(1)
+  })
+
+  it('ignores an errors option that is neither, saying so', async () => {
+    const { connection, client, calls, logs } = await serve(quoting, { extras: OFF, inputs: false, errors: 'true' as unknown as boolean })
+    await connection.call('thrown', { q: 'Acme Ltd' })
+    await client.flush()
+    expect(calls()[0]!.error).toEqual({ type: 'TypeError', category: 'thrown' })
+    expect(logs.filter((line) => line.includes('errors is neither true, false nor a function'))).toHaveLength(1)
+  })
+
+  it('records no text when there is too much to look for in it', async () => {
+    const { connection, client, calls } = await serve(quoting, { extras: OFF, inputs: false, errors: true })
+    await connection.call('thrown', { q: 'Acme '.repeat(20_001) })
+    await client.flush()
+    expect(calls()[0]!.error).toEqual({ type: 'TypeError', category: 'thrown' })
+  })
+
   it("keeps a cancelled call's fixed sentence with results and inputs off", async () => {
     let started: () => void = () => {}
     const running = new Promise<void>((resolve) => {
@@ -299,14 +402,15 @@ describe.each([sdk1, sdk2])('$name, high-level', (sdk) => {
         },
       }),
       lsquare.client,
-      { extras: OFF, inputs: false, results: false },
+      // The one value sent is in the sentence, which is the wrapper's own and stays whole.
+      { extras: OFF, inputs: false, results: false, errors: true },
     )
     const [a, b] = (sdk === sdk1 ? Memory1 : Memory2).createLinkedPair()
     await server.connect(a as never)
     const raw: any = new (sdk === sdk1 ? Client1 : Client2)({ name: 'claude-code', version: '2.1' })
     await raw.connect(b)
     const controller = new AbortController()
-    const request = { name: 'slow', arguments: {} }
+    const request = { name: 'slow', arguments: { q: 'request' } }
     const options = { signal: controller.signal }
     const call = (sdk === sdk1 ? raw.callTool(request, undefined, options) : raw.callTool(request, options)).catch(() => undefined)
     await running
@@ -808,6 +912,51 @@ describe.each([sdk1, sdk2])('$name, low-level', (sdk) => {
     expect(search).toMatchObject({ toolName: 'search', status: 'completed', input: { q: 'x' }, server: { name: 'orders' } })
     expect(boom).toMatchObject({ status: 'error', error: { message: 'broke', category: 'thrown' } })
     expect(bad).toMatchObject({ status: 'error', error: { message: expect.stringContaining('Bad params'), code: -32602, category: 'protocol' } })
+  })
+
+  it('with errors on and inputs off, takes out what the call was sent, though the tool changed its arguments', async () => {
+    const lsquare = setup()
+    const server = instrument(
+      sdk.low(async (request) => {
+        const { name, arguments: args } = request.params
+        const { q } = args
+        args.q = 'changed'
+        delete args.filter
+        if (name === 'bad') throw sdk.protocolError(`No customer called ${q} in Turin`)
+        throw new Error(`No customer called ${q} in Turin`)
+      }),
+      lsquare.client,
+      { inputs: false, results: false, errors: true },
+    )
+    const connection = await sdk.connect(server)
+    for (const name of ['boom', 'bad']) {
+      const reply = await connection.call(name, { q: 'Acme Ltd', filter: { cities: ['Turin'] } })
+      expect(reply.error.message).toContain('No customer called Acme Ltd in Turin')
+    }
+    await lsquare.client.flush()
+    const [boom, bad] = lsquare.calls()
+    expect(boom!.error).toEqual({ message: 'No customer called [INPUT] in [INPUT]', type: 'Error', category: 'thrown' })
+    expect(bad!.error).toMatchObject({ message: expect.stringContaining('No customer called [INPUT] in [INPUT]'), code: -32602, category: 'protocol' })
+  })
+
+  it('sends no text with errors on when identify fails', async () => {
+    const lsquare = setup()
+    const server = instrument(
+      sdk.low(async () => {
+        throw new Error('No customer called Acme Ltd')
+      }),
+      lsquare.client,
+      {
+        errors: true,
+        identify: () => {
+          throw new Error('no session')
+        },
+      },
+    )
+    const connection = await sdk.connect(server)
+    await connection.call('boom', { q: 'x' })
+    await lsquare.client.flush()
+    expect(lsquare.calls()[0]!.error).toEqual({ category: 'thrown' })
   })
 
   it("keeps none of a call's arguments or agent part alive while its sending is held, the tool being the handler", async () => {

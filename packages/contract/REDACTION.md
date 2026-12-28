@@ -254,3 +254,57 @@ ordinary JSON about 120 to 300 ms and 12 to 35 ms, depending on how many times i
 `@lsquare/node`, a crafted 256 KB string takes about 120 ms, 0.1's phone pattern on crafted input (`+`
 followed by long digit runs) about 50 ms, and ordinary text without JSON about 3 ms. These are from a
 quiet machine: a busy one takes a few times as long.
+
+## A failed call's text
+
+A failed call's text can quote what the tool was sent and what it would have returned. The MCP
+wrapper records it, in `error.message`, by the `errors` option:
+
+| `errors` | Inputs recorded for the tool | Text |
+|---|---|---|
+| left out | yes, and results too | whole |
+| left out | either is off | none |
+| on | yes | whole, results recorded or not |
+| on | no | what it quotes of the arguments is replaced by `[INPUT]` |
+| off | either | none |
+
+An `isError` result is recorded only with inputs and results both on and `errors` not off. The fixed
+sentence of a cancelled call quotes nothing: it is there in every case, whole. A function that
+answers per tool turns `errors` on by answering true and off with anything else, a failure included.
+A limited-diagnostics event has no text in any case.
+
+The arguments are the ones the event would have had, as they were before the tool ran, without the
+extras' inputs. Their text is taken out before `beforeSend` and before the redaction above, which
+then runs on what is left. In every SDK:
+
+1. **What is looked for:** every string and every number in the arguments, at any depth, as the event
+   writes it, and a number also as the SDK's own language writes it. Not `true`, `false`, `null` or
+   the names of fields. Spaces, tabs and line breaks around a value don't count.
+2. **How it can be written:** ASCII letters match in either case, other letters only as they are. Each of
+   these forms, with the value's own spaces around it off first:
+   - as it is;
+   - as `JSON.stringify` writes it inside a string; the same with each UTF-16 unit from U+007F up as
+     `\uXXXX`, as Python's `json.dumps` writes it; and the first with `&`, `<`, `>`, U+2028 and U+2029
+     as `\uXXXX`, as Go's `json.Marshal` does;
+   - as `encodeURIComponent` writes it, and the same with `!`, `'`, `(`, `)` and `*` percent-encoded too;
+     each also with `+` for `%20`. A value with half a surrogate pair has none of these.
+3. **How much of it:** a form of 12 characters or more goes wherever 12 of them in a row are found,
+   so a value the text cuts short goes too. A shorter one goes only whole. One under 4 characters goes only
+   where it isn't part of a longer word (ASCII letters, digits and `_`). A value under 4 characters with no
+   ASCII letter, no digit and nothing outside ASCII, such as `=`, stays in every form.
+4. **What replaces it:** one `[INPUT]` for each stretch taken out. Two that touch or overlap are one. It
+   isn't counted in `redactions`.
+5. **What can't be told is left out:** no text is recorded when the arguments can't all be read, hold
+   more than 5,000 values (they count themselves, and so does each list, object, `true`, `false` and `null`
+   in them), or more than 100,000 characters of strings, spaces around them included, and of numbers as
+   the event writes them.
+6. **A long text:** its first 8,000 characters are read. If there are more, the last 11 of those go once
+   the values are out, since they can be the start of one.
+
+Characters are code points. `error-text.json` has the cases every SDK passes: `text` is what
+`message` becomes with these `arguments`, `null` for none. Its compact forms are those of
+[the shared cases](cases/README.md).
+
+Not caught: a value the tool changed before quoting it (a date written another way), fewer than 12
+characters of a longer value, what the tool asked the user for during the call (an elicitation's
+answer), and anything else the tool's own text says, such as a name it looked up.
