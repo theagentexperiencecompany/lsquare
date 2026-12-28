@@ -26,7 +26,7 @@ import (
 )
 
 // Version is this SDK's version, sent with every event.
-const Version = "0.1.0-beta.1"
+const Version = "0.1.0-beta.2"
 
 // DefaultEndpoint is where events go unless Options.Endpoint or LSQUARE_ENDPOINT says otherwise.
 const DefaultEndpoint = "https://ingest.lsquare.io"
