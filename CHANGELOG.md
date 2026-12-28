@@ -3,6 +3,25 @@
 What each release changes, newest first: `lsquare` on npm, `lsquare` on PyPI, and `@lsquare/node`,
 the 0.1 SDK, on npm.
 
+## Unreleased
+
+### Why a call failed, without its inputs and results
+
+- **`errors` records a failed call's message on its own.** Until now `error.message` was recorded
+  only with inputs and results both on, since it can quote either. `errors: true` (`errors=True`,
+  `Errors: lsquaremcp.On`, `.errors(true)`) records it whatever they are, everywhere or for chosen
+  tools with a function. Left out, events are the same as before.
+- **Where a tool's inputs aren't recorded, `[INPUT]` replaces what the message quotes of them,**
+  before `beforeSend` and the usual redaction. It can't catch everything, and a message can hold
+  data from your own systems, so it is off until you turn it on.
+- **`errors: false` never records the message,** nor an `isError` result, even with inputs and
+  results on.
+
+### The contract
+
+- `@lsquare/contract` 0.1.12 has the rule, in `REDACTION.md`, and the cases every SDK passes, in
+  `error-text.json`. Events have no new field: an ingestion on an earlier contract takes them.
+
 ## `lsquare` 0.2.4 on npm, `lsquare` 0.2.0b10 on PyPI
 
 **Before you upgrade:** on a server made with instructions, each tool call's event now carries

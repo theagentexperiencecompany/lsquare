@@ -9,6 +9,7 @@ import type { CallScope, Internal, LSquare } from '../client.js'
 import type { CallIds, CallRecord } from '../event.js'
 import { blank, definedBelowObjectPrototype, hasOwn } from '../json.js'
 import type { ErrorCategory, LSquareError } from '../types.js'
+import { sentValues, withoutSent } from './blanking.js'
 import { advertise, idBlock, INTENT, listedOwnership, MISSING_TOOLS, missingToolsReply, missingToolsTool, newSessionId, type Ownership, SESSION_FORMAT, SESSION_ID, sameOwnership, toolOwnership } from './extras.js'
 import { describe, fresh, type Lists, mark, newLists, newWait, type Reader, type Snapshot, waitOnce, withSnapshot } from './lists.js'
 import { adopted, copied, declared, follow, own, read, silence } from './read.js'
@@ -58,6 +59,13 @@ export interface InstrumentOptions {
   inputs?: boolean | ((toolName: string) => boolean) | undefined
   /** Record results: everywhere, nowhere, or for the tools it returns true for. Strings are cut at 4,000 characters. */
   results?: boolean | ((toolName: string) => boolean) | undefined
+  /**
+   * Record the text of a failure: `error.message`. Left out, it is recorded for the tools whose
+   * inputs and results both are, since it can quote either. `true`, or a function that returns
+   * true for the tool, records it whatever they are: where inputs aren't recorded, `[INPUT]`
+   * replaces what it quotes of the arguments. `false` never records it.
+   */
+  errors?: boolean | ((toolName: string) => boolean) | undefined
   /**
    * Record each call's tool description, as agents were listed it: everywhere, nowhere, or for the
    * tools it returns true for. Cut at 1,000 characters. On a low-level `Server` it is the one the
@@ -146,6 +154,8 @@ interface Settings {
   /** How `inputs` was given, for dry run, which runs outside any request and so doesn't ask a function. */
   inputsMode: 'off' | 'asked' | 'on'
   results: (toolName: string) => boolean
+  /** Undefined: left to `inputs` and `results`. */
+  errors: ((toolName: string) => boolean) | undefined
   descriptions: (toolName: string) => boolean
   /** How `descriptions` was given: `off` reads no description at all, from a registry or a listing. */
   descriptionsMode: 'off' | 'asked' | 'on'
@@ -345,19 +355,21 @@ function readOptions(options: InstrumentOptions, internal: Internal): Settings {
   const option = (key: keyof InstrumentOptions): unknown => declared(options, key)
   // A function that throws, or answers with a promise (which can't be waited for), records nothing
   // for that call: the field stays out of its event, and one warning per option says so.
-  const unanswered = (key: 'inputs' | 'results' | 'descriptions') => `[lsquare] The ${key} function threw or returned a promise: ${key} aren't recorded for the calls it answered that way.`
-  const choice = (key: 'inputs' | 'results' | 'descriptions', value: unknown, warnKey = `${key}-unanswered`, warning = unanswered(key)) => (toolName: string) => {
+  type Choice = 'inputs' | 'results' | 'errors' | 'descriptions'
+  const unanswered = (key: Choice) => `[lsquare] The ${key} function threw or returned a promise: ${key} aren't recorded for the calls it answered that way.`
+  const choice = (key: Choice, value: unknown, warnKey = `${key}-unanswered`, warning = unanswered(key)) => (toolName: string) => {
     if (typeof value !== 'function') return value !== false
     try {
       const answer = (value as (name: string) => unknown)(toolName)
       // Silenced first: a promise whose `then` getter throws is still never left unhandled.
       silence(answer)
-      if ((typeof answer !== 'object' && typeof answer !== 'function') || answer === null) return answer !== false
+      // What `errors` turns on is off unless asked for: only true turns it on.
+      if ((typeof answer !== 'object' && typeof answer !== 'function') || answer === null) return key === 'errors' ? answer === true : answer !== false
       // Read once, in here: a `then` getter that throws records nothing either, and a promise it
       // gives is silenced. Any other object isn't `false`, so it records them.
       const then = (answer as { then?: unknown }).then
       silence(then)
-      if (typeof then !== 'function') return true
+      if (typeof then !== 'function') return key !== 'errors'
     } catch {
       // Below.
     }
@@ -366,6 +378,9 @@ function readOptions(options: InstrumentOptions, internal: Internal): Settings {
   }
   const inputs = option('inputs')
   const descriptions = option('descriptions')
+  const errors = option('errors')
+  const chosen = typeof errors === 'boolean' || typeof errors === 'function'
+  if (!chosen && errors != null) internal.warnOnce('errors-ignored', '[lsquare] errors is neither true, false nor a function: it is ignored.')
   const identify = option('identify')
   const waitUntil = option('waitUntil')
   const flushBeforeReply = option('flushBeforeReply') === true
@@ -388,6 +403,7 @@ function readOptions(options: InstrumentOptions, internal: Internal): Settings {
     listingInputs: choice('inputs', inputs, `inputs-unanswered/${MISSING_TOOLS}`, `[lsquare] The inputs function threw or returned a promise when asked about ${MISSING_TOOLS}: it isn't listed.`),
     inputsMode: inputs === false ? 'off' : typeof inputs === 'function' ? 'asked' : 'on',
     results: choice('results', option('results')),
+    errors: chosen ? choice('errors', errors) : undefined,
     descriptions: choice('descriptions', descriptions),
     descriptionsMode: descriptions === false ? 'off' : typeof descriptions === 'function' ? 'asked' : 'on',
     instructions: option('instructions') !== false,
@@ -1182,6 +1198,10 @@ interface Running {
   /** Read once per call, from the options. */
   inputs: boolean
   results: boolean
+  /** The text of its failure is recorded: whole, or without what it quotes of the arguments. */
+  text: 'whole' | 'blanked' | 'none'
+  /** For a text to blank, what the call was sent, as it arrived (see sentValues()). */
+  sent: string[] | undefined
   /** The tool's description as agents were listed it when the call arrived, when it is recorded and known. */
   description: string | undefined
   /** The server's instructions when the call arrived, when they are recorded and it has some. */
@@ -1385,15 +1405,23 @@ function start(state: Instrumented, prepared: Prepared, extra: unknown, arrived:
   }
   if (state.high && !state.replaced) tap(state, toolName)
   const version = protocolVersion(state, request, extra)
+  // What the client sent, never a polluted Object.prototype's (see strip()).
+  const args = own(params, 'arguments')
+  const inputs = prepared.inputs ?? state.options.inputs(toolName)
+  const results = state.options.results(toolName)
+  const errors = state.options.errors?.(toolName) ?? (inputs && results)
+  const text = !errors ? 'none' : inputs ? 'whole' : 'blanked'
   return {
     scope,
     started: arrived.at,
     capturedAt: arrived.on,
     toolName,
-    // What the client sent, never a polluted Object.prototype's (see strip()).
-    args: own(params, 'arguments'),
-    inputs: prepared.inputs ?? state.options.inputs(toolName),
-    results: state.options.results(toolName),
+    args,
+    inputs,
+    results,
+    text,
+    // Read now: the tool may change its arguments while it runs.
+    sent: text === 'blanked' ? sentValues(args) : undefined,
     // Asked of every call, as the other two. The wrapper's own get_more_tools has none: its text
     // is LSquare's, the same on every server.
     description: state.options.descriptions(toolName) && !prepared.answer ? descriptionOf(state, toolName) : undefined,
@@ -1917,7 +1945,7 @@ function buildRecord(
   if (call.instructions !== undefined) record.serverInstructions = call.instructions
   if (call.extras.answer) record.extra = 'missing_tools'
   if (call.inputs) record.input = { value: call.args }
-  if (outcome.error) record.error = outcome.error
+  if (outcome.error) record.error = call.text === 'blanked' ? blanked(outcome.error, call.sent) : outcome.error
   if (outcome.round) record.round = outcome.round
   if (outcome.task) record.task = outcome.task
   if (outcome.result) record.result = { value: result }
@@ -1930,8 +1958,9 @@ function buildRecord(
  * `thrown` when the tool's own function threw (the SDK turned it into the result), `protocol` when
  * the SDK made it (the tool never ran, or its output failed the SDK's checks), and `tool_error`
  * when the tool returned it. A request cancelled before the end is `timeout`. An isError result's
- * message is its first text block. A failed call's text, in the error and an isError result, is kept
- * only under errorText(); its category, type and code always are.
+ * message is its first text block. A failed call's text is kept only as `call.text` says, and an
+ * isError result, which has it too, only with inputs and results both on besides; the category, and
+ * a type and code where there is one, always are.
  */
 function outcomeOf(state: Instrumented, call: Running, result: unknown, thrown: { error: unknown } | undefined, extra: unknown): Outcome {
   const { scope } = call
@@ -1964,7 +1993,7 @@ function outcomeOf(state: Instrumented, call: Running, result: unknown, thrown: 
 
   if (field('isError') === true) {
     outcome.status = 'error'
-    outcome.result &&= errorText(call)
+    outcome.result &&= call.inputs && errorText(call)
     if (scope.thrown) {
       outcome.error = errorOf(scope.thrown.error, 'thrown', false, errorText(call))
     } else {
@@ -1984,11 +2013,22 @@ function outcomeOf(state: Instrumented, call: Running, result: unknown, thrown: 
 }
 
 /**
- * Whether a failed call's text is recorded. It can quote what the tool would have returned, and what
- * it was sent: a validator's message does, and it can't always be told from the tool's own.
+ * Whether a failed call's text is recorded, whole or not. It can quote what the tool would have
+ * returned, and what it was sent: a validator's message does, and it can't always be told from the
+ * tool's own.
  */
 function errorText(call: Running): boolean {
-  return call.results && call.inputs
+  return call.text !== 'none'
+}
+
+/** An error without what its message quotes of the arguments. The sentence of a cancelled call, the wrapper's own, stays. */
+function blanked(error: NonNullable<CallRecord['error']>, sent: string[] | undefined): NonNullable<CallRecord['error']> {
+  const { message, ...rest } = error
+  if (message === undefined || error.category === 'timeout') return error
+  const kept = blank<NonNullable<CallRecord['error']>>(rest)
+  const text = typeof message === 'string' ? withoutSent(message, sent) : undefined
+  if (text !== undefined) kept.message = text
+  return kept
 }
 
 /**

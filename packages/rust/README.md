@@ -119,7 +119,7 @@ way is an event of its own. Each `tools/call` becomes one `tool_call` event:
 | `serverInstructions` | The instructions your server gives clients (`get_info().instructions`), on every call whichever the tool. Read when `instrument()` is called, not on each call: your `get_info` never runs on a call's path. Cut at 2,000 characters |
 | `input` | The arguments. Strings are cut at 16,000 characters |
 | `result` | MCP's result as your handler returned it: text cut at 4,000 characters, images, audio and blobs as their size in bytes |
-| `error` | For a failed call, its `category`: `protocol` (the handler returned an `ErrorData`; its `code` is kept), `tool_error` (an `isError` result), `timeout` (the request was cancelled), `thrown` (the handler panicked). Its message is kept only when both inputs and results are recorded for the tool, since it can quote either |
+| `error` | For a failed call, its `category`: `protocol` (the handler returned an `ErrorData`; its `code` is kept), `tool_error` (an `isError` result), `timeout` (the request was cancelled), `thrown` (the handler panicked). Its message is kept only when both inputs and results are recorded for the tool, since it can quote either, unless the [`errors` option](#instrument-options) says otherwise |
 | `client`, `protocolVersion`, `server` | The calling app as it named itself, the protocol version, and your server's name and version. A client that gave no name has none: `rmcp` fills in its own name for a request that came without one, which is left out |
 | `orgId`, `userId`, `conversationId`, `metadata` | What `identify` returns, and what a [`capture()` inside the tool](#inside-a-tool) gives, which comes first |
 | `agent`, `turnRef` | The turn of the agent your tool ran, from a [`capture()` inside the tool](#inside-a-tool), and that turn's key when it has a conversation and a turn ID |
@@ -142,14 +142,39 @@ let options = InstrumentOptions::new()
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `identify` | none | Who the call is for. It starts once the tool has, never before it, and is waited for at most a second after the tool returns. If it fails (any error converts with `?`), takes longer, panics or returns an invalid ID, the call is sent as limited diagnostics (its tool, status, duration and error category, nothing that could name anyone) and `on_error` is told (`identify_failed`); a [`capture()` inside the tool](#inside-a-tool) that says whose call it is keeps it whole. It gets its own copy of the arguments, as your handler gets them (without the extras' inputs), the only copy the SDK makes of a call: without `identify`, arguments and results are read where they are |
+| `identify` | none | Who the call is for. It starts once the tool has, never before it, and is waited for at most a second after the tool returns. If it fails (any error converts with `?`), takes longer, panics or returns an invalid ID, the call is sent as limited diagnostics (its tool, status, duration and error category, nothing that could name anyone) and `on_error` is told (`identify_failed`); a [`capture()` inside the tool](#inside-a-tool) that says whose call it is keeps it whole. It gets its own copy of the arguments, as your handler gets them (without the extras' inputs). Without `identify`, arguments and results are read where they are, with one exception: with `errors` on and inputs off for a tool, the strings and numbers in its arguments are copied, to look for them in a failure's text |
 | `inputs`, `inputs_for` | everywhere | Record arguments: everywhere, nowhere, or for the tools a function returns true for |
 | `results`, `results_for` | everywhere | Record results, the same way |
+| `errors`, `errors_for` | where inputs and results both are | Record a failed call's message, the same way, whatever `inputs` and `results` say: [below](#why-a-call-failed-with-inputs-or-results-off) |
 | `descriptions`, `descriptions_for` | everywhere | Record each call's tool description, the same way |
 | `instructions` | on | Record the server's instructions on each call. `instructions(false)` turns it off |
 | `extras`, `sessions`, `intent`, `missing_tools` | on | [The extras](#the-extras): `extras(false)` turns all three off, `sessions(false)`, `intent(false)` or `missing_tools(false)` one of them |
 | `flush_before_reply` | off | Each reply waits for its call's event to be sent, up to the client's `flush_timeout`: for [hosts that stop after the reply](#hosts-that-stop-after-the-reply) |
 | `wait_until` | none | Each call's sending is handed to the host instead, which keeps the request alive for it; the reply doesn't wait |
+
+#### Why a call failed, with inputs or results off
+
+A failed call's message can quote what the tool was sent and what it would have returned, so with
+inputs or results off it isn't recorded. `errors(true)` records it all the same:
+
+```rust
+let options = InstrumentOptions::new().inputs(false).results(false).errors(true);
+```
+
+Where inputs aren't recorded, `[INPUT]` replaces what the message quotes of the call's arguments,
+before `before_send` and redaction: `No customer called Acme Ltd` is sent as
+`No customer called [INPUT]`. That can't catch everything, so turn `errors` on only for tools whose
+messages you'd be happy to send. Two things can still be in one:
+
+- **Text about your own data.** `[INPUT]` replaces only what the call was sent. A name your tool
+  looked up and put in the message stays.
+- **What can't be recognised.** A value your tool changed before quoting it, such as a date written
+  another way, or fewer than 12 characters of a longer one.
+
+Such a call has no message when its arguments are too many to look for: more than 5,000 values or
+100,000 characters. Where inputs are recorded, the message is whole. An `isError` result, which
+holds it too, is recorded only with inputs and results both on. `errors(false)` never records
+either. The exact rule is in [`REDACTION.md`](../contract/REDACTION.md#a-failed-calls-text).
 
 ### The extras
 

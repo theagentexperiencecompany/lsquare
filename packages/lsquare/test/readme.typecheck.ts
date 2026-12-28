@@ -41,6 +41,8 @@ instrument(server, lsquare, {
   },
 })
 instrument(server, lsquare, { inputs: false, results: (tool) => tool !== 'get_customer', flushBeforeReply: true })
+instrument(server, lsquare, { inputs: false, results: false, errors: true })
+instrument(server, lsquare, { errors: (tool) => tool !== 'get_customer' })
 
 const low = new Server({ name: 'orders', version: '1.0.0' }, { capabilities: { tools: {} } })
 instrument(low, lsquare, { extras: { sessions: true, intent: true, missingTools: true } })

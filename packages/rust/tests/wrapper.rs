@@ -367,6 +367,294 @@ async fn a_failed_call_says_how_it_failed() {
     }
 }
 
+/// A server whose every failure quotes the customer it was asked for, and one of its own.
+struct Quotes;
+
+impl rmcp::ServerHandler for Quotes {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        // Taken out of the call, as a handler takes them: the wrapper has only what it kept.
+        let asked = request.arguments.unwrap_or_default();
+        let customer = asked["customer"].as_str().unwrap_or_default();
+        let text = format!("No customer {customer} in 42 orders, only Globex");
+        match request.name.as_ref() {
+            "refused" => Err(rmcp::ErrorData::invalid_params(text, None)),
+            "panic" => panic!("{text}"),
+            // Refused by the MCP SDK on this client's protocol version, in words of its own.
+            "input" => Ok(rmcp::model::InputRequiredResult::from_request_state("1").into()),
+            "slow" => {
+                context.ct.cancelled().await;
+                Err(rmcp::ErrorData::internal_error(text, None))
+            }
+            _ => Ok(
+                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(text)])
+                    .into(),
+            ),
+        }
+    }
+}
+
+const QUOTED: &str = "No customer Acme Ltd in 42 orders, only Globex";
+const BLANKED: &str = "No customer [INPUT] in [INPUT] orders, only Globex";
+
+/// Calls each of these tools of `Quotes` for one customer, and gives the calls' events.
+async fn quoted(
+    ingestion: &Ingestion,
+    lsquare: &lsquare::Client,
+    options: InstrumentOptions,
+    tools: &[&'static str],
+) -> Vec<Value> {
+    let before = ingestion.events().len();
+    let mcp = connect(instrument(Quotes, lsquare, options)).await;
+    for (index, tool) in tools.iter().enumerate() {
+        let asked = json!({ "customer": "Acme Ltd", "limit": 42 });
+        // A handler that panics can leave its client waiting.
+        let wait = Duration::from_millis(if *tool == "panic" { 200 } else { 5_000 });
+        let answer = tokio::time::timeout(wait, call(&mcp, tool, asked)).await;
+        // The client is told what it would be without the wrapper.
+        match (*tool, answer) {
+            ("refused", Ok(Err(rmcp::ServiceError::McpError(error)))) => {
+                assert_eq!(error.message, QUOTED)
+            }
+            ("tool_error", Ok(Ok(result))) => {
+                assert_eq!(result.content.len(), 1);
+                assert_eq!(result.content[0].as_text().unwrap().text, QUOTED)
+            }
+            ("panic", _) => {}
+            (tool, answer) => panic!("{tool}: {answer:?}"),
+        }
+        until(|| ingestion.events().len() == before + index + 1).await;
+    }
+    ingestion.events().split_off(before)
+}
+
+#[tokio::test]
+async fn with_errors_on_and_inputs_off_a_failures_text_loses_what_it_quotes_of_them() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, seen) = client(&ingestion, |options| options);
+    // Whether results are recorded or not.
+    for results in [true, false] {
+        let options = InstrumentOptions::new()
+            .errors(true)
+            .inputs(false)
+            .results(results);
+        let events = quoted(
+            &ingestion,
+            &lsquare,
+            options,
+            &["refused", "tool_error", "panic"],
+        )
+        .await;
+        assert_eq!(
+            events[0]["error"],
+            json!({ "message": BLANKED, "type": "ErrorData", "code": -32602, "category": "protocol" })
+        );
+        assert_eq!(
+            events[1]["error"],
+            json!({ "message": BLANKED, "category": "tool_error" })
+        );
+        assert_eq!(
+            events[2]["error"],
+            json!({ "message": BLANKED, "type": "panic", "category": "thrown" })
+        );
+        for event in &events {
+            assert!(event.get("input").is_none() && event.get("result").is_none());
+            assert!(!event.to_string().contains("Acme"), "{event}");
+            // It isn't one of the redactions.
+            assert!(event.get("redactions").is_none());
+        }
+        if let Some(says) = ingestion_says(&events) {
+            assert_eq!(says, ["valid"; 3]);
+        }
+    }
+    assert!(seen.codes().is_empty());
+}
+
+#[tokio::test]
+async fn with_errors_and_inputs_on_a_failures_text_is_whole_without_its_result() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let options = InstrumentOptions::new().errors(true).results(false);
+    let tools = ["refused", "tool_error", "panic"];
+    for event in quoted(&ingestion, &lsquare, options, &tools).await {
+        assert_eq!(event["error"]["message"], QUOTED);
+        assert_eq!(event["input"]["customer"], "Acme Ltd");
+        assert!(event.get("result").is_none());
+    }
+    // With results on as well, an error result is there too.
+    let options = InstrumentOptions::new().errors(true);
+    let events = quoted(&ingestion, &lsquare, options, &["tool_error"]).await;
+    assert_eq!(events[0]["error"]["message"], QUOTED);
+    assert_eq!(events[0]["result"]["content"][0]["text"], QUOTED);
+}
+
+#[tokio::test]
+async fn with_errors_off_no_failures_text_is_recorded() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let options = InstrumentOptions::new().errors(false);
+    let tools = ["refused", "tool_error", "panic"];
+    let events = quoted(&ingestion, &lsquare, options, &tools).await;
+    for (event, category) in events.iter().zip(["protocol", "tool_error", "thrown"]) {
+        assert_eq!(event["error"]["category"], category);
+        assert!(event["error"].get("message").is_none());
+        assert_eq!(event["input"]["customer"], "Acme Ltd");
+        assert!(event.get("result").is_none());
+        assert!(!event.to_string().contains("Globex"), "{event}");
+    }
+}
+
+#[tokio::test]
+async fn left_out_errors_follow_inputs_and_results() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let tools = ["refused", "tool_error", "panic"];
+    let events = quoted(&ingestion, &lsquare, InstrumentOptions::new(), &tools).await;
+    for event in &events {
+        assert_eq!(event["error"]["message"], QUOTED);
+    }
+    assert_eq!(events[1]["result"]["content"][0]["text"], QUOTED);
+    for options in [
+        InstrumentOptions::new().inputs(false),
+        InstrumentOptions::new().results(false),
+        InstrumentOptions::new().inputs(false).results(false),
+    ] {
+        for event in quoted(&ingestion, &lsquare, options, &tools).await {
+            assert!(event["error"].get("message").is_none(), "{event}");
+            assert!(event.get("result").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn errors_for_is_asked_once_for_each_call() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, seen) = client(&ingestion, |options| options);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asking = asked.clone();
+    let options = InstrumentOptions::new()
+        .inputs(false)
+        .errors_for(move |tool| {
+            asking.lock().unwrap().push(tool.to_owned());
+            assert!(tool != "panic", "the choice panicked");
+            tool == "refused"
+        });
+    let tools = ["refused", "tool_error", "panic", "panic"];
+    let events = quoted(&ingestion, &lsquare, options, &tools).await;
+    assert_eq!(*asked.lock().unwrap(), tools);
+    assert_eq!(events[0]["error"]["message"], BLANKED);
+    assert!(events[1]["error"].get("message").is_none());
+    // A function that panics turns it off for the call, and is told of once.
+    assert_eq!(
+        events[2]["error"],
+        json!({ "type": "panic", "category": "thrown" })
+    );
+    assert_eq!(events[3]["error"], events[2]["error"]);
+    until(|| !seen.lines().is_empty()).await;
+    assert_eq!(seen.lines(), ["[lsquare] The errors function panicked: errors aren't recorded for the calls it answered that way."]);
+}
+
+#[tokio::test]
+async fn neither_a_hook_nor_the_log_is_given_what_a_failure_quoted() {
+    let ingestion = Ingestion::accepting().await;
+    let given = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = given.clone();
+    let (lsquare, seen) = client(&ingestion, |options| {
+        options.before_send(move |event| {
+            kept.lock()
+                .unwrap()
+                .push(Value::Object(event.as_map().clone()));
+            // An event it fails on is told of, with a report.
+            assert!(event.get("toolName") != Some(&json!("tool_error")), "no");
+            Some(event)
+        })
+    });
+    let options = InstrumentOptions::new().errors(true).inputs(false);
+    let mcp = connect(instrument(Quotes, &lsquare, options)).await;
+    for tool in ["refused", "tool_error"] {
+        let _ = call(&mcp, tool, json!({ "customer": "Acme Ltd", "limit": 42 })).await;
+    }
+    until(|| given.lock().unwrap().len() == 2 && seen.codes().len() == 1).await;
+    for event in given.lock().unwrap().iter() {
+        assert_eq!(event["error"]["message"], BLANKED);
+    }
+    let said = format!(
+        "{:?} {:?} {:?}",
+        given.lock().unwrap(),
+        seen.errors(),
+        seen.lines()
+    );
+    assert!(!said.contains("Acme"), "{said}");
+}
+
+#[tokio::test]
+async fn the_sentences_no_tool_wrote_are_kept_or_blanked_as_any() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    for options in [
+        InstrumentOptions::new().errors(true).inputs(false),
+        InstrumentOptions::new().errors(false),
+    ] {
+        let mcp = connect(instrument(Quotes, &lsquare, options)).await;
+        let before = ingestion.events().len();
+        // The wrapper's own sentence for a cancelled call quotes nothing, whatever was sent.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            call(&mcp, "slow", json!({ "customer": "cancelled" })),
+        )
+        .await;
+        until(|| ingestion.events().len() == before + 1).await;
+        assert_eq!(
+            ingestion.events()[before]["error"],
+            json!({ "category": "timeout", "message": "The request was cancelled before the tool finished." })
+        );
+    }
+    // The MCP SDK's own errors are blanked as the tool's.
+    let options = InstrumentOptions::new().errors(true).inputs(false);
+    let mcp = connect(instrument(Quotes, &lsquare, options)).await;
+    call(&mcp, "input", json!({ "customer": "protocol" }))
+        .await
+        .unwrap_err();
+    until(|| ingestion.events().len() == 3).await;
+    assert_eq!(
+        ingestion.events()[2]["error"]["message"],
+        "InputRequiredResult requires negotiated [INPUT] version 2026-07-28 or newer"
+    );
+}
+
+#[tokio::test]
+async fn a_failures_text_is_left_out_where_it_cant_be_told_or_who_it_is_for_isnt_known() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    // More values than are looked for: the call goes on, and its text isn't recorded.
+    let options = InstrumentOptions::new().errors(true).inputs(false);
+    let mcp = connect(instrument(Quotes, &lsquare, options)).await;
+    let many: Vec<u32> = (0..5_000).collect();
+    let result = call(
+        &mcp,
+        "tool_error",
+        json!({ "customer": "Acme Ltd", "ids": many }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.content[0].as_text().unwrap().text, QUOTED);
+    until(|| ingestion.events().len() == 1).await;
+    assert_eq!(
+        ingestion.events()[0]["error"],
+        json!({ "category": "tool_error" })
+    );
+    // Limited diagnostics have no text, whatever the options.
+    let options = InstrumentOptions::new()
+        .errors(true)
+        .identify(|_| async { Err(std::io::Error::other("no").into()) });
+    let events = quoted(&ingestion, &lsquare, options, &["refused"]).await;
+    assert_eq!(events[0]["identity"], "failed");
+    assert_eq!(events[0]["error"], json!({ "category": "protocol" }));
+}
+
 #[tokio::test]
 async fn a_cancelled_call_is_a_timeout() {
     let ingestion = Ingestion::accepting().await;

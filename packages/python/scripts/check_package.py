@@ -49,6 +49,7 @@ PACKAGE = (
     "lsquare/_values.py",
     "lsquare/_version.py",
     "lsquare/mcp/__init__.py",
+    "lsquare/mcp/_blanking.py",
     "lsquare/mcp/_boundary.py",
     "lsquare/mcp/_call.py",
     "lsquare/mcp/_extras.py",

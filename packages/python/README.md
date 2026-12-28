@@ -138,12 +138,34 @@ It carries the server's instructions too, as the server gives them to clients
 (`serverInstructions`, cut at 2,000 characters); `instructions=False` leaves them out
 ([details](REFERENCE.md#server-instructions)).
 A failed call's text, in `error.message` and in an `isError` result, can quote what the
-tool was sent and what it would have returned, so it's recorded only with both on. The event still
-says how the call failed: `category`, `type` and `code`. A cancelled call's fixed sentence stays.
+tool was sent and what it would have returned, so it's recorded only with both on. Without it, the
+event still says how the call failed, by its `category`, with the error's `type`, and a JSON-RPC
+error's `code`, when one was raised, but not why.
+[`errors=True`](#why-a-call-failed-with-inputs-or-results-off) keeps the message. A cancelled call's
+fixed sentence stays.
 A call the client cancelled is a `timeout`, also when your tool caught the cancellation
 and returned. fastmcp's `call_tool()`, called from your own Python code, never reaches the dispatch
 and makes no event; called inside a call (from a tool or a task it started, from middleware, or
 from a fastmcp 4.x extension's interceptor), it leaves that call's record alone too.
+
+### Why a call failed, with inputs or results off
+
+```python
+instrument(mcp, lsquare, inputs=False, results=False, errors=True)
+```
+
+`errors=True` records `error.message` whatever `inputs` and `results` say, or for chosen tools with
+a function. Where a tool's inputs aren't recorded, `[INPUT]` replaces what the message quotes of
+what the call was sent: `No customer called Acme Ltd` is sent as `No customer called [INPUT]`. The
+usual redaction then runs on the rest. `errors=False` never records the message, nor an `isError`
+result, even with both on.
+
+Turn it on only for tools whose messages you'd be happy to send. A message is your tool's own text,
+so it can still hold your customers' data, such as a name it looked up, and the replacing can't
+catch everything: not a value your tool wrote another way first, nor under 12 characters of a longer
+one. It is what your tool raised, also where mcp 2.x tells the client only that the tool failed.
+[The exact rule](https://github.com/theagentexperiencecompany/lsquare/blob/main/packages/contract/REDACTION.md#a-failed-calls-text)
+says what is replaced.
 
 ### What the defaults change in your server
 
@@ -179,6 +201,7 @@ they're off ([in the reference](REFERENCE.md#low-level-servers)), whose
 | `identify` | | `(call) -> {"orgId", "userId", "conversationId", "metadata"}` or `None`, sync or async ([how it works](REFERENCE.md#who-the-call-is-for-identify)) |
 | `inputs` | `True` | `False`, or `(tool_name) -> bool`. Off for `get_more_tools`, the server doesn't get that tool |
 | `results` | `True` | `False`, or `(tool_name) -> bool` |
+| `errors` | on where inputs and results both are | `True`, `False`, or `(tool_name) -> bool`: whether a failed call's message is recorded ([what that sends](#why-a-call-failed-with-inputs-or-results-off)) |
 | `descriptions` | `True` | `False`, or `(tool_name) -> bool`. On a low-level `Server`, a call has the description its instance last listed ([details](REFERENCE.md#tool-descriptions)) |
 | `instructions` | `True` | `False` leaves the server's instructions out of every call's event ([details](REFERENCE.md#server-instructions)) |
 | `extras` | all on (high-level), off (low-level) | `{"sessions", "intent", "missing_tools"}` to booleans; one left out keeps its default. `False`: all off. On a low-level server only `True` turns one on ([in the reference](REFERENCE.md#low-level-servers)) |
@@ -287,7 +310,7 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
   version before 2026-07-28, a SHA-256 hash of a stateful HTTP server's `Mcp-Session-Id`, as
   `sessionId`. The hash groups a task's calls, and `extras={"sessions": False}` stops it. The wrapper
   doesn't record the ID itself, but what an agent or a tool writes can hold it: an argument under `inputs`,
-  `intent`, or a result or error text under `results` (with `inputs`, for a failed call). So can an ID an
+  `intent`, or a result or error text under `results` (with `inputs`, for a failed call) or `errors`. So can an ID an
   agent sends on another connection, if your IDs have the SDK's own `ses_` format.
   `identify` can read the rest; only what it returns is sent, its IDs and `metadata`, shaped and
   redacted like the rest.
@@ -298,6 +321,8 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
 ## Privacy checklist
 
 - Turn results off for tools that return customer records: `results=lambda tool: tool != "get_customer"`.
+- Turn `errors` on only for tools whose error messages hold nothing of your customers'. It is off
+  wherever inputs or results are, unless you turn it on.
 - Use `redact_keys` for personal data in inputs and results, whether structured or JSON in a text
   block, and `before_send` for anything finer. To omit sensitive inputs or results, use `inputs` and
   `results`.
