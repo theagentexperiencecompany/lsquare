@@ -596,7 +596,8 @@ async def test_a_turn_captured_inside_the_call_and_still_being_sent_keeps_the_ca
             if how == "built_after_identify":
                 # The reply didn't wait: the event is built once identify answers, its agent part in it.
                 go.set()
-                await until(lambda: len(held.batches) == 2)
+                # Sent with the turn, or after it.
+                await until(lambda: sum(map(len, list(held.batches))) == 2)
             elif how == "dropped":
                 assert await asyncio.to_thread(recorder.wait_for, lambda: any("No thread could build" in error.message for error in recorder.errors))
             assert await acollected(results[0])

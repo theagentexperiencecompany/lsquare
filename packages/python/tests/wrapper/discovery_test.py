@@ -66,7 +66,7 @@ def ship(
     note: Optional[str] = None,
     speed: Literal["slow", "acme-express"] = "slow",
     tags: Optional[list[str]] = None,
-    count: int = 4_217,
+    count: int = 4_217_000_019,
 ) -> str:
     return "ok"
 
@@ -147,7 +147,7 @@ async def test_reads_pydantics_references_and_optional_parameters_and_none_of_th
     assert parameters["speed"]["enumCount"] == 2 and parameters["speed"]["type"] == "string"
     assert (parameters["tags"]["type"], parameters["tags"]["items"]) == ("array|null", "string")
     assert parameters["count"] == {"name": "count", "type": "integer"}
-    assert not any(value in json.dumps(events.events) for value in ("Springfield", "Shelbyville", "acme-express", "slow", "4217"))
+    assert not any(value in json.dumps(events.events) for value in ("Springfield", "Shelbyville", "acme-express", "slow", "4217000019"))
 
 
 async def test_records_the_hints_and_the_title_of_a_tool() -> None:
@@ -427,11 +427,13 @@ async def test_leaves_half_of_the_hook_limit_to_calls() -> None:
             await connection.tools()
             await connection.tools()
             await connection.call("search", {"query": "a"})
-            assert lists == 1
-            assert await asyncio.to_thread(eventually, lambda: len(events.calls()) == 1)
+            assert await asyncio.to_thread(eventually, lambda: len(events.calls()) == 1 and lists == 1)
             assert events.calls()[0]["orgId"] == "acme"
     finally:
         release.set()
+    # Nor was it asked later, for the other lists.
+    await flushed(lsquare)
+    assert lists == 1
 
 
 async def test_a_list_doesnt_change_what_a_failed_identify_of_a_call_needs_from_capture() -> None:
@@ -496,7 +498,7 @@ async def test_names_the_parameters_a_call_passed_with_inputs_off_and_only_count
         passed: list[tuple[str, dict[str, Any]]] = [
             ("search", {"limit": 3, "query": "orders of jane", "intent": "find them"}),
             ("search", {"query": "x", "customer_jane": "secret"}),
-            ("search", {"limit": 4_217}),
+            ("search", {"limit": 4_217_000_019}),
             ("nowhere", {"query": "x"}),
             ("get_more_tools", {"request": "a secret tool"}),
         ]
@@ -515,7 +517,7 @@ async def test_names_the_parameters_a_call_passed_with_inputs_off_and_only_count
     ]
     said = json.dumps(events.events)
     # What the agent said it wants (the intent extra) is recorded whatever `inputs` says.
-    assert [word for word in ("jane", "secret", "4217") if word in said] == []
+    assert [word for word in ("jane", "secret", "4217000019") if word in said] == []
 
 
 async def test_a_call_with_no_arguments_of_a_known_tool_has_no_names_to_give() -> None:
@@ -840,5 +842,7 @@ async def test_the_dry_run_says_whether_it_is_on() -> None:
     ]:
         recorder = Recorder()
         orders(LSquare(api_key="lsq_test_key", dry_run=True, logger=recorder), **options)  # type: ignore[arg-type]
+        # Logged from a thread of the client's.
+        assert await asyncio.to_thread(recorder.wait_for, lambda: any('"discovery"' in line for _, line in recorder.lines))
         lines = [json.loads(line.split("] ", 1)[1]) for _, line in recorder.lines if '"discovery"' in line]
         assert [line["discovery"] for line in lines] == [expected]

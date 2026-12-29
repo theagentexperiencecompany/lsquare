@@ -326,9 +326,11 @@ async def test_a_shutdown_landing_between_the_call_s_record_and_its_admission_re
     monkeypatch.setattr(_call, "build_record", building)
     app = high()
     tool(app, search)
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     async with connect(app) as connection:
         await connection.call("search", {"query": "a"})
+        # The reply doesn't wait for the build, which shuts the client down.
+        assert await until(lambda: lsquare._lsquare_internal().closed and not lsquare._finishing_calls)
     await delivered(lsquare)
     assert recorder.codes() == ["shutdown"]
     assert events.calls() == []
