@@ -160,7 +160,7 @@ server shows its callers:
 
 - every tool gains two optional inputs, `session_id` and `intent`, which the wrapper takes out of
   each call before the SDK checks it, so your code never sees them;
-- some results gain one text block at the end, giving the agent a task ID;
+- when an agent sends no `session_id`, a result can gain one text block at the end, giving it one;
 - the server gains a tool, `get_more_tools`, which the wrapper answers itself.
 
 Clients and scanners that flag changed tool definitions may warn your server's users once when you
@@ -237,25 +237,28 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
 - **`intent`**: both agents filled it in on every call to the server's own tools (94 of 94 for
   Claude Code, 74 of 74 for Codex), and neither put the task's personal data in it, though one
   task's prompt gave a customer's name, email address and phone number.
-- **`session_id`, over stateless HTTP**: once the model had seen a task's ID line, every later call
-  it made for that task sent the ID back (Claude Code 24 of 24, Codex 22 of 22). Separately,
-  subagents' calls sent their parent's ID (7 of 7, 6 of 6). When the conversation moved on to an
-  unrelated task, neither sent the earlier task's ID.
-- **Parallel first calls**: over HTTP, Claude Code often started a task with several calls at once,
-  before any result had come back, so each got its own ID and the task was split across them (7 of
-  16 tasks, counting an unrelated follow-up as a task of its own). Codex made one call first and
-  sent its ID on the rest, and no task was split over HTTP.
+- **`session_id`**: checked again on 28 December 2026, on the TypeScript server only, with the
+  description agents get now, which has them choose the ID: Claude Code 2.1.354 with Claude Opus 5.6
+  and with Claude Haiku 5.5, and Codex CLI 0.178.0 (gpt-6.3-astra, medium reasoning effort). The
+  tasks began with several calls at once, or with one that failed, or used subagents, or were
+  followed by another question. Every task's calls were in one session: over stateless HTTP, 15 of
+  15 tasks with Opus, 18 of 18 with Haiku and 5 of 5 with Codex, whose own conversation ID groups
+  them; over stdio, 4 of 4 with Opus and 4 of 4 with Haiku. Haiku wasn't given the subagents task,
+  which nobody ran over stdio, and Codex ran nothing over stdio.
+- **Unrelated tasks in one conversation**: Opus chose a new ID each time (4 of 4). Haiku kept the
+  one it had (4 of 4), and so does Codex's conversation ID, so there the two tasks are one session.
+- **The IDs agents choose aren't random**: most of Claude's began with the same four characters, and
+  in other runs that day two unrelated tasks were given the very same ID. That is why the event's
+  `sessionId` is [tied to the organization and the user](REFERENCE.md#session_id-calls-grouped-into-tasks)
+  `identify` gives: without either, two such tasks would be one session.
 - **Protocol versions**: Codex used 2025-06-18 everywhere; Claude Code used 2026-07-28 over HTTP on
   the TypeScript server and 2025-11-25 otherwise (over stdio, and against mcp 1.x, which has no
-  2026-07-28). So over stdio neither got an ID line: their calls were grouped by the stdio
-  connection, which puts everything sent over it together, whatever the task. Claude Code's
-  subagents used their parent's connection; each of Codex's opened its own, so over stdio its task
-  with subagents was split by connection. On a stateful HTTP server, a client on a version before
-  2026-07-28 is grouped the same way, by its `Mcp-Session-Id`, without an ID line; these runs didn't
-  try one.
+  2026-07-28). On a version before 2026-07-28, a call without a `session_id` is grouped by its stdio
+  connection, or by a stateful HTTP server's `Mcp-Session-Id`, without an ID line; these runs didn't
+  try a stateful one.
 - **`structuredContent`**: for a tool with an output schema, Claude Code showed the model only the
-  structured result, so the ID line never reached it (0 of 2 sent back). Codex showed the text
-  blocks as well and sent the ID back (2 of 2).
+  structured result, so an ID line never reached it. Codex showed the text blocks as well. It
+  matters only for a call sent without an ID.
 - **`get_more_tools`**: both called it in every run where no tool fitted, or one fitted only in
   part (8 of 8 each). Claude Code never called it otherwise. Codex did in 3 of the 18 runs where the
   tools fitted: each time, after confirming a customer had been charged twice and before answering,
@@ -302,11 +305,12 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
   again; it is on time if it settles before `beforeSendTimeoutMs`, however long that takes.
   `event.kind` tells a `turn`, a `tool_call`, a `connection` and a `tools` apart.
 - The wrapper never records HTTP headers, auth info, environment variables or anything else from the
-  request context by itself, with three exceptions: the calling app, MCP's own
-  `MCP-Protocol-Version` header, as the call's protocol version, and, for a client on a protocol
-  version before 2026-07-28, a SHA-256 hash of a stateful HTTP server's `Mcp-Session-Id` or an SSE
-  connection's ID, as `sessionId`. The hash groups a task's calls, and `extras: { sessions: false }` stops it. The wrapper
-  doesn't record the ID itself, but what an agent or a tool writes can hold it: an argument under `inputs`,
+  request context by itself, with four exceptions: the calling app, MCP's own
+  `MCP-Protocol-Version` header, as the call's protocol version, and, as `sessionId`, a SHA-256 hash
+  of the conversation ID Codex sends in a request's `_meta`, or, for another client on a protocol
+  version before 2026-07-28, of a stateful HTTP server's `Mcp-Session-Id` or an SSE
+  connection's ID. The hash groups a task's calls, and `extras: { sessions: false }` stops it. The wrapper
+  doesn't record either ID itself, but what an agent or a tool writes can hold it: an argument under `inputs`,
   `intent`, or a result or error text under `results` (with `inputs`, for a failed call) or `errors`. So can an ID an
   agent sends on another connection, if your IDs have the SDK's own `ses_` format. `identify` can read
   the rest; only what it returns is sent, its IDs and `metadata`, shaped and redacted like the rest.

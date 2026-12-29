@@ -30,9 +30,16 @@ func TestSessionIDs(t *testing.T) {
 	for id, want := range map[string]bool{
 		"ses_" + strings.Repeat("a", 22):        true,
 		"ses_AZaz09-_AZaz09-_AZaz09":            true,
-		"ses_" + strings.Repeat("a", 21):        false,
-		"ses_" + strings.Repeat("a", 23):        false,
+		"ses_" + strings.Repeat("a", 15):        false,
+		"ses_" + strings.Repeat("a", 16):        true,
+		"ses_" + strings.Repeat("a", 21):        true,
+		"ses_" + strings.Repeat("a", 24):        true,
+		"ses_" + strings.Repeat("a", 64):        true,
+		"ses_" + strings.Repeat("a", 65):        false,
 		"SES_" + strings.Repeat("a", 22):        false,
+		strings.Repeat("a", 26):                 false,
+		"ses_" + strings.Repeat("é", 11):        false,
+		"ses_" + strings.Repeat("٣", 11):        false,
 		"ses_" + strings.Repeat("a", 21) + "+":  false,
 		"ses_" + strings.Repeat("a", 21) + "\n": false,
 		"ses_" + strings.Repeat("a", 22) + "\n": false,
@@ -261,7 +268,7 @@ func TestListedOwnership(t *testing.T) {
 
 func TestAdvertise(t *testing.T) {
 	both := []string{sessionInput, intentInput}
-	session := `"session_id":{"type":"string","description":"The ID of the task this call belongs to. Leave it out on your first call. On every later call for the same task, send the ID an earlier result gave you, and pass it to any subagent working on that task."}`
+	session := `"session_id":{"type":"string","description":"The ID of this conversation. Always send it. You choose it: before your first call, make up ` + "`ses_`" + ` followed by 22 random letters and digits. Send that same ID on every call you make in this conversation, including calls made at the same time and calls for follow-up questions, and pass it to any subagent. Choose a new one only when the user moves on to an unrelated task."}`
 	intent := `"intent":{"type":"string","description":"In one sentence, why you're calling this tool and what the user is trying to do. No personal data or secrets."}`
 	cases := []struct {
 		name   string

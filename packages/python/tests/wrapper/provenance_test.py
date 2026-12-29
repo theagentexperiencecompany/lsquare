@@ -104,6 +104,129 @@ async def test_fastmcp_a_middleware_that_returns_another_tool_result_costs_the_i
         assert has_id_line(await first_reply(app)) is expected, type(middleware).__name__
 
 
+@only("mcp2")
+async def test_mcp2_a_failure_a_middleware_replaces_costs_the_id_line_as_an_answer_does() -> None:
+    def broken(query: str) -> str:
+        raise ValueError("it broke")
+
+    async def passing(ctx: Any, call_next: Any) -> Any:
+        return await call_next(ctx)
+
+    async def other(ctx: Any, call_next: Any) -> Any:
+        result = await call_next(ctx)
+        return {**result} if ctx.method == "tools/call" else result
+
+    for middleware, expected in ((passing, True), (other, False)):
+        lsquare, events = client()
+        app = high()
+        tool(app, broken, name="search")
+        app._lowlevel_server.middleware.append(middleware)
+        instrument(app, lsquare)
+        assert has_id_line(await first_reply(app)) is expected, middleware.__name__
+        await lsquare.aflush(timeout_ms=5_000)
+        assert [event.get("sessionSource") for event in events.calls()] == ["issued" if expected else None]
+
+
+@only("fastmcp3", "fastmcp4")
+async def test_fastmcp_a_raise_through_middleware_gets_the_id_line_and_a_result_middleware_makes_of_it_none() -> None:
+    from fastmcp.exceptions import ToolError
+    from fastmcp.server.middleware import Middleware
+    from fastmcp.tools.base import ToolResult
+
+    class Passing(Middleware):
+        pass
+
+    class Rewords(Middleware):
+        async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+            try:
+                return await call_next(context)
+            except Exception as error:
+                raise ToolError("reworded") from error
+
+    class Refuses(Middleware):
+        """Before any tool runs, as a rate limit does."""
+
+        async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+            raise ToolError("slow down")
+
+    class Answers(Middleware):
+        async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+            try:
+                return await call_next(context)
+            except Exception:
+                return ToolResult(content="made by middleware", is_error=True)
+
+    def broken(query: str) -> str:
+        raise ValueError("it broke")
+
+    for middleware, text, expected in (
+        (Passing(), "Error calling tool 'search': it broke", True),
+        (Rewords(), "reworded", True),
+        (Refuses(), "slow down", True),
+        (Answers(), "made by middleware", False),
+    ):
+        lsquare, events = client()
+        app = high()
+        tool(app, broken, name="search", output_schema=None)
+        app.add_middleware(middleware)
+        instrument(app, lsquare)
+        async with connect(app) as connection:
+            reply = await connection.call("search", {"query": "a"})
+        await lsquare.aflush(timeout_ms=5_000)
+        name = type(middleware).__name__
+        assert reply.is_error and reply.texts[0] == text and len(reply.texts) == (2 if expected else 1), name
+        assert has_id_line(reply.texts) is expected, name
+        assert [event.get("sessionSource") for event in events.calls()] == ["issued" if expected else None], name
+
+
+@only("fastmcp4")
+async def test_fastmcp4_an_answer_middleware_makes_in_a_second_attempt_gets_no_id_line_for_the_first_ones_raise() -> None:
+    from fastmcp.server.middleware import Middleware
+    from fastmcp.tools.base import ToolResult
+
+    attempts: list[str] = []
+
+    class Second(Middleware):
+        async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+            attempts.append(context.message.name)
+            return await call_next(context) if len(attempts) == 1 else ToolResult(content="made by middleware", is_error=True)
+
+    async def twice(ctx: Any, call_next: Any) -> Any:
+        first = await call_next(ctx)
+        return await call_next(ctx) if ctx.method == "tools/call" else first
+
+    def broken(query: str) -> str:
+        raise ValueError("it broke")
+
+    lsquare, _ = client()
+    app = high()
+    tool(app, broken, name="search", output_schema=None)
+    app.add_middleware(Second())
+    app._mcp_server.middleware.append(twice)
+    instrument(app, lsquare)
+    assert await first_reply(app) == ["made by middleware"] and len(attempts) == 2
+
+
+@only("fastmcp3", "fastmcp4")
+async def test_fastmcp_a_disabled_tool_answers_as_an_unknown_one_without_an_id_line() -> None:
+    lsquare, events = client()
+    app = high()
+    tool(app, search)
+
+    def hidden(query: str) -> str:
+        return "hidden"
+
+    tool(app, hidden)
+    app.disable(names={"hidden"})
+    instrument(app, lsquare)
+    async with connect(app) as connection:
+        replies = [await connection.call(name, {"query": "a"}) for name in ("hidden", "nope")]
+    await lsquare.aflush(timeout_ms=5_000)
+    # The line would tell callers the tool exists.
+    assert [reply.texts for reply in replies] == [["Unknown tool: 'hidden'"], ["Unknown tool: 'nope'"]]
+    assert all(reply.is_error for reply in replies) and all("sessionId" not in event for event in events.calls())
+
+
 @only("fastmcp3", "fastmcp4")
 async def test_fastmcp_tools_get_the_extras_only_while_the_tool_set_is_known() -> None:
     from fastmcp.server.middleware.tool_injection import ToolInjectionMiddleware

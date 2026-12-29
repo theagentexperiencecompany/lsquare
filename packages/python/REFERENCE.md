@@ -231,14 +231,28 @@ warning, and each extra keeps its default.
 
 ### `session_id`: calls grouped into tasks
 
-Every tool gets an optional `session_id` input, described to the agent as: "The ID of the task this
-call belongs to. Leave it out on your first call. On every later call for the same task, send the ID
-an earlier result gave you, and pass it to any subagent working on that task."
+Every tool gets an optional `session_id` input, described to the agent as: "The ID of this
+conversation. Always send it. You choose it: before your first call, make up `ses_` followed by 22
+random letters and digits. Send that same ID on every call you make in this conversation, including
+calls made at the same time and calls for follow-up questions, and pass it to any subagent. Choose a
+new one only when the user moves on to an unrelated task."
 
-- A call with a valid ID (`ses_` and 22 letters, digits, `-` or `_`) is recorded with it. Any other
-  value is taken out and ignored. The transport's own ID, sent back on its own connection on a protocol
+The agent chooses the ID, so its first calls have one too: several made at once, or one that fails,
+belong to the same task as the calls after them. The first of these rules that fits a call decides
+its `sessionId`:
+
+- A call from Codex is grouped by Codex's own conversation ID, which it sends with every call, in
+  the request's `_meta` (`x-codex-turn-metadata`), its subagents' calls included. It's recorded as
+  its SHA-256 hash, with `protocol` as its `sessionSource`. Two unrelated tasks in one Codex
+  conversation are one session.
+- A call with a valid `session_id` (`ses_` and 16 to 64 letters, digits, `-` or `_`) is grouped by
+  it. Any other value is taken out and ignored. Agents aren't good at making things up at random,
+  so two can choose the same ID: where [`identify`](#who-the-call-is-for-identify) gives an `orgId`
+  or a `userId`, the event has a SHA-256 hash of the ID with both, which keeps two organizations'
+  tasks, and two users', apart. Without either, it has the ID as it was sent. IDs a tool gives
+  `capture()` count here only for a call whose `identify` failed. The transport's own ID, sent back on its own connection on a protocol
   version before 2026-07-28, is recorded as its hash; a server whose session IDs have this format should keep them from agents, as one sent
-  back any other way is recorded as it is.
+  back any other way is recorded like an agent's.
 - A call whose tool called `capture()` with a `conversationId` is grouped by that.
 - A call from a client on a protocol version before 2026-07-28 is grouped by its protocol session:
   a stateful HTTP server's `Mcp-Session-Id`, one ID per SSE connection (an `mcp-session-id` header
@@ -246,23 +260,26 @@ an earlier result gave you, and pass it to any subagent working on that task."
   `run_stdio_async()` (or fastmcp's `run()`); another server you serve from inside that run is
   not stdio. A stateless server has none, and neither has a low-level server you drive with your
   own `stdio_server()`.
-- Any other call gets a new ID, in a text block at the end of the tool's own result: "Task ID:
-  ses_…. Send it as session_id on later calls for this task, and pass it to any subagent working on
-  it." The block goes at the end, so code that reads the first block still gets your tool's output,
-  and the recorded result is your tool's, without it. Raised errors, results the SDK made instead
-  (refused arguments, an output it couldn't convert), task acknowledgements and `input_required`
-  rounds never get one.
+- Any other call gets a new ID, recorded like an agent's, in a text block at the end of the result:
+  "Task ID: ses_…. Send it as session_id on later calls for this task, and pass it to any subagent
+  working on it." The block goes at the end, so code that reads the first block still gets your
+  tool's output, and the recorded result is your tool's, without it. A failed call's result gets one
+  too, whether your tool raised or the SDK refused the arguments or the output, so a retry stays with
+  the call it repeats. Unknown tools (fastmcp's disabled ones, which it answers the same way,
+  included), errors sent as JSON-RPC errors, cancelled calls, task acknowledgements and
+  `input_required` rounds never get one.
 - A result some middleware replaced gets no ID line: middleware that let the tool run and returned
-  another result, or another `content` list (fastmcp's middleware included). One that edits a
-  content block in place isn't noticed.
-- Clients that read only `structuredContent` don't see the text block, so they never learn an ID
-  to send back; their calls are still grouped by protocol session or `conversationId`. All four
+  another result, or another `content` list (fastmcp's middleware included), also in place of a
+  failure. One that edits a content block in place isn't noticed. An error fastmcp's middleware
+  raises, a rate limit's say, gets the line like your tool's own.
+- Clients that read only `structuredContent` don't see the text block, so an agent there that sent
+  no ID never learns the one its call got; an ID it chooses itself works as anywhere else. All four
   Python SDK lines give a tool with an ordinary return annotation, such as `-> str`, an output
   schema by default, and its results a `structuredContent`; Claude Code then shows its model only
   that ([in the README](README.md#what-agents-do-with-them)). For a tool that returns a string,
   like the quickstart's, `structured_output=False` on mcp's `tool()`, or `output_schema=None` on
   fastmcp's, prevents it.
-- Agents decide for themselves whether to send the ID back: [what agents do with
+- Agents decide for themselves whether to send an ID: [what agents do with
   them](README.md#what-agents-do-with-them) says what the ones checked so far did.
 
 ### `intent`: why each call was made
@@ -348,8 +365,7 @@ or for one instance that lists different tools to different users.
 - On mcp 2.x, a request on the 2026-07-28 protocol is passed on unchanged: change notifications go
   only to streams the wrapper can't see there.
 - On mcp 1.x, the SDK turns a raised error, a failed input check and a failed output check alike
-  into an `isError` result before the wrapper sees it: all are recorded as `tool_error`, and none
-  gets the task ID line.
+  into an `isError` result before the wrapper sees it: all are recorded as `tool_error`.
 
 ### A replaced `tools/call` handler
 

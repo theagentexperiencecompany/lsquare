@@ -24,6 +24,21 @@ events as they were: `discovery: false` (`discovery=False`, `Discovery: lsquarem
 - **`beforeSend` gets the two new kinds.** One that expects only turns and tool calls should pass on
   the events it doesn't know, or drop them.
 
+### Calls of one task stay together
+
+- **The agent chooses its task's ID, and sends it from its first call.** Until now it left
+  `session_id` out until a result gave it one, so calls made at the same time, and a first call that
+  failed, were each recorded as a task of their own. The input's description changed, which clients
+  that flag changed tools may show your users once. A call without an ID still gets one, now on
+  a failed result too, so its retry isn't recorded as another task.
+- **Codex's calls are grouped by its own conversation ID,** which it sends with every call, its
+  subagents' and follow-ups' included. The event has its SHA-256 hash, never the ID itself, and
+  `extras: { sessions: false }` (`{"sessions": False}`, `DisableSessions: true`,
+  `.sessions(false)`) stops it.
+- **With an `orgId` or a `userId` from `identify`, `sessionId` is a hash of the agent's ID and
+  both,** since two agents can make up the same ID. The ID a result shows is then not the one in the
+  event. Sessions recorded before the upgrade keep theirs, so a task running across it is split once.
+
 ### The contract
 
 - `@lsquare/contract` 0.1.13 has the two kinds and the two fields, and the cases every SDK passes, in

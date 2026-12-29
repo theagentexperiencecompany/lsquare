@@ -23,7 +23,7 @@
 //! It also adds two optional inputs to the tools it can, `session_id` and `intent` (see
 //! [`InstrumentOptions::extras`]): `list_tools` shows them, `call_tool` takes them out before the
 //! handler sees the call, and a call that came without a session gets one, told to the agent in a
-//! text block at the end of the tool's result. And it adds one tool, `get_more_tools`, which it
+//! text block at the end of the result. And it adds one tool, `get_more_tools`, which it
 //! answers itself: an agent calls it to say what it needed and couldn't do.
 
 use std::any::Any;
@@ -82,6 +82,8 @@ use crate::normalize::{is_valid_id, turn_id_value, turn_key, Check};
 use crate::shape::MAX_ENTRIES;
 use crate::time::{iso, now_ms};
 
+/// What Codex sends of itself in each call's `_meta`: its `session_id` is the conversation's.
+const CODEX_KEY: &str = "x-codex-turn-metadata";
 /// How long a call's event waits for `identify` after the tool returns.
 const IDENTIFY_WAIT: Duration = Duration::from_millis(1_000);
 /// How long a host that was handed a call's sending (`wait_until`) is asked to stay for it.
@@ -426,9 +428,14 @@ impl InstrumentOptions {
         self
     }
 
-    /// Group each task's calls into a session (the default), or not. The agent sends the task's
-    /// ID as `session_id`; a call without one, on a connection that has no session of its own, is
-    /// given a new ID in a text block at the end of the tool's result.
+    /// Group each task's calls into a session (the default), or not. The agent chooses the task's
+    /// ID and sends it as `session_id`; a call without one, on a connection that has no session of
+    /// its own, is given a new ID in a text block at the end of its result, a failed one's too.
+    /// Codex's calls are grouped by the conversation ID it sends with each instead, recorded as a
+    /// hash.
+    ///
+    /// Two agents can make up the same ID: where [`identify`](Self::identify) gives an
+    /// organisation or a user, the event has a hash of the ID with both.
     pub fn sessions(mut self, add: bool) -> InstrumentOptions {
         self.sessions = add;
         self
@@ -875,12 +882,26 @@ fn sessionless(version: &str) -> bool {
     date && version >= ProtocolVersion::V_2026_07_28.as_str()
 }
 
-/// A connection's ID as events carry it: grouping only needs the same value each time.
+/// A connection's ID, or a conversation's, as events carry it: grouping only needs the same value
+/// each time.
 fn session_hash(id: &str) -> String {
     Sha256::digest(id.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// An agent's session ID as its event carries it. Agents make their own, and models repeat what
+/// they make up as random, so the ID alone doesn't tell two organisations' sessions apart, nor
+/// two people's: where they are known, it is hashed with both. No ID holds a NUL, so no two sets
+/// of them read the same. Without either, it is recorded as it is.
+fn tied(id: &str, ids: &Map<String, Value>) -> String {
+    let of = |key: &str| ids.get(key).and_then(Value::as_str).unwrap_or_default();
+    let (org, user) = (of("orgId"), of("userId"));
+    if org.is_empty() && user.is_empty() {
+        return id.to_owned();
+    }
+    session_hash(&[id, org, user].join("\0"))
 }
 
 /// A future that gives a panic of the one it wraps as an error, to be resumed once it's recorded.
@@ -1205,6 +1226,9 @@ struct Call {
     extra: Extra,
     /// The connection's own session, where the protocol version has sessions and sessions apply.
     protocol_session: Option<String>,
+    /// The hash of the calling app's own ID for the conversation, where it sends one and sessions
+    /// apply.
+    app_session: Option<String>,
     /// A call to the wrapper's own `get_more_tools`.
     answer: bool,
     /// The call as `capture()` inside it sees it.
@@ -1247,6 +1271,14 @@ fn calling_app(context: &RequestContext<RoleServer>) -> Option<Value> {
             .filter(|info| *info != Implementation::default())
     })?;
     Some(named(&info.name, &info.version))
+}
+
+/// The calling app's own ID for the conversation, from the request's `_meta`, as events carry it:
+/// Codex's, the same on its subagents' calls and across follow-ups. None from an app that doesn't
+/// send one.
+fn app_session(context: &RequestContext<RoleServer>) -> Option<String> {
+    let id = context.meta.get(CODEX_KEY)?.get("session_id")?.as_str()?;
+    is_valid_id(id).then(|| session_hash(id))
 }
 
 /// What a panic said, as `std` prints it.
@@ -1714,6 +1746,7 @@ impl<H: ServerHandler> Instrumented<H> {
             }))
         });
         let protocol_version = context.protocol_version();
+        let app_session = extra.grouping.then(|| app_session(context)).flatten();
         Call {
             call_id: scope.call_id().to_owned(),
             captured_at: iso(now_ms()),
@@ -1737,6 +1770,7 @@ impl<H: ServerHandler> Instrumented<H> {
             identification,
             extra,
             protocol_session,
+            app_session,
             answer,
             scope,
             gate,
@@ -2198,9 +2232,9 @@ impl<H: ServerHandler> Instrumented<H> {
             }
         }
         match outcome {
-            // At the end of the tool's own result, which was read for the event already. Not
-            // once the client was shut down, whenever that was since the call came: it records
-            // none of the calls that would follow.
+            // At the end of the result, which was read for the event already. Not once the client
+            // was shut down, whenever that was since the call came: it records none of the calls
+            // that would follow.
             Ok(Ok(CallToolResponse::Complete(mut result))) => {
                 if let Some(id) = issued.filter(|_| client.recording()) {
                     result.content.push(ContentBlock::text(id_block(&id)));
@@ -2376,17 +2410,17 @@ impl<H: ServerHandler> Instrumented<H> {
         } else {
             round
         };
-        // The call's session: the ID the agent sent; else, where the protocol has sessions, the
-        // connection's; else a new one, for a tool that leaves `session_id` to the wrapper, told
-        // at the end of a result that is the tool's own: a completed one. Not a task, a round
-        // that asks for input, or an error, which the MCP SDK can have made without the tool. Nor
-        // a result with nothing in it: a client that reads its first block as the tool's value
-        // (rmcp's `into_typed`) would read the ID.
-        let own_result = matches!(
+        // The call's session: the calling app's own conversation, where it names it; else the ID
+        // the agent sent; else, where the protocol has sessions, the connection's; else a new one,
+        // for a tool that leaves `session_id` to the wrapper, told at the end of the result. A
+        // failed one too, the tool's own or the one the MCP SDK made of arguments it refused: its
+        // retry belongs to the same task. Not a task, a round that asks for input, or an error
+        // that isn't a result. Nor a result with nothing in it: a client that reads its first
+        // block as the tool's value (rmcp's `into_typed`) would read the ID.
+        let tellable = matches!(
             answered,
             Some(Ok(Ok(CallToolResponse::Complete(complete))))
-                if complete.is_error != Some(true)
-                    && !(complete.content.is_empty() && complete.structured_content.is_none())
+                if !(complete.content.is_empty() && complete.structured_content.is_none())
         );
         // A conversation given by a `capture()` inside the call groups it: it needs no session.
         let grouped = matches!(
@@ -2400,13 +2434,16 @@ impl<H: ServerHandler> Instrumented<H> {
         let mut issued = None;
         let session = if !call.extra.grouping {
             None
+        } else if let Some(conversation) = call.app_session {
+            // Before what the agent sent: one that makes its ID in a script may not know it later.
+            Some((conversation, "protocol"))
         } else if let Some(sent) = call.extra.sent {
             Some((sent, "sent"))
         } else if grouped {
             None
         } else if let Some(connection) = call.protocol_session {
             Some((session_hash(&connection), "protocol"))
-        } else if call.extra.sessions && own_result {
+        } else if call.extra.sessions && tellable {
             let id = new_session_id();
             issued = Some(id.clone());
             Some((id, "issued"))
@@ -2709,8 +2746,8 @@ async fn identified(
 }
 
 /// Who the call was for, into its head: `identify`'s IDs, then those of the `capture()` inside
-/// the call, which win, each by itself, and that turn's reference. Returns what there is to
-/// report of `identify`.
+/// the call, which win, each by itself, and that turn's reference; and its session, tied to them
+/// where the agent's ID is what groups it. Returns what there is to report of `identify`.
 ///
 /// A call whose `identify` failed is sent as limited diagnostics, unless a `capture()` inside it
 /// gave a valid value for every ID field the client's `identify` last returned (a userId before
@@ -2733,6 +2770,7 @@ fn who(
         }
     }
     let mut ids = Map::new();
+    let failed = waited.is_err();
     let diagnostic = match waited {
         Ok(None) => None,
         Ok(Some(identity)) => {
@@ -2776,6 +2814,14 @@ fn who(
             ))
         }
     };
+    // The agent's session, tied to what `identify` gave, the same on every call of a
+    // conversation. The capture's IDs stand in only where `identify` failed: they are the one
+    // call's, which would leave its session for them.
+    if head.session_source.as_deref() != Some("protocol") {
+        if let Some(Value::String(session)) = &mut head.session_id {
+            *session = tied(session, if failed { &given } else { &ids });
+        }
+    }
     // The turn's reference, from the turnId the event keeps: one it drops makes none. Nor does
     // an orgId that isn't valid: the event is then dropped for it, as invalid_id.
     let conversation = given.get("conversationId").and_then(Value::as_str);
@@ -3525,6 +3571,42 @@ mod tests {
             head.ids,
             Some(serde_json::json!({ "orgId": 5, "userId": "user_identify" }))
         );
+    }
+
+    #[test]
+    fn a_session_is_tied_to_identifys_answer_and_to_the_captures_ids_only_without_one() {
+        const SENT: &str = "ses_AbCdEfGhIjKlMnOpQrStUv";
+        const OF_ACME: &str = "835b29052fd58599f790dc3dc724b05490f0683dcbaa9ccbb00337a627751e7b";
+        const OF_ACME_AND_U1: &str =
+            "8ee446452074dd267f5e00245c99797f687e470fa55a7caf8d20f62f8cacd78d";
+        let (_client, gate) = gated();
+        let recorded = |source: &str, waited, ids: Option<Value>| {
+            let mut head = CallHead {
+                session_id: Some(SENT.into()),
+                session_source: Some(source.to_owned()),
+                ..CallHead::default()
+            };
+            who(&mut head, waited, ids.and_then(captured), Some(&gate));
+            head.session_id.unwrap()
+        };
+        let acme = || Ok(Some(Identity::new().org_id("acme")));
+        let both = || Some(serde_json::json!({ "orgId": "acme", "userId": "u1" }));
+        for source in ["sent", "issued"] {
+            assert_eq!(recorded(source, acme(), None), OF_ACME);
+            // A user one call's capture names doesn't move it out of its session, nor does an
+            // identify that knows nobody, or a server without one.
+            assert_eq!(recorded(source, acme(), both()), OF_ACME);
+            assert_eq!(recorded(source, Ok(Some(Identity::new())), both()), SENT);
+            assert_eq!(recorded(source, Ok(None), both()), SENT);
+            // However identify failed, the capture's stand in.
+            for why in ["failed", "took longer than its deadline"] {
+                assert_eq!(recorded(source, Err(why.into()), both()), OF_ACME_AND_U1);
+                assert_eq!(recorded(source, Err(why.into()), None), SENT);
+            }
+        }
+        // A session of the protocol's is a hash already, whoever the call is for.
+        assert_eq!(recorded("protocol", acme(), both()), SENT);
+        assert_eq!(recorded("protocol", Err("failed".into()), both()), SENT);
     }
 
     #[test]

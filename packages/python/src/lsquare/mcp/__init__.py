@@ -182,7 +182,10 @@ def _dry_run(state: State) -> dict[str, Any]:
             else "added while the server has an enabled tool of its own"
         )
     if extras.sessions:
-        described["idLine"] = "added to a task's first result when its call can't be grouped by its protocol session or a conversationId"
+        described["idLine"] = (
+            "added to a result when the agent sent no session_id and its call can't be grouped by its app's conversation, "
+            "its protocol session or a conversationId"
+        )
     line["extras"] = described
     return line
 

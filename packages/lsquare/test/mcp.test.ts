@@ -1036,7 +1036,7 @@ describe('instrument()', () => {
         intent: '1 of the 1 tools registered so far',
         later: "tools registered later follow the same rules, and a tool whose listed schema can't take an input is listed as it is",
         get_more_tools: 'added while the server has an enabled tool of its own',
-        idLine: "added to a task's first result when its call can't be grouped by its protocol session or a conversationId",
+        idLine: "added to a result when the agent sent no session_id and its call can't be grouped by its app's conversation, its protocol session or a conversationId",
       },
     })
     expect(lsquare.logs[1]).toContain('"kind":"tool_call"')

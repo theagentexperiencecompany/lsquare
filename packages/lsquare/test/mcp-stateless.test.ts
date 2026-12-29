@@ -109,6 +109,42 @@ describe.each(sdks)('$name, stateless, a client on 2025-11-25', ({ serve }) => {
     expect(one).toMatchObject({ protocolVersion: '2025-11-25', sessionId: id, sessionSource: 'issued' })
     expect(two).toMatchObject({ protocolVersion: '2025-11-25', sessionId: id, sessionSource: 'sent' })
   })
+
+  it("groups Codex's calls by the conversation ID it sends with each, which no connection links here", async () => {
+    const lsquare = setup()
+    const handler = serve((server) => {
+      server.registerTool('ask', { inputSchema: z.object({}) }, async () => text('ok'))
+      instrument(server, lsquare.client)
+    })
+    for (const connection of [await connect(handler), await connect(handler)])
+      expect(await connection.callTool({ name: 'ask', arguments: {}, _meta: { 'x-codex-turn-metadata': { session_id: 'conversation-1' } } })).toEqual(text('ok'))
+    const [one, two] = await lsquare.calls()
+    expect(one).toMatchObject({ protocolVersion: '2025-11-25', sessionId: hashed('conversation-1'), sessionSource: 'protocol' })
+    expect(two!.sessionId).toBe(one!.sessionId)
+  })
+})
+
+it('reads the conversation ID Codex sends on protocol 2026-07-28 too, whose envelope SDK 2.x lifts out of the same _meta', async () => {
+  const lsquare = setup()
+  const handler = sdks[1]!.serve((server) => {
+    server.registerTool('ask', { inputSchema: z.object({}) }, async () => text('ok'))
+    instrument(server, lsquare.client)
+  })
+  const _meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientInfo': { name: 'codex-mcp-client', version: '1' },
+    'io.modelcontextprotocol/clientCapabilities': {},
+    'x-codex-turn-metadata': { session_id: 'conversation-1' },
+  }
+  const response = await handler(
+    new Request('https://example.com/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': 'ask' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ask', arguments: {}, _meta } }),
+    }),
+  )
+  expect(await response.text()).not.toContain('Task ID')
+  expect((await lsquare.calls())[0]).toMatchObject({ protocolVersion: '2026-07-28', client: { name: 'codex-mcp-client' }, sessionId: hashed('conversation-1'), sessionSource: 'protocol' })
 })
 
 const transports: { name: string; server: () => any; http: (options: object) => unknown }[] = [

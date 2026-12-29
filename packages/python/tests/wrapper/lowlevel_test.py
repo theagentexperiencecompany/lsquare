@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from helpers import Recorder
-from lines import LINE, MAJOR, client, connect, high, needs_line, only, schema, tool
+from lines import LINE, MAJOR, client, connect, high, low, needs_line, only, schema, tool
 from lsquare.mcp import _lists, instrument
 
 if MAJOR == 1 and LINE is not None:
@@ -164,11 +164,12 @@ async def test_turned_on_lists_the_inputs_and_get_more_tools_takes_them_out_and_
     assert properties(listed["orders"]) == ["id", "intent", "session_id"] and "get_more_tools" in listed
     assert plan.calls == [("orders", {"id": "1"}), ("orders", {"id": "2"})]
     assert session_id is not None and second.texts == ["ok orders"]
-    assert noted.texts[0].startswith("Noted.") and refused.is_error and issued(refused.texts) is None
+    assert noted.texts[0].startswith("Noted.") and refused.is_error and issued(refused.texts) is not None
     one, two, three, four = events.calls()
     assert one["intent"] == "find an order" and one["sessionSource"] == "issued"
     assert two["sessionId"] == session_id and two["sessionSource"] == "sent"
     assert three["extra"] == "missing_tools" and four["error"]["category"] == "protocol"
+    assert (four["sessionId"], four["sessionSource"]) == (issued(refused.texts), "issued")
 
 
 async def test_turns_each_on_by_itself() -> None:
@@ -355,26 +356,48 @@ async def test_fails_a_read_that_breaks_its_bounds_passes_the_call_on_and_pauses
             assert len(plan.listings) == listings, f"{label}: paused, no new read"
 
 
-@only("mcp1")
-async def test_mcp1_an_error_result_on_a_low_level_server_gets_no_id_line() -> None:
+async def test_a_low_level_tools_error_result_gets_the_id_line() -> None:
+    lsquare, events = client()
     plan = Plan(one_page("orders"))
     plan.result = {"content": [{"type": "text", "text": "no such order"}], "isError": True}
     server = build(plan)
-    instrument(server, client()[0], extras=ALL)
+    instrument(server, lsquare, extras=ALL)
     async with connected(server) as connection:
         reply = await connection.call("orders", {"id": "1"})
-    assert reply.is_error and issued(reply.texts) is None
+    await lsquare.aflush(timeout_ms=5_000)
+    assert reply.is_error and reply.texts[0] == "no such order" and issued(reply.texts) is not None
+    [event] = events.calls()
+    assert event["error"] == {"category": "tool_error", "message": "no such order"}
+    assert (event["sessionId"], event["sessionSource"]) == (issued(reply.texts), "issued")
 
 
-@only("mcp2")
-async def test_mcp2_a_low_level_tools_error_result_is_its_own_and_gets_the_id_line() -> None:
-    plan = Plan(one_page("orders"))
-    plan.result = {"content": [{"type": "text", "text": "no such order"}], "isError": True}
-    server = build(plan)
-    instrument(server, client()[0], extras=ALL)
+async def test_a_low_level_raise_gets_the_id_line_where_the_client_gets_a_result_and_not_as_a_json_rpc_error() -> None:
+    lsquare, events = client()
+
+    async def broken(name: str, arguments: dict[str, Any]) -> Any:
+        raise ValueError("it broke")
+
+    server = low("plain", [{"name": "orders", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}}}], broken)
+    instrument(server, lsquare, extras=ALL)
+    texts: list[list[str]] = []
     async with connected(server) as connection:
-        reply = await connection.call("orders", {"id": "1"})
-    assert reply.is_error and issued(reply.texts) is not None
+        # A raise, arguments the schema refuses (mcp 1.x checks them), and a tool the list doesn't have.
+        for name, arguments in (("orders", {"id": "1"}), ("orders", {"id": 5}), ("nope", {"id": "1"})):
+            try:
+                texts.append((await connection.call(name, arguments)).texts)
+            except Exception:
+                texts.append([])
+    await lsquare.aflush(timeout_ms=5_000)
+    recorded = [(event.get("sessionId"), event.get("sessionSource")) for event in events.calls()]
+    if MAJOR == 1:
+        # Its decorator makes each a result.
+        assert texts[0][0] == "it broke" and "Input validation error" in texts[1][0] and texts[2] == ["it broke"]
+        ids = [issued(each) for each in texts]
+        assert ids[0] is not None and ids[1] is not None and ids[0] != ids[1] and ids[2] is None
+        assert recorded == [(ids[0], "issued"), (ids[1], "issued"), (None, None)]
+    else:
+        # JSON-RPC errors: there is no result to put a line on, nor a session the agent would know.
+        assert texts == [[], [], []] and recorded == [(None, None)] * 3
 
 
 @only("mcp2")

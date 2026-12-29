@@ -272,20 +272,21 @@ describe.each([kit1, kit2])('$name: low-level extras', (kit) => {
     }
   })
 
-  it('refuses get_more_tools without a string need as a protocol error, without an ID', async () => {
+  it('refuses get_more_tools without a string need as a protocol error, with the ID line', async () => {
     const lsquare = setup()
     const fixed = kit.make()
     instrument(fixed.server, lsquare.client, { extras: ON })
     const handle = kit.handler(fixed.server, 'tools/call')
+    const ids: unknown[] = []
     for (const args of [{}, { need: 3 }]) {
       const reply = await handle(call('get_more_tools', args), kit.context())
       expect(reply).toMatchObject({ isError: true })
-      expect(issued(reply)).toBeUndefined()
+      expect(issued(reply)).toMatch(ID)
+      ids.push(issued(reply))
     }
-    for (const event of await lsquare.calls()) {
-      expect(event).toMatchObject({ extra: 'missing_tools', status: 'error', error: { category: 'protocol' } })
-      expect(event).not.toHaveProperty('sessionId')
-    }
+    const events = await lsquare.calls()
+    for (const event of events) expect(event).toMatchObject({ extra: 'missing_tools', status: 'error', error: { category: 'protocol' }, sessionSource: 'issued' })
+    expect(events.map((event) => event.sessionId)).toEqual(ids)
     expect(fixed.seen).toEqual([])
   })
 

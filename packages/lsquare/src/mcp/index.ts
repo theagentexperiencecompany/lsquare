@@ -26,6 +26,8 @@ const TAPPED = Symbol.for('lsquare.mcp.tapped/1')
 
 const CLIENT_INFO_KEY = 'io.modelcontextprotocol/clientInfo'
 const PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
+/** What Codex sends of itself in each call's `_meta`: its `session_id` is the conversation's. */
+const CODEX_KEY = 'x-codex-turn-metadata'
 /** How long a call's event waits for `identify` after the tool returns. */
 const IDENTIFY_WAIT_MS = 1_000
 /** How long `waitUntil` keeps the request alive for a call's event, at most. */
@@ -1208,15 +1210,21 @@ function strip(none: Prepared, extras: Extras, owner: (Ownership & { readable: t
 }
 
 /**
- * The call's session, decided when the tool returns: the ID the agent sent; else none when the
- * tool called capture() with a conversationId, which groups it; else, for a client on a protocol
- * version with sessions, the transport's; else a new one, given to the agent in a text block at
- * the end of a copy of the tool's own final result. Returns the reply. A tool the extras leave
- * alone never gets a new one.
+ * The call's session, decided when the tool returns: the calling app's own conversation, where it
+ * names it; else the ID the agent sent; else none when the tool called capture() with a
+ * conversationId, which groups it; else, for a client on a protocol version with sessions, the
+ * transport's; else a new one, given to the agent in a text block at the end of a copy of the
+ * final result, a failed one included. Returns the reply. A tool the extras leave alone never gets
+ * a new one.
  */
 function group(call: Running, outcome: Outcome, result: unknown): unknown {
   const { extras, scope } = call
   if (!extras.grouping) return result
+  // Before what the agent sent: an agent that makes its ID in a script may not know it later.
+  if (call.appConversation !== undefined) {
+    call.session = { id: sessionHash(call.appConversation), source: 'protocol' }
+    return result
+  }
   // The transport's own ID, sent back, is still that session: it never leaves as it is.
   if (extras.sent !== undefined && extras.sent !== call.protocolSession) {
     call.session = { id: extras.sent, source: 'sent' }
@@ -1229,10 +1237,11 @@ function group(call: Running, outcome: Outcome, result: unknown): unknown {
     return result
   }
   if (!extras.sessions) return result
-  // Only the tool's own final result: not a thrown error, a result the SDK made, a task or a round.
-  if (outcome.task || outcome.round === 'input_required') return result
-  if (outcome.status === 'error' && outcome.error?.category !== 'tool_error') return result
-  if (!extras.answer && !extras.own && scope.toolResult === undefined) return result
+  // A final result only, not a task or a round: the tool's own, or the one the SDK made of what the
+  // tool threw or of arguments it refused, whose retry belongs to the same task. A cancelled call's
+  // never reaches the client.
+  if (outcome.task || outcome.round === 'input_required' || outcome.error?.category === 'timeout') return result
+  if (outcome.status !== 'error' && !extras.answer && !extras.own && scope.toolResult === undefined) return result
   try {
     // Its own, as it goes to the client: the copy keeps only those, as JSON writes them, the
     // content read once (see copied() and listEntries()).
@@ -1251,6 +1260,27 @@ function group(call: Running, outcome: Outcome, result: unknown): unknown {
 /** A protocol session's ID as events carry it: the ID itself can be a live handle to the session, and grouping only needs the same value each time. */
 function sessionHash(id: string): string {
   return createHash('sha256').update(id).digest('hex')
+}
+
+/**
+ * An agent's session ID as its event carries it. Agents make their own, and models repeat what they
+ * make up as random, so the ID alone doesn't tell two organizations' sessions apart, nor two
+ * people's: where they are known, it is hashed with both. No ID holds a NUL, so no two sets of
+ * them read the same. Without either, it is recorded as it is.
+ */
+function tied(id: string, ids: CallIds): string {
+  // capture()'s aren't checked yet: an event with one that isn't a string is dropped for it.
+  const [org, user] = [ids.orgId, ids.userId].map((value: unknown) => (typeof value === 'string' ? value : ''))
+  return org || user ? sessionHash([id, org, user].join('\0')) : id
+}
+
+/**
+ * The calling app's own ID for the conversation, from the request's `_meta`: Codex's, the same on
+ * its subagents' calls and across follow-ups. None from an app that doesn't send one.
+ */
+function appConversation(state: Instrumented, request: unknown): string | undefined {
+  const id = own(own(metaOf(request), CODEX_KEY), 'session_id')
+  return typeof id === 'string' && id !== '' && state.internal.validId(id) ? id : undefined
 }
 
 /**
@@ -1326,7 +1356,7 @@ function dryRun(state: Instrumented): Record<string, unknown> {
           ? 'added while the server has an enabled tool of its own, and the inputs function answers true for it'
           : 'added while the server has an enabled tool of its own'
   }
-  if (extras.sessions) described.idLine = "added to a task's first result when its call can't be grouped by its protocol session or a conversationId"
+  if (extras.sessions) described.idLine = "added to a result when the agent sent no session_id and its call can't be grouped by its app's conversation, its protocol session or a conversationId"
   line.extras = described
   return line
 }
@@ -1375,6 +1405,8 @@ interface Running extends Asked {
   continued: boolean
   /** The session the transport established, for a client on a protocol version that has them. */
   protocolSession: string | undefined
+  /** The calling app's own ID for the conversation, where it sends one (see appConversation()). */
+  appConversation: string | undefined
   /** What the extras took out of the arguments, and whether the wrapper answers the call. */
   extras: Prepared
   /** How the call is grouped, decided when the tool returns. */
@@ -1585,6 +1617,7 @@ function start(state: Instrumented, prepared: Prepared, extra: unknown, arrived:
     protocolVersion: version,
     continued: continued(request, extra),
     protocolSession: prepared.grouping ? protocolSession(state, version, extra, connection) : undefined,
+    appConversation: prepared.grouping ? appConversation(state, request) : undefined,
     extras: prepared,
     session: undefined,
     identifyStarted: false,
@@ -2116,7 +2149,10 @@ function buildRecord(
   if (call.client !== undefined) record.client = call.client
   if (call.protocolVersion !== undefined) record.protocolVersion = call.protocolVersion
   if (call.session) {
-    record.sessionId = call.session.id
+    // Tied to what identify gave, the same on every call of a conversation. capture()'s IDs stand in
+    // only where identify failed: they are the one call's, which would leave its session for them.
+    const who = identified?.ok ? identified.ids : identified ? captured : blank<CallIds>()
+    record.sessionId = call.session.source === 'protocol' ? call.session.id : tied(call.session.id, who)
     record.sessionSource = call.session.source
   }
   // Recorded whether or not inputs are: turning the extra off is what stops it.

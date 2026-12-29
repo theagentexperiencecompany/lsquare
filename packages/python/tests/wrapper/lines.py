@@ -139,11 +139,13 @@ class Connection:
     async def names(self) -> list[str]:
         return [item.name for item in await self.tools()]
 
-    async def call(self, name: str, arguments: dict[str, Any] | None = None) -> Result:
+    async def call(self, name: str, arguments: dict[str, Any] | None = None, meta: dict[str, Any] | None = None) -> Result:
+        """`meta`: the request's `_meta`, besides what the client puts there itself."""
+        options: dict[str, Any] = {} if meta is None else {"meta": meta}
         if type(self.session).__module__.startswith("fastmcp"):
-            raw = await self.session.call_tool(name, arguments or {}, raise_on_error=False)
+            raw = await self.session.call_tool(name, arguments or {}, raise_on_error=False, **options)
         else:
-            raw = await self.session.call_tool(name, arguments or {})
+            raw = await self.session.call_tool(name, arguments or {}, **options)
         return _result(raw)
 
 

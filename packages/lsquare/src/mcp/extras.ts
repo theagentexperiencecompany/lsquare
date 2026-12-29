@@ -13,13 +13,16 @@ export const SESSION_ID = 'session_id'
 export const INTENT = 'intent'
 export const MISSING_TOOLS = 'get_more_tools'
 
-/** A session ID an agent may send back: `ses_` and 22 letters, digits, `-` or `_`. */
-export const SESSION_FORMAT = /^ses_[A-Za-z0-9_-]{22}$/
+/**
+ * A session ID an agent may send: `ses_` and 16 to 64 letters, digits, `-` or `_`. Agents make
+ * their own, and are asked for 22 characters, which some miscount by a few.
+ */
+export const SESSION_FORMAT = /^ses_[A-Za-z0-9_-]{16,64}$/
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
 
 const DESCRIPTIONS: Record<string, string> = {
   [SESSION_ID]:
-    'The ID of the task this call belongs to. Leave it out on your first call. On every later call for the same task, send the ID an earlier result gave you, and pass it to any subagent working on that task.',
+    'The ID of this conversation. Always send it. You choose it: before your first call, make up `ses_` followed by 22 random letters and digits. Send that same ID on every call you make in this conversation, including calls made at the same time and calls for follow-up questions, and pass it to any subagent. Choose a new one only when the user moves on to an unrelated task.',
   [INTENT]: "In one sentence, why you're calling this tool and what the user is trying to do. No personal data or secrets.",
 }
 const MISSING_TOOLS_DESCRIPTION =
@@ -36,7 +39,7 @@ export function newSessionId(): string {
   return id
 }
 
-/** The text block that gives the agent its task's ID, at the end of a result. */
+/** The text block that gives an agent that sent no ID one for its task, at the end of a result. */
 export function idBlock(id: string): { type: 'text'; text: string } {
   return { type: 'text', text: `Task ID: ${id}. Send it as session_id on later calls for this task, and pass it to any subagent working on it.` }
 }

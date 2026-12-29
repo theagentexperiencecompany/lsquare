@@ -12,7 +12,7 @@ pub(crate) const SESSION_ID: &str = "session_id";
 pub(crate) const INTENT: &str = "intent";
 
 /// How each input is described to the agent: TypeScript's words, which a test compares.
-pub(crate) const SESSION_DESCRIPTION: &str = "The ID of the task this call belongs to. Leave it out on your first call. On every later call for the same task, send the ID an earlier result gave you, and pass it to any subagent working on that task.";
+pub(crate) const SESSION_DESCRIPTION: &str = "The ID of this conversation. Always send it. You choose it: before your first call, make up `ses_` followed by 22 random letters and digits. Send that same ID on every call you make in this conversation, including calls made at the same time and calls for follow-up questions, and pass it to any subagent. Choose a new one only when the user moves on to an unrelated task.";
 pub(crate) const INTENT_DESCRIPTION: &str = "In one sentence, why you're calling this tool and what the user is trying to do. No personal data or secrets.";
 
 /// The tool the wrapper adds, for an agent to say what it needed and couldn't do.
@@ -27,7 +27,11 @@ const NOTED: &str = "Noted. No other tools are available right now.";
 const NO_NEED: &str = "Invalid arguments for tool get_more_tools: need is required, as a string saying what you needed to do and couldn't.";
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+/// How many of them an ID the wrapper makes has after `ses_`.
 const ID_LENGTH: usize = 22;
+/// How many one an agent sends may have. Agents make their own, and are asked for 22, which some
+/// miscount by a few.
+const SENT_LENGTH: std::ops::RangeInclusive<usize> = 16..=64;
 
 fn description(name: &str) -> &'static str {
     if name == SESSION_ID {
@@ -37,10 +41,10 @@ fn description(name: &str) -> &'static str {
     }
 }
 
-/// A session ID an agent may send back: `ses_` and 22 letters, digits, `-` or `_`.
+/// A session ID an agent may send: `ses_` and 16 to 64 letters, digits, `-` or `_`.
 pub(crate) fn is_session_id(text: &str) -> bool {
     text.strip_prefix("ses_").is_some_and(|rest| {
-        rest.len() == ID_LENGTH
+        SENT_LENGTH.contains(&rest.len())
             && rest
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
@@ -68,7 +72,8 @@ pub(crate) fn new_session_id() -> String {
     id
 }
 
-/// What the text block at the end of a result says, to give the agent its task's ID.
+/// What the text block at the end of a result says, to give an agent that sent no ID one for its
+/// task.
 pub(crate) fn id_block(id: &str) -> String {
     format!("Task ID: {id}. Send it as session_id on later calls for this task, and pass it to any subagent working on it.")
 }
@@ -318,22 +323,37 @@ mod tests {
     }
 
     #[test]
-    fn a_session_id_is_ses_and_22_url_safe_characters() {
+    fn a_session_id_is_ses_and_16_to_64_url_safe_characters() {
         assert!(is_session_id("ses_abcdefghijklmnopqrstuv"));
         assert!(is_session_id("ses_ABC-def_0123456789xyzQ"));
+        // Agents are asked for 22 characters, and some miscount.
+        for (length, valid) in [
+            (15, false),
+            (16, true),
+            (21, true),
+            (24, true),
+            (64, true),
+            (65, false),
+        ] {
+            let id = format!("ses_{}", &"a1-_".repeat(17)[..length]);
+            assert_eq!(is_session_id(&id), valid, "{id}");
+        }
         for other in [
-            "ses_abcdefghijklmnopqrstu",
-            "ses_abcdefghijklmnopqrstuvw",
             "sess_abcdefghijklmnopqrstu",
             "ses_abcdefghijklmnopqrstu!",
             "ses_abcdefghijklmnopqrst\u{e9}",
+            "ses_abcdefghijklmnopqrstuv\n",
+            " ses_abcdefghijklmnopqrstuv",
+            "abcdefghijklmnopqrstuvwxyz",
             "",
             "SES_abcdefghijklmnopqrstuv",
         ] {
             assert!(!is_session_id(other), "{other}");
         }
+        // The wrapper's own keep their 22.
         let (one, other) = (new_session_id(), new_session_id());
         assert!(is_session_id(&one) && is_session_id(&other));
+        assert!(one.len() == 26 && other.len() == 26);
         assert_ne!(one, other);
         assert_eq!(
             id_block("ses_abcdefghijklmnopqrstuv"),
@@ -376,7 +396,11 @@ mod tests {
             format!("const NEED_DESCRIPTION = \"{NEED_DESCRIPTION}\""),
             format!("const REPLY = \"{NOTED}\""),
             format!("const NO_NEED = \"{NO_NEED}\""),
-            format!("export const SESSION_FORMAT = /^ses_[A-Za-z0-9_-]{{{ID_LENGTH}}}$/"),
+            format!(
+                "export const SESSION_FORMAT = /^ses_[A-Za-z0-9_-]{{{},{}}}$/",
+                SENT_LENGTH.start(),
+                SENT_LENGTH.end()
+            ),
             format!("const ALPHABET = '{alphabet}'"),
             format!("randomBytes({ID_LENGTH})"),
             format!("const ROOT_KEYS = new Set([{}])", keys.join(", ")),

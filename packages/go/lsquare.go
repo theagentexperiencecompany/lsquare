@@ -258,7 +258,9 @@ type Event struct {
 	// the call that brought it, and empty for a call of one round.
 	Round string
 	// SessionID is the task the call belongs to, with the extras, and SessionSource where the ID
-	// came from: "sent" by the agent, "issued" with this call, or "protocol", the connection's.
+	// came from: "sent" by the agent, "issued" with this call, or "protocol", the calling app's
+	// conversation's or the connection's, as a hash. One sent or issued is as the agent has it, or,
+	// where Identify gave an OrgID or a UserID, a hash of it with both.
 	SessionID     string
 	SessionSource string
 	// Extra is "missing_tools" for a call to the wrapper's own get_more_tools tool.

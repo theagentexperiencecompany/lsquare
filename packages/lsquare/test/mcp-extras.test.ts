@@ -69,7 +69,7 @@ function setup(options: LSquareOptions = {}) {
 }
 
 interface Connection {
-  call(name: string, args?: Record<string, unknown>): Promise<any>
+  call(name: string, args?: Record<string, unknown>, meta?: Record<string, unknown>): Promise<any>
   list(cursor?: string): Promise<any>
 }
 
@@ -89,7 +89,7 @@ const kit1: Kit = {
     await server.connect(a)
     const client = new Client1({ name: 'claude-code', version: '2.1' })
     await client.connect(b)
-    return { call: (name, args = {}) => client.callTool({ name, arguments: args }).catch(caught), list: (cursor) => client.listTools(cursor ? { cursor } : {}) }
+    return { call: (name, args = {}, meta) => client.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) }).catch(caught), list: (cursor) => client.listTools(cursor ? { cursor } : {}) }
   },
 }
 
@@ -101,7 +101,7 @@ const kit2: Kit = {
     await server.connect(a)
     const client = new Client2({ name: 'claude-code', version: '2.1' })
     await client.connect(b)
-    return { call: (name, args = {}) => client.callTool({ name, arguments: args }).catch(caught), list: (cursor) => client.listTools(cursor ? { cursor } : {}) }
+    return { call: (name, args = {}, meta) => client.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) }).catch(caught), list: (cursor) => client.listTools(cursor ? { cursor } : {}) }
   },
 }
 
@@ -121,6 +121,160 @@ const direct = (kit: Kit, sessionId?: string): Record<string, unknown> => ({
   ...(sessionId === undefined ? {} : { sessionId }),
 })
 
+describe.each([kit1, kit2])("$name: whose session a call is in", (kit) => {
+  const OTHER = 'ses_ZyXwVuTsRqPoNmLkJiHgFe'
+  /** What Codex sends of itself with each call, cut to what matters here. */
+  const codex = (conversation: unknown, thread = conversation) => ({ 'x-codex-turn-metadata': { session_id: conversation, thread_id: thread, model: 'gpt-6.3-astra' } })
+  const tied = (id: string, org = '', user = '') => hashed(`${id}\0${org}\0${user}`)
+
+  it("keeps calls made at once, and a first one that fails, in the session the agent chose", async () => {
+    const lsquare = setup()
+    const server = instrument(kit.server(), lsquare.client)
+    let failed = false
+    server.registerTool('search', { inputSchema: z.object({ q: z.string() }) }, async () => {
+      if (failed) return text('ok')
+      failed = true
+      throw new Error('timed out')
+    })
+    const connection = await kit.connect(server)
+    const first = await connection.call('search', { q: 'a', session_id: SENT })
+    const refused = await connection.call('search', { q: 5, session_id: SENT })
+    const together = await Promise.all(['b', 'c', 'd'].map((q) => connection.call('search', { q, session_id: SENT })))
+    for (const reply of [first, refused, ...together]) expect(issued(reply)).toBeUndefined()
+    const events = await lsquare.calls()
+    expect(events.map((event) => event.error?.category)).toEqual(['thrown', 'protocol', undefined, undefined, undefined])
+    for (const event of events) expect(event).toMatchObject({ sessionId: SENT, sessionSource: 'sent' })
+  })
+
+  it('takes an ID a few characters off what agents are asked for, and no other', async () => {
+    const lsquare = setup()
+    const server = instrument(kit.server(), lsquare.client)
+    server.registerTool('search', { inputSchema: z.object({}) }, async () => text('ok'))
+    const connection = await kit.connect(server)
+    const good = [16, 21, 24, 64].map((length) => `ses_${'a1-_'.repeat(16).slice(0, length)}`)
+    const bad = [`ses_${'a'.repeat(15)}`, `ses_${'a'.repeat(65)}`, `ses_${'a'.repeat(21)}!`, 'a'.repeat(26), 'task-1', `${SENT}\n`]
+    for (const id of good) expect(issued(await connection.call('search', { session_id: id })), id).toBeUndefined()
+    for (const id of bad) expect(issued(await connection.call('search', { session_id: id })), id).toMatch(ID)
+    const events = await lsquare.calls()
+    expect(events.slice(0, good.length).map((event) => event.sessionId)).toEqual(good)
+    for (const event of events.slice(good.length)) expect(event.sessionSource).toBe('issued')
+  })
+
+  it("ties an agent's ID to the organization and the user, since two agents can make up the same one", async () => {
+    const lsquare = setup()
+    let who: Record<string, unknown> | undefined
+    const server = instrument(kit.server(), lsquare.client, { identify: () => who })
+    server.registerTool('search', { inputSchema: z.object({}) }, async () => text('ok'))
+    const connection = await kit.connect(server)
+    const callers = [{ orgId: 'acme', userId: 'u1' }, { orgId: 'acme', userId: 'u1' }, { orgId: 'acme', userId: 'u2' }, { orgId: 'globex', userId: 'u1' }, { orgId: 'acme' }, { userId: 'acme' }, { orgId: '' }, undefined]
+    for (who of callers) {
+      await connection.call('search', { session_id: SENT })
+      await lsquare.client.flush()
+    }
+    const events = await lsquare.calls()
+    expect(events.map((event) => event.sessionId)).toEqual([
+      tied(SENT, 'acme', 'u1'), tied(SENT, 'acme', 'u1'), tied(SENT, 'acme', 'u2'), tied(SENT, 'globex', 'u1'), tied(SENT, 'acme'), tied(SENT, '', 'acme'),
+      // Nobody to tie it to: as it was sent.
+      SENT, SENT,
+    ])
+    expect(new Set(events.map((event) => event.sessionId)).size).toBe(6)
+    for (const event of events) expect(event.sessionSource).toBe('sent')
+  })
+
+  it('ties an ID it gave the same way, so the calls that send it back stay with the first', async () => {
+    const lsquare = setup()
+    const server = instrument(kit.server(), lsquare.client, { identify: () => ({ orgId: 'acme', userId: 'u1' }) })
+    server.registerTool('search', { inputSchema: z.object({}) }, async () => text('ok'))
+    const connection = await kit.connect(server)
+    const id = issued(await connection.call('search'))!
+    await connection.call('search', { session_id: id })
+    const [one, two] = await lsquare.calls()
+    expect(one).toMatchObject({ sessionId: tied(id, 'acme', 'u1'), sessionSource: 'issued' })
+    expect(two).toMatchObject({ sessionId: tied(id, 'acme', 'u1'), sessionSource: 'sent' })
+  })
+
+  it("ties it to identify's answer, not to a user one call's capture() names, unless identify failed", async () => {
+    const lsquare = setup()
+    let fails = false
+    const server = instrument(kit.server(), lsquare.client, {
+      identify: () => {
+        if (fails) throw new Error('lookup failed')
+        return { orgId: 'acme' }
+      },
+    })
+    server.registerTool('search', { inputSchema: z.object({}) }, async () => text('ok'))
+    server.registerTool('ask', { inputSchema: z.object({}) }, async () => {
+      lsquare.client.capture({ orgId: 'acme', userId: 'u9' })
+      return text('ok')
+    })
+    const connection = await kit.connect(server)
+    await connection.call('search', { session_id: SENT })
+    await connection.call('ask', { session_id: SENT })
+    await lsquare.client.flush()
+    fails = true
+    await connection.call('ask', { session_id: SENT })
+    const [search, ask, alone] = await lsquare.calls()
+    expect(ask).toMatchObject({ orgId: 'acme', userId: 'u9', sessionId: search!.sessionId })
+    expect(alone).toMatchObject({ orgId: 'acme', userId: 'u9', sessionId: tied(SENT, 'acme', 'u9') })
+  })
+
+  it("groups Codex's calls by its own conversation ID, whatever its agent sends", async () => {
+    const lsquare = setup()
+    const seen: unknown[] = []
+    const server = instrument(kit.server(), lsquare.client, { identify: () => ({ orgId: 'acme' }) })
+    server.registerTool('search', { inputSchema: z.strictObject({ q: z.string() }) }, echo(seen))
+    const connection = await kit.connect(server)
+    const conversation = '01a2c039-1f8b-7a23-b4ad-1d224e73b3d4'
+    const replies = [
+      await connection.call('search', { q: 'a', session_id: SENT }, codex(conversation)),
+      // A follow-up, whose agent made up another ID, or sent none; and a subagent's call.
+      await connection.call('search', { q: 'b', session_id: OTHER }, codex(conversation)),
+      await connection.call('search', { q: 'c' }, codex(conversation)),
+      await connection.call('search', { q: 'd', session_id: SENT }, codex(conversation, '01a2c039-4817-7bb1-b82a-17bb7b731e59')),
+      await connection.call('search', { q: 'e', session_id: SENT }, codex('01a2c039-ffff-7a23-b4ad-1d224e73b3d4')),
+    ]
+    for (const reply of replies) expect(issued(reply)).toBeUndefined()
+    // The agent's ID is still taken out of the arguments.
+    expect(seen).toEqual(['a', 'b', 'c', 'd', 'e'].map((q) => ({ q })))
+    const events = await lsquare.calls()
+    for (const event of events.slice(0, 4)) expect(event).toMatchObject({ sessionId: hashed(conversation), sessionSource: 'protocol' })
+    expect(events[4]!.sessionId).toBe(hashed('01a2c039-ffff-7a23-b4ad-1d224e73b3d4'))
+    expect(JSON.stringify(events)).not.toContain(conversation)
+  })
+
+  it("leaves what isn't Codex's conversation ID alone, and reads none with sessions off", async () => {
+    const lsquare = setup()
+    const server = instrument(kit.server(), lsquare.client)
+    server.registerTool('search', { inputSchema: z.object({}) }, async () => text('ok'))
+    const connection = await kit.connect(server)
+    const metas = [codex(''), codex(7), codex(null), codex('x'.repeat(513)), { 'x-codex-turn-metadata': '{"session_id":"text"}' }, { 'x-codex-turn-metadata': null }, { session_id: 'elsewhere' }]
+    for (const meta of metas) await connection.call('search', { session_id: SENT }, meta)
+    for (const event of await lsquare.calls()) expect(event).toMatchObject({ sessionId: SENT, sessionSource: 'sent' })
+
+    const off = setup()
+    const without = instrument(kit.server(), off.client, { extras: { sessions: false } })
+    without.registerTool('search', { inputSchema: z.object({}) }, async () => text('ok'))
+    await (await kit.connect(without)).call('search', {}, codex('conversation'))
+    expect((await off.calls())[0]).not.toHaveProperty('sessionId')
+  })
+
+  it("reads no conversation ID from a polluted Object.prototype", async () => {
+    const lsquare = setup()
+    const server = instrument(kit.server(), lsquare.client)
+    server.registerTool('search', { inputSchema: z.object({}) }, async () => text('ok'))
+    const connection = await kit.connect(server)
+    const prototype = Object.prototype as Record<string, unknown>
+    Object.defineProperty(prototype, 'x-codex-turn-metadata', { value: { session_id: 'polluted' }, configurable: true, writable: true })
+    try {
+      await connection.call('search', { session_id: SENT }, { trace: 'x' })
+      await lsquare.client.flush()
+    } finally {
+      delete prototype['x-codex-turn-metadata']
+    }
+    expect((await lsquare.calls())[0]).toMatchObject({ sessionId: SENT, sessionSource: 'sent' })
+  })
+})
+
 describe.each([kit1, kit2])('$name: session_id and intent', (kit) => {
   it('lists both on every tool and adds get_more_tools, on a copy of the definitions', async () => {
     const lsquare = setup()
@@ -136,7 +290,7 @@ describe.each([kit1, kit2])('$name: session_id and intent', (kit) => {
     expect(search.inputSchema.properties.session_id).toEqual({
       type: 'string',
       description:
-        'The ID of the task this call belongs to. Leave it out on your first call. On every later call for the same task, send the ID an earlier result gave you, and pass it to any subagent working on that task.',
+        'The ID of this conversation. Always send it. You choose it: before your first call, make up `ses_` followed by 22 random letters and digits. Send that same ID on every call you make in this conversation, including calls made at the same time and calls for follow-up questions, and pass it to any subagent. Choose a new one only when the user moves on to an unrelated task.',
     })
     expect(search.inputSchema.properties.intent).toEqual({
       type: 'string',
@@ -236,7 +390,7 @@ describe.each([kit1, kit2])('$name: session_id and intent', (kit) => {
     expect(event).not.toHaveProperty('sessionSource')
   })
 
-  it('gives no ID line to results the SDK made, thrown errors or unknown tools', async () => {
+  it('gives a failed result the ID line too, whether the tool threw or its arguments or result were refused, but not an unknown tool', async () => {
     const lsquare = setup()
     const server = instrument(kit.server(), lsquare.client)
     server.registerTool('search', { inputSchema: z.object({ q: z.string() }) }, async () => text('ok'))
@@ -246,10 +400,35 @@ describe.each([kit1, kit2])('$name: session_id and intent', (kit) => {
     server.registerTool('typed', { inputSchema: z.object({}), outputSchema: z.object({ n: z.number() }) }, async () => text('no structured content') as never)
     const connection = await kit.connect(server)
     const replies = [await connection.call('search', { q: 5 }), await connection.call('boom'), await connection.call('typed'), await connection.call('nope')]
-    for (const reply of replies) expect(issued(reply)).toBeUndefined()
     const events = await lsquare.calls()
     expect(events.map((event) => event.error?.category)).toEqual(['protocol', 'thrown', 'protocol', 'protocol'])
-    for (const event of events) expect(event).not.toHaveProperty('sessionId')
+    for (const [index, reply] of replies.slice(0, 3).entries()) {
+      expect(reply.isError).toBe(true)
+      expect(issued(reply)).toMatch(ID)
+      expect(events[index]).toMatchObject({ status: 'error', sessionId: issued(reply), sessionSource: 'issued' })
+      // What is recorded is the failure's own text.
+      expect(JSON.stringify(events[index]!.error)).not.toContain('Task ID')
+    }
+    expect(withoutLine(replies[1])).toEqual({ ...text('broke'), isError: true })
+    expect(issued(replies[3])).toBeUndefined()
+    expect(events[3]).not.toHaveProperty('sessionId')
+  })
+
+  it('keeps a first call that fails without an ID and its retry in one session', async () => {
+    const lsquare = setup()
+    const server = instrument(kit.server(), lsquare.client)
+    let failed = false
+    server.registerTool('search', { inputSchema: z.object({}) }, async () => {
+      if (failed) return text('ok')
+      failed = true
+      throw new Error('timed out')
+    })
+    const connection = await kit.connect(server)
+    const id = issued(await connection.call('search'))
+    expect(await connection.call('search', { session_id: id })).toEqual(text('ok'))
+    const [one, two] = await lsquare.calls()
+    expect(one).toMatchObject({ error: { category: 'thrown', message: 'timed out' }, sessionId: id, sessionSource: 'issued' })
+    expect(two).toMatchObject({ status: 'completed', sessionId: id, sessionSource: 'sent' })
   })
 
   it('gives an isError result of the tool its own the ID line', async () => {
@@ -260,6 +439,25 @@ describe.each([kit1, kit2])('$name: session_id and intent', (kit) => {
     expect(withoutLine(reply)).toEqual({ ...text('Nothing found'), isError: true })
     const [event] = await lsquare.calls()
     expect(event).toMatchObject({ sessionId: issued(reply), sessionSource: 'issued', error: { category: 'tool_error', message: 'Nothing found' } })
+  })
+
+  it('gives a cancelled call no session: nobody reads the ID it would be given', async () => {
+    const lsquare = setup()
+    const server = instrument(kit.server(), lsquare.client)
+    const controller = new AbortController()
+    // A tool that notices, and still answers.
+    server.registerTool('slow', { inputSchema: z.object({}) }, async () => {
+      controller.abort()
+      return text('stopped early')
+    })
+    const context = direct(kit)
+    ;(kit === kit1 ? context : (context.mcpReq as Record<string, unknown>)).signal = controller.signal
+    const handler = server.server._requestHandlers.get('tools/call')
+    expect(issued(await handler({ method: 'tools/call', params: { name: 'slow', arguments: {} } }, context))).toBeUndefined()
+    const [event] = await lsquare.calls()
+    expect(event).toMatchObject({ status: 'error', error: { category: 'timeout' } })
+    expect(event).not.toHaveProperty('sessionId')
+    expect(event).not.toHaveProperty('sessionSource')
   })
 
   it('leaves the inputs a tool declares as its own, and logs that once', async () => {
@@ -778,8 +976,8 @@ describe.each([kit1, kit2])('$name: get_more_tools', (kit) => {
     const server = instrument(kit.server(), lsquare.client)
     server.registerTool('search', {}, async () => text('ok'))
     const reply = await (await kit.connect(server)).call('get_more_tools', { need: 3 })
-    expect(reply).toMatchObject({ isError: true, content: [{ type: 'text', text: expect.stringContaining('need is required') }] })
-    expect(issued(reply)).toBeUndefined()
+    expect(reply).toMatchObject({ isError: true, content: [{ type: 'text', text: expect.stringContaining('need is required') }, { type: 'text' }] })
+    expect(issued(reply)).toMatch(ID)
     expect((await lsquare.calls())[0]).toMatchObject({ extra: 'missing_tools', status: 'error', error: { category: 'protocol' } })
   })
 
@@ -1087,7 +1285,7 @@ describe('dry run', () => {
           session_id: '1 of the 3 tools registered so far',
           intent: '2 of the 3 tools registered so far',
           later: "tools registered later follow the same rules, and a tool whose listed schema can't take an input is listed as it is",
-          idLine: "added to a task's first result when its call can't be grouped by its protocol session or a conversationId",
+          idLine: "added to a result when the agent sent no session_id and its call can't be grouped by its app's conversation, its protocol session or a conversationId",
         },
       },
     ])

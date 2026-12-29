@@ -181,7 +181,7 @@ shows its callers:
 
 - every tool gains two optional inputs, `session_id` and `intent`, which the wrapper takes out of
   each call before the SDK checks it, so your code never sees them;
-- some results gain one text block at the end, giving the agent a task ID;
+- when an agent sends no `session_id`, a result can gain one text block at the end, giving it one;
 - the server gains a tool, `get_more_tools`, which the wrapper answers itself.
 
 Clients and scanners that flag changed tool definitions may warn your server's users once when you
@@ -251,6 +251,12 @@ with the default extras: on TypeScript (MCP SDK 2.x) and on Python (mcp 1.x), ov
 stateless HTTP. Each task ran once on each of those, 26 runs per agent, so these say what each agent
 did, not how often it would. Codex ran headless (`codex exec`, a new process for each turn of a
 conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothing here is about them.
+
+The results below for `session_id`, parallel first calls, protocol versions and `structuredContent`
+were measured with the input's earlier description, which had agents wait for an ID from a first
+result, and before Codex's calls were grouped by its own conversation ID. Agents now choose the ID
+themselves: [newer results](https://github.com/theagentexperiencecompany/lsquare/blob/main/packages/lsquare/README.md#what-agents-do-with-them),
+from the TypeScript server only, are in that package's README.
 
 - **`intent`**: both agents filled it in on every call to the server's own tools (94 of 94 for
   Claude Code, 74 of 74 for Codex), and neither put the task's personal data in it, though one
@@ -333,11 +339,12 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
   that reading takes, up to twice that deadline, after which the event is dropped as `hook_failed`.
   `event["kind"]` tells a `turn`, a `tool_call`, a `connection` and a `tools` apart.
 - The wrapper never records HTTP headers, auth info, environment variables or anything else from the
-  request context by itself, with three exceptions: the calling app, MCP's own
-  `MCP-Protocol-Version` header, as the call's protocol version, and, for a client on a protocol
-  version before 2026-07-28, a SHA-256 hash of a stateful HTTP server's `Mcp-Session-Id`, as
-  `sessionId`. The hash groups a task's calls, and `extras={"sessions": False}` stops it. The wrapper
-  doesn't record the ID itself, but what an agent or a tool writes can hold it: an argument under `inputs`,
+  request context by itself, with four exceptions: the calling app, MCP's own
+  `MCP-Protocol-Version` header, as the call's protocol version, and, as `sessionId`, a SHA-256 hash
+  of the conversation ID Codex sends in a request's `_meta`, or, for another client on a protocol
+  version before 2026-07-28, of a stateful HTTP server's `Mcp-Session-Id`. The hash groups a task's
+  calls, and `extras={"sessions": False}` stops it. The wrapper
+  doesn't record either ID itself, but what an agent or a tool writes can hold it: an argument under `inputs`,
   `intent`, or a result or error text under `results` (with `inputs`, for a failed call) or `errors`. So can an ID an
   agent sends on another connection, if your IDs have the SDK's own `ses_` format.
   `identify` can read the rest; only what it returns is sent, its IDs and `metadata`, shaped and
