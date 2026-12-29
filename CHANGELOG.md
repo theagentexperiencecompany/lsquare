@@ -3,6 +3,23 @@
 What each release changes, newest first: `lsquare` on npm, `lsquare` on PyPI, and `@lsquare/node`,
 the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Rust's 0.2.0-beta.7.
 
+## Unreleased: npm, PyPI, Go and crates.io
+
+### Calls of one task stay together
+
+- **The agent chooses its task's ID, and sends it from its first call.** Until now it left
+  `session_id` out until a result gave it one, so calls made at the same time, and a first call that
+  failed, were each recorded as a task of their own. The input's description changed, which clients
+  that flag changed tools may show your users once. A call without an ID still gets one, now on
+  a failed result too, so its retry isn't recorded as another task.
+- **Codex's calls are grouped by its own conversation ID,** which it sends with every call, its
+  subagents' and follow-ups' included. The event has its SHA-256 hash, never the ID itself, and
+  `extras: { sessions: false }` (`{"sessions": False}`, `DisableSessions: true`,
+  `.sessions(false)`) stops it.
+- **With an `orgId` or a `userId` from `identify`, `sessionId` is a hash of the agent's ID and
+  both,** since two agents can make up the same ID. The ID a result shows is then not the one in the
+  event. Sessions recorded before the upgrade keep theirs, so a task running across it is split once.
+
 ## `lsquare` 0.2.0-beta.8 on crates.io
 
 **Upgrade to use `rmcp` 3.13 or later.** Events are the same as before.

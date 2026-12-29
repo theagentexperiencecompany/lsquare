@@ -557,6 +557,8 @@ type running struct {
 	// The ID the transport gave the call's connection, if it gave one, and the ID its calls are
 	// grouped by, if they are: see connection.
 	transport, connection string
+	// The calling app's own ID for the conversation, where it sends one: see appConversation.
+	app string
 	// The session the call belongs to, once settled.
 	session *session
 	settled bool
@@ -726,7 +728,8 @@ func bothKeys(a, b []string) []string {
 }
 
 // session is the session a call is grouped into, and where its ID came from: the agent sent it,
-// the wrapper issued it with this call, or it is the connection's.
+// the wrapper issued it with this call, or it is the calling app's conversation's or the
+// connection's, already hashed.
 type session struct{ id, source string }
 
 // stop ends Identify: at its deadline, or once nothing waits for its answer.
@@ -964,9 +967,10 @@ func (w *instrumented) connection(request *mcp.CallToolRequest, version string) 
 	return "", grouped
 }
 
-// settle decides which session the call belongs to: the one whose ID the agent sent; else its
-// connection's, as a hash of its ID, which can be a live handle to the session. The connection's
-// own ID, sent back, is still that session, and never leaves as it is.
+// settle decides which session the call belongs to: the calling app's own conversation, where it
+// names it; else the one whose ID the agent sent; else its connection's, as a hash of its ID, which
+// can be a live handle to the session. The connection's own ID, sent back, is still that session,
+// and never leaves as it is.
 func (w *instrumented) settle(call *running) {
 	if call.settled {
 		return
@@ -980,6 +984,9 @@ func (w *instrumented) settle(call *running) {
 		sent = ""
 	}
 	switch {
+	case call.app != "":
+		// Before what the agent sent: an agent that makes its ID in a script may not know it later.
+		call.session = &session{sessionHash(call.app), "protocol"}
 	case sent != "":
 		call.session = &session{sent, "sent"}
 	case call.conversation() != "":
@@ -993,9 +1000,9 @@ func (w *instrumented) settle(call *running) {
 // issue gives the agent a new session ID for a call that has no session, in a text block at the
 // end of a copy of the result: the result itself is never changed. Nil: the reply is the result.
 // Only a tool that leaves session_id to the wrapper gets one, and only on a result that says
-// something and isn't an error: an error result can be the SDK's own, for arguments it refused,
-// which nothing tells from the tool's. A cancelled call and a round that asks the client for
-// more get none either.
+// something, a failed one included: the tool's own, or the one the SDK made of the error it
+// returned or of arguments it refused, whose retry belongs to the same task. An error that is no
+// result, as an unknown tool's, a cancelled call and a round that asks the client for more get none.
 func (w *instrumented) issue(call *running, result mcp.Result, err error) mcp.Result {
 	w.settle(call)
 	if w.extras.DisableSessions || call.session != nil || call.conversation() != "" || err != nil || call.cancelled || call.takes == nil || !call.takes.sessions {
@@ -1006,7 +1013,7 @@ func (w *instrumented) issue(call *running, result mcp.Result, err error) mcp.Re
 		return nil
 	}
 	typed, _ := result.(*mcp.CallToolResult)
-	if typed == nil || typed.IsError || len(typed.Content) == 0 || typed.NeedsInput() || typed.InputRequests != nil {
+	if typed == nil || len(typed.Content) == 0 || typed.NeedsInput() || typed.InputRequests != nil {
 		return nil
 	}
 	id := newSessionID()
@@ -1041,11 +1048,11 @@ func (w *instrumented) start(ctx context.Context, typed *mcp.CallToolRequest, no
 		intent:    took.intent,
 	}
 	// The connection's own ID is known whatever the extras: it is kept out of the event either
-	// way. Calls are grouped by it only with sessions on.
+	// way. Calls are grouped by it, and by the calling app's conversation, only with sessions on.
 	transport, grouped := w.connection(typed, call.protocol)
 	call.transport = transport
 	if !w.extras.DisableSessions {
-		call.connection = grouped
+		call.connection, call.app = grouped, appConversation(typed)
 	}
 	call.errors = call.inputs && call.results
 	if w.options.Errors != nil {
@@ -2030,6 +2037,21 @@ func (w *instrumented) build(call *running, how outcome, took time.Duration) {
 	if call.agent != nil {
 		captured = call.agent.IDs
 	}
+	if call.session != nil {
+		id := call.session.id
+		if call.session.source != "protocol" && who != nil {
+			// Tied to what Identify gave, the same on every call of a conversation. The capture's
+			// IDs stand in only where Identify failed: they are the one call's, which would leave
+			// its session for them. Read before they join Identify's, below.
+			whose := who.ids
+			if who.why != "" {
+				whose = captured
+			}
+			id = tied(id, whose)
+		}
+		record.Set("sessionId", id)
+		record.Set("sessionSource", call.session.source)
+	}
 	if who != nil {
 		if who.why != "" {
 			// Limited diagnostics, unless a capture inside the call gave each ID Identify last
@@ -2088,10 +2110,6 @@ func (w *instrumented) build(call *running, how outcome, took time.Duration) {
 	}
 	if call.protocol != "" {
 		record.Set("protocolVersion", jsonv.ValidString(call.protocol))
-	}
-	if call.session != nil {
-		record.Set("sessionId", call.session.id)
-		record.Set("sessionSource", call.session.source)
 	}
 	// Recorded whether or not inputs are: turning the extra off is what stops it.
 	if call.intent != "" {

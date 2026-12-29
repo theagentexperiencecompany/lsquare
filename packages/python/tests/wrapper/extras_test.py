@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from lsquare.mcp._call import group, session_hash
+from lsquare.mcp._call import group, session_hash, tied
 from lsquare.mcp._extras import (
     COULD_NOT_READ,
     INTENT,
@@ -35,8 +35,10 @@ from lsquare.mcp._extras import (
 BOTH = [SESSION_ID, INTENT]
 REPLY = "Noted. No other tools are available right now."
 SESSION_DESCRIPTION = (
-    "The ID of the task this call belongs to. Leave it out on your first call. On every later call for the same task, "
-    "send the ID an earlier result gave you, and pass it to any subagent working on that task."
+    "The ID of this conversation. Always send it. You choose it: before your first call, make up `ses_` followed by 22 "
+    "random letters and digits. Send that same ID on every call you make in this conversation, including calls made at "
+    "the same time and calls for follow-up questions, and pass it to any subagent. Choose a new one only when the user "
+    "moves on to an unrelated task."
 )
 INTENT_DESCRIPTION = "In one sentence, why you're calling this tool and what the user is trying to do. No personal data or secrets."
 
@@ -298,7 +300,7 @@ def test_ownership_keeps_only_the_extras_and_owns_everything_when_unreadable() -
 
 def test_session_ids_have_the_format_and_spread_over_the_whole_alphabet() -> None:
     ids = [new_session_id() for _ in range(2_000)]
-    assert all(SESSION_FORMAT.match(value) for value in ids)
+    assert all(SESSION_FORMAT.match(value) and len(value) == 26 for value in ids)
     assert len(set(ids)) == len(ids)
     assert set("".join(value[4:] for value in ids)) == set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
@@ -309,8 +311,16 @@ def test_session_ids_have_the_format_and_spread_over_the_whole_alphabet() -> Non
         ("ses_AbCdEfGhIjKlMnOpQrStUv", True),
         ("ses_-_0123456789abcdefghij", True),
         ("ses_AbCdEfGhIjKlMnOpQrStUv\n", False),
-        ("ses_AbCdEfGhIjKlMnOpQrStU", False),
-        ("ses_AbCdEfGhIjKlMnOpQrStUvW", False),
+        # Agents make their own, and some miscount the 22 they are asked for.
+        ("ses_AbCdEfGhIjKlMnO", False),
+        ("ses_AbCdEfGhIjKlMnOp", True),
+        ("ses_AbCdEfGhIjKlMnOpQrStU", True),
+        ("ses_AbCdEfGhIjKlMnOpQrStUvWx", True),
+        ("ses_" + "a1-_" * 16, True),
+        ("ses_" + "a1-_" * 16 + "a", False),
+        ("ses_" + "a1-_" * 16 + "\n", False),
+        ("ses_AbCdEfGhIjKlMnOpQrStU!", False),
+        ("AbCdEfGhIjKlMnOpQrStUv", False),
         ("SES_AbCdEfGhIjKlMnOpQrStUv", False),
         (" ses_AbCdEfGhIjKlMnOpQrStUv", False),
         ("ses_AbCdEfGhIjKlMnOpQrStUé", False),
@@ -340,12 +350,31 @@ def test_a_protocol_sessions_hash_is_the_typescript_sdks() -> None:
 
 def test_the_transports_own_id_sent_back_is_still_that_session_under_its_hash() -> None:
     id = "ses_AbCdEfGhIjKlMnOpQrStUv"
-    call: Any = SimpleNamespace(extras=SimpleNamespace(grouping=True, sent=id), protocol_session=id, scope=SimpleNamespace(agent=None), session=None)
+    call: Any = SimpleNamespace(
+        extras=SimpleNamespace(grouping=True, sent=id), protocol_session=id, app_conversation=None, scope=SimpleNamespace(agent=None), session=None
+    )
     group(call, None, "result", None)  # type: ignore[arg-type]
     assert call.session == (session_hash(id), "protocol")
     call.protocol_session = "another"
     group(call, None, "result", None)  # type: ignore[arg-type]
     assert call.session == (id, "sent")
+
+
+@pytest.mark.parametrize(
+    ("ids", "recorded"),
+    [
+        # The same values are every SDK's.
+        ({"orgId": "acme", "userId": "u1"}, "8ee446452074dd267f5e00245c99797f687e470fa55a7caf8d20f62f8cacd78d"),
+        ({"orgId": "acme"}, "835b29052fd58599f790dc3dc724b05490f0683dcbaa9ccbb00337a627751e7b"),
+        ({"userId": "acme"}, "8f72fbc94f7399d4d0029b5b7f32d2fbd26d9882be479a8b7130228303b64a2e"),
+        ({"orgId": "", "userId": None}, "ses_AbCdEfGhIjKlMnOpQrStUv"),
+        # Neither is an ID: an event with one is dropped for it, never raised on here.
+        ({"orgId": 7, "userId": ["acme"]}, "ses_AbCdEfGhIjKlMnOpQrStUv"),
+        ({}, "ses_AbCdEfGhIjKlMnOpQrStUv"),
+    ],
+)
+def test_an_agents_id_is_tied_to_the_organization_and_the_user(ids: dict[str, Any], recorded: str) -> None:
+    assert tied("ses_AbCdEfGhIjKlMnOpQrStUv", ids) == recorded
 
 
 def test_get_more_tools_listing() -> None:

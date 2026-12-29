@@ -87,9 +87,10 @@ A server with one tool, served over HTTP on your machine, and one call to it wit
    curl -s http://localhost:3000/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_forecast","arguments":{"city":"Paris"}}}'
    ```
 
-   The reply is your tool's result, followed by one line that gives the agent a task ID to send
-   back on its later calls: one of [the extras](#the-extras). The server's terminal shows one
-   line for the call's event: its fields and size, never its content or IDs.
+   The reply is your tool's result, followed by one line that gives the caller a task ID to send
+   on its later calls, since this one came without any: one of [the extras](#the-extras). The
+   server's terminal shows one line for the call's event: its fields and size, never its content
+   or IDs.
 
    ```
    [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":646}
@@ -177,7 +178,7 @@ and agents can tell you what they couldn't find. They change what your server sh
 - most tools gain two optional inputs, `session_id` and `intent`, which the wrapper takes out of
   each call before the SDK checks it, so your code never sees them
   ([which tools](#which-tools-get-the-inputs));
-- some results gain one text block at the end, giving the agent a task ID;
+- when an agent sends no `session_id`, a result can gain one text block at the end, giving it one;
 - the server gains a tool, `get_more_tools`, which the wrapper answers itself.
 
 Clients and scanners that flag changed tool definitions may warn your server's users once when you
@@ -186,7 +187,7 @@ add the SDK. Each extra can be turned off by itself:
 ```go
 lsquaremcp.Instrument(server, client, &lsquaremcp.Options{
 	Extras: lsquaremcp.Extras{
-		DisableSessions:     true, // no session_id, no task ID line, no grouping by connection
+		DisableSessions:     true, // no session_id, no task ID line, no grouping by Codex's conversation or connection
 		DisableIntent:       true, // no intent
 		DisableMissingTools: true, // no get_more_tools
 	}, // leave any of them out to keep it on
@@ -357,31 +358,47 @@ what middleware added after it changes is not.
 ### `session_id`: calls grouped into tasks
 
 A tool that gets the inputs takes an optional `session_id`, described to the agent as: "The ID of
-the task this call belongs to. Leave it out on your first call. On every later call for the same
-task, send the ID an earlier result gave you, and pass it to any subagent working on that task."
-The event's `sessionId` is the task, and its `sessionSource` says where the ID came from:
+this conversation. Always send it. You choose it: before your first call, make up `ses_` followed
+by 22 random letters and digits. Send that same ID on every call you make in this conversation,
+including calls made at the same time and calls for follow-up questions, and pass it to any
+subagent. Choose a new one only when the user moves on to an unrelated task."
 
-- **`sent`**: the call came with a valid ID (`ses_` and 22 letters, digits, `-` or `_`). Any
-  other value is taken out and ignored.
-- **`protocol`**: the call came from a client on a protocol version before 2026-07-28, and is
+The agent chooses the ID, so its first calls have one too: several made at once, or one that fails,
+belong to the same task as the calls after them. The event's `sessionId` is the task, and its
+`sessionSource` says where the ID came from. The first of these rules that fits a call decides both:
+
+- **Codex's conversation, `protocol`**: a call from Codex is grouped by Codex's own conversation ID,
+  which it sends with every call, in the request's `_meta` (`x-codex-turn-metadata`), its subagents'
+  calls included. It's recorded as its SHA-256 hash. Every tool's calls are grouped this way, the
+  ones that don't get the inputs included. Two unrelated tasks in one Codex conversation are one
+  session.
+- **The agent's ID, `sent`**: a call to a tool that gets `session_id`, with a valid one (`ses_` and
+  16 to 64 letters, digits, `-` or `_`), is grouped by it. Any other value is taken out and ignored.
+  Agents aren't good at making things up at random, so two can choose the same ID: where
+  [`Identify`](#who-the-call-is-for) gives an `OrgID` or a `UserID`, the event has a SHA-256 hash of
+  the ID with both, which keeps two organizations' tasks, and two users', apart. Without either, it
+  has the ID as it was sent. Only where `Identify` fails do the IDs of the turn captured inside the
+  call count instead. A Streamable HTTP session's own ID, sent back on it, is recorded as that
+  session's hash.
+- **A captured conversation**: a call whose first turn captured inside it gives its conversation
+  ([inside a tool](#inside-a-tool)) is grouped by that, and has no `sessionId`.
+- **The connection, `protocol`**: a call from a client on a protocol version before 2026-07-28 is
   grouped by its connection: a Streamable HTTP server's own session, recorded as a hash of its
-  ID, or one ID per stdio, SSE or in-memory connection. Every tool's calls are grouped this way,
-  the ones that don't get the inputs included, unless the first turn captured inside the call
-  gives its conversation ([inside a tool](#inside-a-tool)), which groups it instead. A stateless server has no connection to group
-  by; neither has an HTTP server run with `MCPGODEBUG=allowsessionsinstateless=1`, where a
-  session's ID can be one the client chose.
-- **`issued`**: any other call to a tool that gets `session_id`, and whose first turn captured
-  inside it gives no conversation, gets a new ID, in a text block at
-  the end of the result: "Task ID: ses_…. Send it as session_id on later calls for this task,
-  and pass it to any subagent working on it." The block goes at the end, so code that reads the
-  first block still gets your tool's output, and the recorded result is your tool's, without it.
-  A result marked as an error never gets one (it can be the SDK's own, for arguments it
-  refused), and neither does a result with no content, a JSON-RPC error, a cancelled call, a
-  panic, or a round that asks the client for more.
+  ID, or one ID per stdio, SSE or in-memory connection. Every tool's calls are grouped this way too.
+  A stateless server has no connection to group by; neither has an HTTP server run with
+  `MCPGODEBUG=allowsessionsinstateless=1`, where a session's ID can be one the client chose.
+- **A new ID, `issued`**: any other call to a tool that gets `session_id` gets a new ID, recorded
+  like an agent's, in a text block at the end of the result: "Task ID: ses_…. Send it as session_id
+  on later calls for this task, and pass it to any subagent working on it." The block goes at the
+  end, so code that reads the first block still gets your tool's output, and the recorded result is
+  your tool's, without it. A result marked as an error gets one too, whether your tool failed or the
+  SDK refused the arguments, so a retry stays with the call it repeats. A result with no content
+  never gets one, and neither does a JSON-RPC error (an unknown tool's, or the error a handler added
+  with `server.AddTool` returns), a cancelled call, a panic, or a round that asks the client for more.
 
-Clients that read only `structuredContent` don't see the text block, so they never learn an ID to
-send back; their calls are still grouped by their connection where there is one. Agents decide
-for themselves whether to send the ID back:
+Clients that read only `structuredContent` don't see the text block, so an agent there that sent no
+ID never learns the one its call got; an ID it chooses itself works as anywhere else. Agents decide
+for themselves whether to send an ID:
 [what agents do with them](../lsquare/README.md#what-agents-do-with-them) says what the ones
 checked so far did, on the TypeScript and Python SDKs.
 
@@ -429,7 +446,8 @@ the inputs only where that schema is enough to know the tool isn't using them it
   gets only the other.
 
 A tool that is left alone is exactly as it was: its listing, its calls and its results. It is
-logged once, with the reason, and its calls are still recorded, and grouped by their connection.
+logged once, with the reason, and its calls are still recorded, and grouped by Codex's conversation
+or their connection.
 
 The schema is taken at its word. A tool whose own code takes an input that its listed schema
 refuses, which a handler added with `server.AddTool` is free to do, no longer gets a
@@ -538,9 +556,9 @@ mcp.AddTool(server, ask, func(ctx context.Context, request *mcp.CallToolRequest,
   its own, and none of this applies to it (nor, if `Identify` fails, does the call's reduction
   to limited diagnostics: finish such a capture before the tool returns).
 - **Its `ConversationID` groups the call** into a task: the call is given no session of its
-  connection's and no task ID line; a `session_id` the agent sent still names its session. A
-  `ConversationID` that isn't a valid ID still does, and then drops the call's event as
-  `invalid_id`.
+  connection's and no task ID line; Codex's own conversation ID, or a `session_id` the agent sent,
+  still names its session. A `ConversationID` that isn't a valid ID still does, and then drops the
+  call's event as `invalid_id`.
 - **Its `turnRef`** needs a valid `ConversationID` and `TurnID` of the capture's own (one
   `Identify` returns doesn't count) and, if the call has one, a valid `OrgID`. A call sent as
   limited diagnostics has neither the agent part nor the reference.
@@ -592,10 +610,13 @@ mcp.AddTool(server, ask, func(ctx context.Context, request *mcp.CallToolRequest,
   redacted again, and is what is sent: an input, result, description or instructions it adds are
   sent even where `Inputs`, `Results`, `Descriptions` or `Instructions` left them out.
 - The wrapper never records HTTP headers, tokens, environment variables or anything else of the
-  request by itself, except the calling app and the protocol version. `Identify` can read the
-  rest; only what it returns is sent. A Streamable HTTP session's ID, which can be a live handle
-  to the session, is sent as its SHA-256 hash only: as the event's `sessionId`, and in a call's
-  `input` and `intent` wherever a text there repeats it. What a tool returns is the tool's.
+  request by itself, except the calling app, the protocol version and, as `sessionId`, a SHA-256
+  hash of the conversation ID Codex sends in a request's `_meta`, or, for another client, of a
+  Streamable HTTP session's ID. The hash groups a task's calls, and `DisableSessions` stops it.
+  `Identify` can read the rest; only what it returns is sent. A Streamable HTTP session's ID can be
+  a live handle to the session, so its hash also replaces it in a call's `input` and `intent`,
+  wherever a text there repeats it. Codex's ID isn't one: the wrapper doesn't record it itself, but
+  what an agent writes can hold it. What a tool returns is the tool's.
 - An `intent` is recorded whether or not the call's inputs are: `DisableIntent` is what stops it.
   What an agent writes as `need` to `get_more_tools` is that tool's input, recorded like any
   other: with `Inputs` off for it, the server doesn't get the tool.
@@ -677,9 +698,9 @@ and its MCP SDK:
   `intent` inputs. The Go MCP SDK doesn't show it, so this one goes by the schema the server
   lists, only where that schema refuses the inputs it doesn't name, and learns the tools from the
   server's listings ([above](#which-tools-get-the-inputs)).
-- A result marked as an error never gets a task ID, where the TypeScript SDK gives one on a
-  tool's own error result: here it can't be told from the SDK's refusal of the arguments. A
-  result with no content gets none either.
+- An error returned by a handler added with `server.AddTool`, and a result that the tool's own
+  output schema refuses, get no task ID: the Go MCP SDK sends both as JSON-RPC errors, where
+  TypeScript's makes results of them, which get one. A result with no content gets none either.
 - A call to `get_more_tools` goes to the server first, which says it has no such tool, before
   the wrapper answers it: the MCP middleware added before `Instrument` sees that call fail.
 - A tool added with `mcp.AddTool` that returns an error other than a `*jsonrpc.Error`, or whose

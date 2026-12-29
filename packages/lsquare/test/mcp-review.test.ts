@@ -580,10 +580,11 @@ describe('17. coverage', () => {
       }
       const plain = await replies(build())
       expect(await replies(instrument(build(), setup().client, { extras: OFF }))).toEqual(plain)
-      // With the defaults, only the tool's own results change: they gain the ID line at their end.
+      // With the defaults, a tool's results change, failed ones included: they gain the ID line at
+      // their end. An unknown tool's doesn't.
       const defaults: any[] = await replies(instrument(build(), setup().client))
-      expect(defaults.map((reply, index) => (index < 2 ? { ...reply, content: reply.content.slice(0, -1) } : reply))).toEqual(plain)
-      for (const reply of defaults.slice(0, 2)) expect(reply.content.at(-1).text).toMatch(/^Task ID: ses_[A-Za-z0-9_-]{22}\. Send it as session_id on later calls/)
+      expect(defaults.map((reply, index) => (index < 3 ? { ...reply, content: reply.content.slice(0, -1) } : reply))).toEqual(plain)
+      for (const reply of defaults.slice(0, 3)) expect(reply.content.at(-1).text).toMatch(/^Task ID: ses_[A-Za-z0-9_-]{22}\. Send it as session_id on later calls/)
     }
   })
 

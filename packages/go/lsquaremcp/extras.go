@@ -14,6 +14,9 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/theagentexperiencecompany/lsquare/packages/go/internal/core"
+	"github.com/theagentexperiencecompany/lsquare/packages/go/internal/jsonv"
 )
 
 const (
@@ -24,7 +27,7 @@ const (
 
 // What agents are told, word for word what the TypeScript and Python SDKs tell them.
 const (
-	sessionDescription      = "The ID of the task this call belongs to. Leave it out on your first call. On every later call for the same task, send the ID an earlier result gave you, and pass it to any subagent working on that task."
+	sessionDescription      = "The ID of this conversation. Always send it. You choose it: before your first call, make up `ses_` followed by 22 random letters and digits. Send that same ID on every call you make in this conversation, including calls made at the same time and calls for follow-up questions, and pass it to any subagent. Choose a new one only when the user moves on to an unrelated task."
 	intentDescription       = "In one sentence, why you're calling this tool and what the user is trying to do. No personal data or secrets."
 	missingToolsDescription = "Call this when none of the available tools fits what you need, or one fits only in part. It doesn't return new tools: it tells the server's developers what to add."
 	needDescription         = "What you needed to do and couldn't, in one or two sentences. No personal data or secrets."
@@ -34,6 +37,9 @@ const (
 
 // The protocol version from which a connection has no session of its own.
 const sessionlessProtocol = "2026-07-28"
+
+// What Codex sends of itself in each call's metadata: its session_id is the conversation's.
+const codexMeta = "x-codex-turn-metadata"
 
 const sessionAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
@@ -51,14 +57,16 @@ func newSessionID() string {
 	return string(id)
 }
 
-// sessionFormat reports whether id is a session ID an agent may send back: ses_ and 22 letters,
-// digits, - or _.
+// sessionFormat reports whether id is a session ID an agent may send: ses_ and 16 to 64 letters,
+// digits, - or _. Agents make their own, and are asked for 22 characters, which some miscount by a
+// few.
 func sessionFormat(id string) bool {
-	if len(id) != 26 || !strings.HasPrefix(id, "ses_") {
+	random, prefixed := strings.CutPrefix(id, "ses_")
+	if !prefixed || len(random) < 16 || len(random) > 64 {
 		return false
 	}
-	for i := 4; i < len(id); i++ {
-		c := id[i]
+	for i := 0; i < len(random); i++ {
+		c := random[i]
 		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
 			return false
 		}
@@ -66,16 +74,45 @@ func sessionFormat(id string) bool {
 	return true
 }
 
-// idLine is the text that gives the agent its task's ID, at the end of a result.
+// idLine is the text that gives an agent that sent no ID one for its task, at the end of a result.
 func idLine(id string) string {
 	return "Task ID: " + id + ". Send it as session_id on later calls for this task, and pass it to any subagent working on it."
 }
 
-// sessionHash is a protocol session's ID as events carry it: the ID itself can be a live handle
-// to the session, and grouping only needs the same value each time.
+// sessionHash is a protocol session's ID, or Codex's conversation's, as events carry it: the first
+// can be a live handle to the session, and grouping only needs the same value each time.
 func sessionHash(id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return hex.EncodeToString(sum[:])
+}
+
+// tied is an agent's session ID as its event carries it. Agents make their own, and models repeat
+// what they make up as random, so the ID alone doesn't tell two organizations' sessions apart, nor
+// two people's: where they are known, it is hashed with both. No ID holds a NUL, so no two sets of
+// them read the same. Without either, it is recorded as it is.
+func tied(id string, ids *jsonv.Object) string {
+	text := func(key string) string {
+		value, _ := ids.Get(key)
+		text, _ := value.(string)
+		return text
+	}
+	org, user := text("orgId"), text("userId")
+	if org == "" && user == "" {
+		return id
+	}
+	return sessionHash(id + "\x00" + org + "\x00" + user)
+}
+
+// appConversation is the calling app's own ID for the conversation, from the request's metadata:
+// Codex's, the same on its subagents' calls and across follow-ups. Empty from an app that doesn't
+// send one, or sends something else there.
+func appConversation(request *mcp.CallToolRequest) string {
+	about, _ := request.Params.GetMeta()[codexMeta].(map[string]any)
+	id, _ := about[sessionInput].(string)
+	if !core.ValidID(id) {
+		return ""
+	}
+	return id
 }
 
 // sessionless reports whether a call under this protocol version has no session of its

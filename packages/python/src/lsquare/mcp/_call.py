@@ -51,7 +51,7 @@ from ._extras import (
 from ._blanking import sent_values, without_sent
 from ._boundary import tap, watches
 from ._lists import Lists, Reader, Snapshot, Wait, describe, described, fresh, mark, wait_once, with_snapshot
-from ._read import attr, cancelled, close, item, plain_text, scope_cancelled, wire
+from ._read import attr, cancelled, close, field, item, plain_text, scope_cancelled, wire
 from ._registry import Read, Registry
 from ._weak import ByIdentity
 
@@ -65,6 +65,8 @@ LOOP_GRACE_S = 0.1
 WAIT_UNTIL_S = 30.0
 #: The first protocol version without protocol sessions.
 SESSIONLESS_PROTOCOL = "2026-07-28"
+#: What Codex sends of itself in each call's `_meta`: its `session_id` is the conversation's.
+CODEX_KEY = "x-codex-turn-metadata"
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z", re.ASCII)
 
 
@@ -345,6 +347,9 @@ class Dispatch(Protocol):
     async def answer(self, request: Any, reply: dict[str, Any]) -> Any:
         """Answers get_more_tools with `reply`, in the line's own form, as the SDK would send it."""
 
+    def meta(self) -> Any:
+        """The request's `_meta`, as the client sent it: a mapping, or the SDK's model of one."""
+
     def client(self) -> Any: ...
 
     def version(self) -> Any: ...
@@ -456,6 +461,8 @@ class Running:
     protocol_version: Any
     continued: bool
     protocol_session: str | None
+    #: The calling app's own ID for the conversation, where it sends one (see `app_conversation`).
+    app_conversation: str | None
     extras: Prepared
     #: Where the call arrived: identify and late builds run as if from there.
     origin: Origin
@@ -484,6 +491,8 @@ class Running:
     core_result: Any = None
     core_snapshot: Any = None
     chain_result: Any = None
+    #: fastmcp: the call's last chain raised, and not that the tool is unknown (`_fastmcp.unknown`).
+    chain_failed: bool = False
 
 
 @dataclass(eq=False)
@@ -886,9 +895,7 @@ async def on_call(state: State, dispatch: Dispatch, tap: Callable[[State, str, R
         if (outcome.error or {}).get("category") == "timeout":
             # Cancelled, also when the tool caught it and returned: still the call, for a read it started.
             wait.cancelled()
-        # mcp 1.x's low-level decorator makes raises and refusals isError too: no ID line on errors.
-        error_ids = not (state.line == "v1" and not high_mode(state))
-        grouped = group(call, outcome, result, dispatch, raised=thrown is not None, error_ids=error_ids)
+        grouped = group(call, outcome, result, dispatch, raised=thrown is not None)
         if thrown is None:
             reply = grouped
         waits = hand_off(state, call, outcome, result, ended, dispatch)
@@ -997,6 +1004,7 @@ def start(state: State, prepared: Prepared, dispatch: Dispatch, arrived: tuple[f
         protocol_version=version,
         continued=dispatch.continued(),
         protocol_session=protocol_session(state, dispatch, version) if prepared.grouping else None,
+        app_conversation=app_conversation(state, dispatch) if prepared.grouping else None,
         extras=prepared,
         origin=state.internal.origin(),
         context=dispatch.context,
@@ -1010,6 +1018,26 @@ def session_hash(id: str) -> str:
     session, and grouping only needs the same value each time."""
     # As TypeScript writes a string: a surrogate pair joined, and a lone surrogate as U+FFFD.
     return hashlib.sha256(id.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace").encode("utf-8")).hexdigest()
+
+
+def tied(id: str, ids: Mapping[str, Any]) -> str:
+    """An agent's session ID as its event carries it. Agents make their own, and models repeat what
+    they make up as random, so the ID alone doesn't tell two organizations' sessions apart, nor two
+    people's: where they are known, it is hashed with both. No ID holds a NUL, so no two sets of
+    them read the same. Without either, it is recorded as it is."""
+    # capture()'s aren't checked yet: an event with one that isn't a string is dropped for it.
+    org, user = (plain_text(ids.get(key)) or "" for key in ("orgId", "userId"))
+    return session_hash("\0".join((id, org, user))) if org or user else id
+
+
+def app_conversation(state: State, dispatch: Dispatch) -> str | None:
+    """The calling app's own ID for the conversation, from the request's `_meta`: Codex's, the same
+    on its subagents' calls and across follow-ups. None from an app that doesn't send one."""
+    try:
+        id = plain_text(item(field(dispatch.meta(), CODEX_KEY), "session_id"))
+        return id if id is not None and state.internal.valid_id(id) else None
+    except Exception:
+        return None
 
 
 def protocol_session(state: State, dispatch: Dispatch, version: Any) -> str | None:
@@ -1073,14 +1101,20 @@ def made_session(state: State, connection: Any) -> str | None:
         return None
 
 
-def group(call: Running, outcome: Outcome, result: Any, dispatch: Dispatch, raised: bool = False, error_ids: bool = True) -> Any:
-    """The call's session, decided when the tool returns: the ID the agent sent; else none when
-    the tool called capture() with a conversationId, which groups it; else, for a client on a
-    protocol version with sessions, the transport's; else a new one, given to the agent in a text
-    block at the end of a copy of the tool's own final result. A call that raised is grouped too,
-    and gets no new one. Returns the reply."""
+def group(call: Running, outcome: Outcome, result: Any, dispatch: Dispatch, raised: bool = False) -> Any:
+    """The call's session, decided when the tool returns: the calling app's own conversation, where
+    it names it; else the ID the agent sent; else none when the tool called capture() with a
+    conversationId, which groups it; else, for a client on a protocol version with sessions, the
+    transport's; else a new one, given to the agent in a text block at the end of a copy of the
+    final result, a failed one included. A call that raised past the wrapper is grouped too, and
+    gets no new one: the client gets no result. Nor does a tool the extras leave alone. Returns the
+    reply."""
     extras = call.extras
     if not extras.grouping:
+        return result
+    # Before what the agent sent: an agent that makes its ID in a script may not know it later.
+    if call.app_conversation is not None:
+        call.session = (session_hash(call.app_conversation), "protocol")
         return result
     # The transport's own ID, sent back, is still that session: it never leaves as it is.
     if extras.sent is not None and extras.sent != call.protocol_session:
@@ -1095,15 +1129,15 @@ def group(call: Running, outcome: Outcome, result: Any, dispatch: Dispatch, rais
         return result
     if raised or not extras.sessions:
         return result
-    # Only the tool's own final result: not a raise, a result the SDK made, a task or a round.
-    if outcome.task is not None or outcome.round == "input_required":
+    # A final result only, not a task or a round: the tool's own, or the one the SDK made of what the
+    # tool raised or of arguments it refused, whose retry belongs to the same task. A cancelled
+    # call's never reaches the client.
+    if outcome.task is not None or outcome.round == "input_required" or (outcome.error or {}).get("category") == "timeout":
         return result
-    if outcome.status == "error" and (not error_ids or (outcome.error or {}).get("category") != "tool_error"):
-        return result
-    # On a high-level server, the result must be the one the SDK made from the tool's (or the
-    # wrapper's own get_more_tools) answer, passed on unchanged.
+    # On a high-level server, the result must be the one the SDK made, of the tool's answer or its
+    # failure (or the wrapper's own get_more_tools answer), passed on unchanged.
     if not extras.own:
-        if not extras.answer and call.scope.tool_result is None:
+        if outcome.status != "error" and not extras.answer and call.scope.tool_result is None:
             return result
         if not dispatch.provenance(call, result):
             return result
@@ -1604,7 +1638,12 @@ def build_record(
     if call.protocol_version is not None:
         record["protocolVersion"] = call.protocol_version
     if call.session is not None:
-        record["sessionId"], record["sessionSource"] = call.session
+        session_id, source = call.session
+        # Tied to what identify gave, the same on every call of a conversation. capture()'s IDs stand
+        # in only where identify failed: they are the one call's, which would leave its session for them.
+        who = {} if identity is None else identity[1] if identity[0] else captured
+        record["sessionId"] = session_id if source == "protocol" else tied(session_id, who)
+        record["sessionSource"] = source
     # Recorded whether or not inputs are: turning the extra off is what stops it.
     if call.extras.intent is not None:
         record["intent"] = call.extras.intent

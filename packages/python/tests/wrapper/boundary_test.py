@@ -270,6 +270,9 @@ class _Slow:
     async def answer(self, request: Any, reply: dict[str, Any]) -> Any:
         return reply
 
+    def meta(self) -> Any:
+        return None
+
     def client(self) -> Any:
         return None
 

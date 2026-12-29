@@ -385,6 +385,30 @@ async def test_stateless_http_has_no_protocol_session_so_the_first_reply_carries
     assert all("client" not in event for event in calls.values())
 
 
+@pytest.mark.parametrize("stateless", [True, False])
+@pytest.mark.parametrize("mode", [None, pytest.param(MODERN, marks=modern_era)])
+async def test_http_groups_codexs_calls_by_the_conversation_id_it_sends_with_each_whatever_the_connection(mode: str | None, stateless: bool) -> None:
+    lsquare, events = client()
+    app = high("http")
+    tool(app, search)
+    instrument(app, lsquare)
+    meta = {"x-codex-turn-metadata": {"session_id": "conversation-1", "thread_id": "thread-1"}}
+    async with serving(http_app(app, stateless=stateless)) as url:
+        replies = []
+        # Two connections, as Codex's subagents open their own: nothing else links them here.
+        for query in ("a", "b"):
+            async with over_http(url, mode=mode) as (connection, _):
+                replies.append(await connection.call("search", {"query": query}, meta))
+    await lsquare.aflush(timeout_ms=5_000)
+    assert [reply.texts for reply in replies] == [["found a"], ["found b"]]
+    calls = by_query(events.calls())
+    assert sorted(calls) == ["a", "b"]
+    for event in calls.values():
+        # "conversation-1", as its SHA-256.
+        assert event["sessionId"] == "413055e0cb3a7c6d79b6b446a98e0ad12eb7a7cf07aaef69d1969243566f6672"
+        assert event["sessionSource"] == "protocol" and event["protocolVersion"] == (mode or asked())
+
+
 RAW = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
 
 

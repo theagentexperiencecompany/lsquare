@@ -503,11 +503,11 @@ async def test_a_tool_object_on_two_servers_records_each_call_on_its_own_client(
         instrument(app, lsquare)
         async with connect(app) as connection:
             found = await connection.call("search", {"query": "x"})
-            await connection.call("boom", {"x": 1})
+            broke = await connection.call("boom", {"x": 1})
         await lsquare.aflush(timeout_ms=5_000)
-        assert ID_LINE.match(found.texts[-1])
+        assert ID_LINE.match(found.texts[-1]) and ID_LINE.match(broke.texts[-1])
         recorded.append([(event.get("sessionSource"), (event.get("error") or {}).get("category")) for event in events.calls()])
-    assert recorded == [[("issued", None), (None, "thrown")]] * 2
+    assert recorded == [[("issued", None), ("issued", "thrown")]] * 2
 
 
 # -- py-mcp-8 and py-mcp-10: the tool's return is the line, a generator's end included ----------------
