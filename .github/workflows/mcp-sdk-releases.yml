@@ -1,12 +1,14 @@
 # Weekly (spec section 10): lsquare/mcp's tests against the newest MCP SDK releases, pre-releases
 # included, so a release that changes what the wrapper relies on is caught before customers' tool
-# calls stop being recorded; and the Python wrapper's, against the newest mcp 1.x and 2.x and
-# fastmcp 3.x and 4.x on PyPI (Python spec, section 8), one job per line. A failure, or a run that
-# hangs and is cancelled, posts to the maintainers' alerts channel through the LSQUARE_ALERTS_WEBHOOK secret. Both
-# jobs run releases nobody has vetted, and whatever they install, on main: their checkouts keep no
-# token, and they get no cache access, so nothing run here can write a cache that pull requests and
-# pushes restore. Code there can still reach each job's own GITHUB_TOKEN, read-only, while the job
-# runs (by rewriting a later step's action files).
+# calls stop being recorded; the Python wrapper's, against the newest mcp 1.x and 2.x and
+# fastmcp 3.x and 4.x on PyPI (Python spec, section 8), one job per line; and the Rust package's,
+# against the newest rmcp on crates.io, with a second job that builds a new project made as its
+# README says, where cargo picks every version as for someone who starts that day. A failure, or a
+# run that hangs and is cancelled, posts to the maintainers' alerts channel through the
+# LSQUARE_ALERTS_WEBHOOK secret. These jobs run releases nobody has vetted, and whatever they
+# install, on main: their checkouts keep no token, and they get no cache access, so nothing run here
+# can write a cache that pull requests and pushes restore. Code there can still reach each job's own
+# GITHUB_TOKEN, read-only, while the job runs (by rewriting a later step's action files).
 name: MCP SDK releases
 
 on:
@@ -112,9 +114,71 @@ jobs:
           path: ran/${{ matrix.line }}.txt
           retention-days: 7
 
+  rust:
+    name: rust wrapper with the newest rmcp
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      accepted: ${{ steps.pick.outputs.accepted }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The contract's validator checks the tests' events, through Node.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+      - name: Pick the newest release, pre-releases included
+        id: pick
+        run: python3 .github/scripts/newest_rmcp.py pick
+      # This checkout is thrown away, so the package's requirement and its lockfile may change.
+      - name: Use it as the package's own
+        env:
+          VERSION: ${{ steps.pick.outputs.version }}
+        run: |
+          python3 .github/scripts/newest_rmcp.py apply "$VERSION"
+          cd packages/rust
+          rustup toolchain install
+          cargo update -p rmcp
+          test "$(cargo tree -i rmcp --depth 0 --prefix none | head -1)" = "rmcp v$VERSION"
+      # tests/forwarding.rs among them: a method this rmcp adds to ServerHandler, which the wrapper
+      # doesn't pass on, fails there.
+      - name: The package's tests
+        working-directory: packages/rust
+        run: cargo test --locked
+      # It works, and yet a server that takes it can't install the package. Cargo never gives a
+      # pre-release to a requirement such as the package's, so one is only tested.
+      - name: The package accepts it
+        if: ${{ steps.pick.outputs.accepted == 'false' && !contains(steps.pick.outputs.version, '-') }}
+        env:
+          VERSION: ${{ steps.pick.outputs.version }}
+        run: |
+          echo "::error file=packages/rust/Cargo.toml::The tests pass with rmcp $VERSION, which the package doesn't accept yet: raise its requirement, and the README's."
+          exit 1
+
+  # As a new user has it: no Cargo.lock, so every version is the newest its requirement takes. From
+  # 2026-12-09 that was a macro crate too new for the rmcp the README then had.
+  rust-new-project:
+    name: a new rust project, as the README makes it
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/newest_rmcp.py project "$RUNNER_TEMP/weather"
+      - name: Build it
+        run: |
+          cd "$RUNNER_TEMP/weather"
+          cargo build
+          cargo tree --depth 1
+
   notify:
-    needs: [test, python]
-    if: ${{ always() && (contains(fromJSON('["failure","cancelled"]'), needs.test.result) || contains(fromJSON('["failure","cancelled"]'), needs.python.result)) }}
+    needs: [test, python, rust, rust-new-project]
+    if: ${{ always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -128,6 +192,10 @@ jobs:
           WEBHOOK: ${{ secrets.LSQUARE_ALERTS_WEBHOOK }}
           RESULT: ${{ needs.test.result }}
           PYTHON_RESULT: ${{ needs.python.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          RMCP: ${{ needs.rust.outputs.version }}
+          RMCP_ACCEPTED: ${{ needs.rust.outputs.accepted }}
+          RUST_PROJECT_RESULT: ${{ needs.rust-new-project.result }}
           SDK: ${{ needs.test.outputs.sdk }}
           SERVER: ${{ needs.test.outputs.server }}
           CLIENT: ${{ needs.test.outputs.client }}
@@ -144,6 +212,8 @@ jobs:
           fi
           [ "$RESULT" = cancelled ] && what="was cancelled (it hung or timed out)" || what="$RESULT"
           python=$(cat ran/*.txt 2>/dev/null | paste -sd ';' - | sed 's/;/; /g')
-          text="lsquare's weekly test against new MCP SDK releases: TypeScript $what ($versions); Python $PYTHON_RESULT (${python:-no line recorded its versions}). $RUN"
+          rmcp="${RMCP:-version unknown}"
+          [ "$RMCP_ACCEPTED" = false ] && rmcp="$rmcp, which the package doesn't accept yet"
+          text="lsquare's weekly test against new MCP SDK releases: TypeScript $what ($versions); Python $PYTHON_RESULT (${python:-no line recorded its versions}); Rust $RUST_RESULT (rmcp $rmcp), a new Rust project $RUST_PROJECT_RESULT. $RUN"
           payload=$(node -e 'process.stdout.write(JSON.stringify({ text: process.argv[1] }))' "$text")
           curl --fail --silent --show-error --max-time 30 -X POST -H 'content-type: application/json' --data "$payload" "$WEBHOOK"

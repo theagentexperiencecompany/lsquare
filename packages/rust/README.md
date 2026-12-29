@@ -15,7 +15,7 @@ so [request access](https://lsquare.io) to get an API key.
   ([hosts that stop after the reply](#hosts-that-stop-after-the-reply)), nor does `capture()`, and
   `flush()` waits up to 2 seconds by default.
 - Common private data is redacted, and long values shortened, before anything leaves your process.
-- Tokio, with timers and IO as `#[tokio::main]` enables them, and `rmcp` 3.11 or 3.12. Rust 1.88 or
+- Tokio, with timers and IO as `#[tokio::main]` enables them, and `rmcp` 3.11 to 3.17. Rust 1.88 or
   later.
 - Events are stored in the United States. If you serve customers in the EU, take that into account.
 
@@ -32,14 +32,14 @@ folder.
    ```
 
    ```sh
-   cargo add rmcp@~3.12 --features server,macros,transport-streamable-http-server
+   cargo add rmcp@~3.17 --features server,macros,transport-streamable-http-server
    ```
 
-   The second is for a new project: a server on `rmcp` 3.11 or 3.12 already keeps the
-   requirement it has. `lsquare` is a beta: its only version on crates.io is a pre-release, which
-   `cargo add` picks while there is no stable one. A requirement written by hand needs the version in full, as
-   `cargo add` writes it (`lsquare = "0.2.0-beta.7"`): one such as `"0.2"` doesn't match a
-   pre-release.
+   The second is for a new project: a server already on `rmcp` 3.11 to 3.17 keeps the version it
+   has ([before 3.15](#on-rmcp-before-315), keep its `Cargo.lock` too). `lsquare` is a beta: its
+   only version on crates.io is a pre-release, which `cargo add` picks while there is no stable
+   one. A requirement written by hand needs the version in full, as `cargo add` writes it
+   (`lsquare = "0.2.0-beta.8"`): one such as `"0.2"` doesn't match a pre-release.
 
 2. **Instrument the server:**
 
@@ -99,6 +99,20 @@ runtime: what is still queued when the runtime ends is lost. For a stdio server:
 let running = instrument(Weather, &lsquare, InstrumentOptions::new()).serve(rmcp::transport::stdio()).await?;
 running.waiting().await?;
 lsquare.shutdown().await;
+```
+
+### On `rmcp` before 3.15
+
+`rmcp` 3.11 to 3.14 take any later `rmcp-macros` 3.x, and a server on them can fail to build with
+the newest, with `lsquare` or without it: on 3.11 and 3.12 with ``cannot find function
+`reject_cursor` ``, and on 3.13 and 3.14, if it has prompts, with ``no associated function or
+constant named `from_request` ``. It happens when a requirement such as `~3.12` keeps `rmcp` there
+and nothing keeps its macros: without a `Cargo.lock`, or after `cargo update`. Move the server to
+`rmcp` 3.17, which always takes macros of its own version, or give the macros the version its
+`rmcp` has:
+
+```sh
+cargo update -p rmcp-macros --precise 3.12.1
 ```
 
 ## MCP servers
@@ -488,10 +502,10 @@ event. Compared with the TypeScript and Python SDKs:
   Run, Vercel and Cloudflare Workers when neither `waitUntil` nor `flushBeforeReply` is set. Here
   nothing is logged: an environment variable doesn't tell a Cloud Run service whose CPU is always
   on from one that isn't. Set [`flush_before_reply`](#hosts-that-stop-after-the-reply) yourself.
-- **Other Rust MCP libraries.** Only `rmcp`, and only 3.11 and 3.12: `lsquare` forwards each
+- **Other Rust MCP libraries.** Only `rmcp`, and only 3.11 to 3.17: `lsquare` forwards each
   method of rmcp's `ServerHandler` by hand, so it accepts no later rmcp until a release that
-  forwards what that one adds. A test compares the two lists, and CI runs the tests with each end
-  of the range.
+  forwards what that one adds. A test compares the two lists. CI runs the tests with each end of
+  the range, and every week with the newest `rmcp` there is.
 - **`rmcp`'s `local` feature** (handlers that aren't `Send`): the crate builds with it, but
   `identify` must still be `Send`, and its tests don't run that way.
 - **Calls `rmcp` refuses before your handler** (a malformed request, a missing header) aren't
