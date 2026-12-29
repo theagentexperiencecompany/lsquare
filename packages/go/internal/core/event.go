@@ -133,7 +133,7 @@ func pending(draft *Draft, hook bool, ctx *Context) (*Draft, *Failure) {
 // BuildCall builds a call from its record: an object with callId, capturedAt, toolName,
 // toolDescription, serverInstructions, status, durationMs, ids, turnRef, server, client,
 // protocolVersion, sessionId,
-// sessionSource, input and result (each { value }), inputNames, undeclaredInputs, error, round, task,
+// sessionSource, input and result (each { value }), inputNames, undeclaredInputs, emptyResult, error, round, task,
 // intent, extra, agent, metadata and diagnostics. Values from the app or the client are checked and shaped here.
 func BuildCall(record *jsonv.Object, ctx *Context, hook bool) (*Draft, *Failure) {
 	if !outlined(record) {
@@ -924,6 +924,9 @@ func callEvent(identity, shaped *jsonv.Object, r *Redactor, all bool) *jsonv.Obj
 	}
 	if count, ok := shaped.Get("undeclaredInputs"); ok {
 		event.Set("undeclaredInputs", count)
+	}
+	if empty, ok := shaped.Get("emptyResult"); ok {
+		event.Set("emptyResult", empty)
 	}
 	if input, ok := shaped.Get("input"); ok {
 		event.Set("input", r.finalize(input, jsonField(all)))

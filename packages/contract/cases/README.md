@@ -50,3 +50,4 @@ so that an SDK without it passes every case here:
   out: it needn't be the same in every language. `descriptions`, when `false`, turns them off.
 - `calls`: a tool's `inputSchema`, a call's `args`, and its `inputNames` and `undeclaredInputs`. An
   event leaves out an `undeclaredInputs` of 0.
+- `results`: a completed call's `result`, as the tool gave it, and its `emptyResult`.

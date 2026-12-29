@@ -863,6 +863,70 @@ async fn a_calls_parameters_are_named_with_inputs_off_and_never_their_values() {
     assert!(!sent.contains("jane") && !sent.contains("secret"), "{sent}");
 }
 
+/// Answers each call with the JSON its `result` argument holds, or with an error.
+#[derive(Clone)]
+struct Answers;
+
+impl ServerHandler for Answers {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::default();
+        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let result = request
+            .arguments
+            .and_then(|args| args.get("result").cloned());
+        serde_json::from_value::<CallToolResult>(result.unwrap_or_default())
+            .map(Into::into)
+            .map_err(|_| McpError::internal_error("down", None))
+    }
+}
+
+#[tokio::test]
+async fn whether_a_call_found_anything_is_said_with_results_off_too() {
+    let text = |text: &str| json!({ "content": [{ "type": "text", "text": text }] });
+    let given = [
+        text(r#"{"orders":[],"total":0}"#),
+        text(r#"{"orders":[{"buyer":"rose"}]}"#),
+        // Failed: the tool's own error, and one that isn't a result.
+        json!({ "content": [], "isError": true }),
+        json!(7),
+    ];
+    let said = |options: InstrumentOptions| {
+        let given = given.clone();
+        async move {
+            let ingestion = Ingestion::accepting().await;
+            let (lsquare, _) = client(&ingestion, |options| options);
+            let mcp = connect(instrument(Answers, &lsquare, options)).await;
+            for result in given {
+                let _ = call(&mcp, "search", json!({ "result": result })).await;
+                // One at a time: nothing promises the order of events otherwise.
+                settled(&lsquare).await;
+            }
+            accepted(&ingestion.events());
+            let calls = ingestion.calls();
+            assert!(!json!(calls).to_string().contains("rose"));
+            let said: Vec<Value> = calls
+                .iter()
+                .map(|call| call["emptyResult"].clone())
+                .collect();
+            json!(said)
+        }
+    };
+    let off = || InstrumentOptions::new().inputs(false).results(false);
+    assert_eq!(said(off()).await, json!([true, false, null, null]));
+    assert_eq!(
+        said(off().discovery(false)).await,
+        json!([null, null, null, null])
+    );
+}
+
 #[tokio::test]
 async fn a_call_nobody_is_known_for_names_nothing_nor_does_get_more_tools() {
     let ingestion = Ingestion::accepting().await;
@@ -890,6 +954,7 @@ async fn a_call_nobody_is_known_for_names_nothing_nor_does_get_more_tools() {
             event.get("inputNames").is_none() && event.get("undeclaredInputs").is_none(),
             "{event}"
         );
+        assert!(event.get("emptyResult").is_none(), "{event}");
     }
 }
 
@@ -993,7 +1058,7 @@ async fn the_dry_run_shows_the_shape_of_both_and_no_content() {
         .collect();
     assert_eq!(
         lines[0]["discovery"],
-        "the tools listed, the names of the parameters a call passes, and the organizations that connect"
+        "the tools listed, the names of the parameters a call passes, whether its result was empty, and the organizations that connect"
     );
     lines.remove(0);
     lines.sort_by_key(|line| line["kind"].as_str().unwrap().to_owned());

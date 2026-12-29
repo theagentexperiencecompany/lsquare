@@ -206,6 +206,51 @@ fn the_shared_calls_give_their_names() {
     }
 }
 
+#[cfg(feature = "rmcp")]
+#[test]
+fn the_shared_results_are_empty_or_not() {
+    for case in shared("results") {
+        let result = field(&case, "result").expect("a result");
+        let result = serde_json::from_value(result).expect("MCP's result");
+        assert_eq!(
+            json!(crate::empty::empty_result(&result)),
+            field(&case, "emptyResult").expect("whether it is"),
+            "{}",
+            name_of(&case)
+        );
+    }
+}
+
+#[test]
+fn whether_a_result_was_empty_is_in_its_event() {
+    let given = CallHead {
+        empty_result: Some(true),
+        ..head(Passed::default())
+    };
+    let build = |head: &CallHead, hook| {
+        build_call(&CallData::default(), head, &context(), hook).expect("an event")
+    };
+    assert_eq!(build(&given, false).event["emptyResult"], true);
+    let limited = CallHead {
+        diagnostics: true,
+        ..given.clone()
+    };
+    assert!(!build(&limited, false).event.contains_key("emptyResult"));
+    // `before_send` may change it, and leave it out.
+    for (value, left) in [
+        (json!(false), Some(json!(false))),
+        (json!("yes"), None),
+        (Value::Null, None),
+    ] {
+        let draft = build(&given, true);
+        let mut out = draft.event.clone();
+        assert_eq!(out["emptyResult"], true);
+        out.insert("emptyResult".into(), value);
+        let event = after_hook(&out, draft, &context()).expect("an event").event;
+        assert_eq!(event.get("emptyResult"), left.as_ref());
+    }
+}
+
 /// Numbers that look random and are the same on every run.
 struct Dice(u64);
 

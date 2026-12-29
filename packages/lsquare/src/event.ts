@@ -74,6 +74,8 @@ export interface CallRecord {
   /** The parameters it passed, of those its tool declares, and how many others, when the tool's are known. */
   inputNames?: readonly string[]
   undeclaredInputs?: number
+  /** Whether its result held nothing, when it completed. */
+  emptyResult?: boolean
   status: 'completed' | 'error'
   durationMs: number
   ids: CallIds
@@ -119,7 +121,7 @@ export interface ToolsRecord {
 }
 
 const RECORD_FIELDS = [
-  'callId', 'capturedAt', 'toolName', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'status', 'durationMs', 'ids', 'turnRef', 'server', 'client', 'protocolVersion',
+  'callId', 'capturedAt', 'toolName', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'emptyResult', 'status', 'durationMs', 'ids', 'turnRef', 'server', 'client', 'protocolVersion',
   'sessionId', 'sessionSource', 'input', 'result', 'error', 'round', 'task', 'intent', 'extra', 'agent', 'metadata', 'diagnostics',
 ] as const
 const TURN_REF = /^k\/[0-9a-f]{64}$/
@@ -542,6 +544,7 @@ interface ShapedCall {
   /** Checked, not redacted yet. */
   inputNames?: string[]
   undeclaredInputs?: number
+  emptyResult?: boolean
   agent?: ShapedTurn
   metadata?: Record<string, string | number | boolean | null>
 }
@@ -637,6 +640,7 @@ function shapeCall(
   const shaped: ShapedCall = blank({ fixed: blank() })
   const field = <T>(name: string, run: () => T) => shapeField(state, notes, name, run)
   shapeInputNames(record.inputNames, record.undeclaredInputs, shaped)
+  if (typeof record.emptyResult === 'boolean') shaped.emptyResult = record.emptyResult
   const task = taskValue(record.task, notes, 'task')
   if (task) shaped.task = task
   if (record.intent !== undefined) {
@@ -717,10 +721,11 @@ function metadataSize(metadata: Metadata): number {
  * when the message is left out; the agent part keeps its turnId, which the call's turnRef is from.
  */
 function reshapeCall(out: Record<string, unknown>, draft: Draft, state: ShapeState, notes: Notes): ShapedCall | 'too_large' {
-  const input = readFields(out, ['input', 'result', 'error', 'intent', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'agent', 'metadata', 'task', 'client', 'server', 'protocolVersion'], true)
+  const input = readFields(out, ['input', 'result', 'error', 'intent', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'emptyResult', 'agent', 'metadata', 'task', 'client', 'server', 'protocolVersion'], true)
   const shaped: ShapedCall = blank({ fixed: blank() })
   const field = <T>(name: string, run: () => T) => shapeField(state, notes, name, run)
   shapeInputNames(input.inputNames, input.undeclaredInputs, shaped)
+  if (typeof input.emptyResult === 'boolean') shaped.emptyResult = input.emptyResult
   namedFields(input, shaped.fixed, notes)
   const task = taskValue(input.task, notes, 'task')
   if (task) shaped.task = task
@@ -901,6 +906,7 @@ function callEvent(identity: Record<string, unknown>, shaped: ShapedCall, redact
   const event = { ...identity } as unknown as ToolCallEvent
   if (shaped.inputNames !== undefined) put(event, 'inputNames', all ? shaped.inputNames.map((name) => redactor.text(name)) : shaped.inputNames)
   if (shaped.undeclaredInputs !== undefined) put(event, 'undeclaredInputs', shaped.undeclaredInputs)
+  if (shaped.emptyResult !== undefined) put(event, 'emptyResult', shaped.emptyResult)
   if (shaped.input !== undefined) put(event, 'input', redactor.finalize(shaped.input, { ...JSON_FIELD, all }))
   if (shaped.result !== undefined) {
     const result: Record<string, Json> = {}

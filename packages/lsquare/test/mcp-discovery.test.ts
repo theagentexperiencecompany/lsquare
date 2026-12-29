@@ -15,6 +15,7 @@ import { validateEvent } from '../../contract/src/validate.js'
 import { buildConnection, buildTools, type Context } from '../src/event.js'
 import { type ConnectionEvent, LSquare, type LSquareError, type LSquareEvent, type LSquareOptions, type ToolCallEvent, type ToolsEvent } from '../src/index.js'
 import { definitionOf, parametersNamed } from '../src/mcp/catalog.js'
+import { emptyResult } from '../src/mcp/empty.js'
 import { type IdentifyInput, instrument, type InstrumentOptions } from '../src/mcp/index.js'
 import { resolveKeys, resolvePatterns } from '../src/redact.js'
 
@@ -32,7 +33,12 @@ interface CallCase {
   inputNames: string[]
   undeclaredInputs: number
 }
-const CASES = JSON.parse(readFileSync(new URL('../../contract/tool-lists.json', import.meta.url), 'utf8')) as { connections: ListCase[]; tools: ListCase[]; calls: CallCase[] }
+interface ResultCase {
+  name: string
+  result: unknown
+  emptyResult: boolean
+}
+const CASES = JSON.parse(readFileSync(new URL('../../contract/tool-lists.json', import.meta.url), 'utf8')) as { connections: ListCase[]; tools: ListCase[]; calls: CallCase[]; results: ResultCase[] }
 const CAPTURED_AT = '2026-10-28T00:00:00.000Z'
 const CONTEXT: Context = { sdk: { name: 'lsquare', version: '0.2.0', language: 'js' }, patterns: resolvePatterns(undefined), redactKeys: resolveKeys(undefined), maxEventBytes: 256 * 1024 }
 
@@ -41,6 +47,7 @@ function expand(value: any): any {
   if (Array.isArray(value)) return value.map(expand)
   if (typeof value !== 'object' || value === null) return value
   if ('$prose' in value) return 'lorem ipsum '.repeat(Math.ceil(value.$prose / 12)).slice(0, value.$prose)
+  if ('$repeat' in value) return value.$repeat[0].repeat(value.$repeat[1])
   if ('$concat' in value) return value.$concat.map(expand).join('')
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, expand(item)]))
 }
@@ -68,6 +75,10 @@ describe('packages/contract/tool-lists.json', () => {
   it.each(CASES.calls.map((test) => [test.name, test] as const))("a call's names: %s", (_name, test) => {
     const declared = definitionOf({ name: 'tool', inputSchema: test.inputSchema }, () => true)?.parameters?.map((parameter) => parameter.name)
     expect(parametersNamed(new Set(declared), test.args)).toEqual({ names: test.inputNames, undeclared: test.undeclaredInputs })
+  })
+
+  it.each(CASES.results.map((test) => [test.name, test] as const))('a result: %s', (_name, test) => {
+    expect(emptyResult(expand(test.result))).toBe(test.emptyResult)
   })
 })
 
@@ -389,6 +400,70 @@ describe.each(kits)('$name', (kit) => {
       ].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
     )
     expect(lsquare.bodies.join('')).not.toMatch(/jane|secret/)
+  })
+
+  describe('says whether a call found anything', () => {
+    /** A server whose one tool gives `result`, or throws it. */
+    const giving = (lsquare: ReturnType<typeof setup>, result: unknown, options: Record<string, unknown> = {}) =>
+      kit.connect(
+        instrument(
+          kit.low(async () => ({ tools: [{ name: 'search', inputSchema: { type: 'object' } }] }), async () => {
+            if (result instanceof Error) throw result
+            return result
+          }),
+          lsquare.client,
+          { identify: acme, ...options },
+        ),
+      )
+    const orders = (value: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(value) }] })
+    const said = async (result: unknown, options?: Record<string, unknown>) => {
+      const lsquare = setup()
+      const client = await giving(lsquare, result, options)
+      await client.callTool({ name: 'search', arguments: {} }).catch(caught)
+      const [call] = await lsquare.of('tool_call')
+      return call as unknown as Record<string, unknown>
+    }
+
+    it('with results off too, without a word of them', async () => {
+      const none = await said(orders({ orders: [], total: 0 }), { inputs: false, results: false })
+      expect(none.emptyResult).toBe(true)
+      expect(none).not.toHaveProperty('result')
+      const some = await said(orders({ orders: [{ buyer: 'rose' }] }), { inputs: false, results: false })
+      expect(some.emptyResult).toBe(false)
+      expect(JSON.stringify(some)).not.toContain('rose')
+    })
+
+    it("as the tool gave it, without the wrapper's ID line", async () => {
+      const lsquare = setup()
+      const client = await giving(lsquare, orders([]), { extras: { sessions: true } })
+      const reply = await client.callTool({ name: 'search', arguments: {} })
+      expect(reply.content).toHaveLength(2)
+      expect((await lsquare.of('tool_call'))[0]).toMatchObject({ emptyResult: true, sessionSource: 'issued' })
+    })
+
+    it("not of a call that failed, one that isn't done, or one sent as limited diagnostics", async () => {
+      expect(await said(new Error('down'))).not.toHaveProperty('emptyResult')
+      expect(await said({ content: [], isError: true })).not.toHaveProperty('emptyResult')
+      const limited = await said(orders([]), { identify: () => { throw new Error('down') } })
+      expect(limited.identity).toBe('failed')
+      expect(limited).not.toHaveProperty('emptyResult')
+    })
+
+    it('never with discovery: false', async () => {
+      expect(await said(orders([]), { discovery: false })).not.toHaveProperty('emptyResult')
+    })
+
+    it('leaves out what can\'t be read, and takes no object with a way of its own for blank', () => {
+      expect(emptyResult(undefined)).toBeUndefined()
+      expect(emptyResult({})).toBeUndefined()
+      expect(emptyResult({ structuredContent: { at: new Date(0) } })).toBe(false)
+      expect(emptyResult({ structuredContent: { orders: [], count: 0n } })).toBe(false)
+      const trap = { get content(): unknown { throw new Error('no') } }
+      expect(emptyResult(trap)).toBeUndefined()
+      const loop: Record<string, unknown> = { orders: [] }
+      loop.self = loop
+      expect(emptyResult({ structuredContent: loop })).toBe(false)
+    })
   })
 
   it('names none on a call sent as limited diagnostics', async () => {

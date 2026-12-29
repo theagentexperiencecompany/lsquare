@@ -128,7 +128,7 @@ def _dry_run(state: State) -> dict[str, Any]:
         "discovery": "off",
     }
     if state.settings.discovery:
-        line["discovery"] = "the tools listed, the names of the parameters a call passes" + (
+        line["discovery"] = "the tools listed, the names of the parameters a call passes, whether its result was empty" + (
             ", and the organizations that connect" if state.settings.identify is not None else ""
         )
     if state.high is None:

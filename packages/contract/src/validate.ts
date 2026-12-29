@@ -73,6 +73,8 @@ export interface V2ToolCall extends V2Event {
   inputNames?: string[]
   /** How many parameters the call passed that its tool doesn't declare: their names, which an agent made up, aren't sent. */
   undeclaredInputs?: number
+  /** Whether the result held nothing, as the SDK saw it: on completed calls. Never in a limited-diagnostics event. */
+  emptyResult?: boolean
   status: 'completed' | 'error'
   /** The reference of the turn the call was made in. */
   turnRef?: string
@@ -343,6 +345,7 @@ const V2_TOOL_CALL: Record<string, Check> = {
   serverInstructions: isString,
   inputNames: (value) => Array.isArray(value) && value.every(isId),
   undeclaredInputs: isCount,
+  emptyResult: (value) => typeof value === 'boolean',
   status: isStatus,
   turnRef: isTurnRef,
   server: isNamed,

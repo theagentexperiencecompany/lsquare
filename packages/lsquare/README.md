@@ -68,8 +68,8 @@ A server with one tool, served over HTTP on your machine, and one call to it wit
    fields and size, never its content or IDs.
 
    ```
-   [lsquare dry-run] {"server":"weather","level":"high","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes","extras":{…}}
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","inputNames","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":630}
+   [lsquare dry-run] {"server":"weather","level":"high","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes, whether its result was empty","extras":{…}}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":650}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -121,7 +121,7 @@ instructions your server gives clients, when it has some (`serverInstructions`, 
 characters); `instructions: false` turns that off ([details](REFERENCE.md#server-instructions)).
 
 The wrapper also learns who connects and what the server offers, from the tool list an app asks for
-when it connects, and which parameters each call passed, by name.
+when it connects, which parameters each call passed, by name, and whether it found anything.
 [Who connects, and what they're offered](#who-connects-and-what-theyre-offered) says what that
 sends, and `discovery: false` turns it off.
 
@@ -185,7 +185,8 @@ they're off unless you turn them on ([in the reference](REFERENCE.md#low-level-s
 ### Who connects, and what they're offered
 
 An app asks a server for its tools when it connects, before any call. From that list the wrapper
-records two events of their own, and adds the names of its parameters to each call's:
+records two events of their own, and the names of its parameters on each call's. It also says
+whether each call found anything:
 
 - **`connection`:** the organization [`identify`](REFERENCE.md#who-the-call-is-for-identify) gives,
   the calling app and the server, once a day per organization. So you can tell an organization that
@@ -197,9 +198,12 @@ records two events of their own, and adds the names of its parameters to each ca
 - **On each `tool_call`:** `inputNames`, which of its tool's parameters the call passed, and
   `undeclaredInputs`, how many others it made up. With `inputs: false` too: they are names from your
   own schema.
+- **`emptyResult`, on each completed `tool_call`:** whether the tool found nothing, as with `[]` or
+  `{"orders": [], "total": 0}`. With `results: false` too: a yes or no, worked out on your server. A zero
+  on its own (`{"balance": 0}`) is an answer, and so is a sentence like "No orders found".
 
-Never a value: not an argument, nor a default, an example or an allowed value from a schema, only how
-many values it allows. The list goes back as it did before, without waiting. For a `connection`,
+Never a value: not an argument, a result, a default, an example or an allowed value from a schema,
+only how many values it allows. The list goes back as it did before, without waiting. For a `connection`,
 `identify` must know the organization from the request alone, since a list has no arguments
 ([details](REFERENCE.md#tool-lists)). `discovery: false` turns all of it off.
 
@@ -209,11 +213,11 @@ many values it allows. The list goes back as it did before, without waiting. For
 |---|---|---|
 | `identify` | | `({ request, toolName, args, context, signal }) => ({ orgId, userId, conversationId, metadata })` ([how it works](REFERENCE.md#who-the-call-is-for-identify)) |
 | `inputs` | `true` | `false`, or `(toolName) => boolean`. Off for `get_more_tools`, the server doesn't get that tool |
-| `results` | `true` | `false`, or `(toolName) => boolean` |
+| `results` | `true` | `false`, or `(toolName) => boolean`. Off, [`emptyResult`](#who-connects-and-what-theyre-offered) is still sent |
 | `errors` | on where inputs and results both are | `true`, `false`, or `(toolName) => boolean`: whether a failed call's message is recorded ([what that sends](#why-a-call-failed-with-inputs-or-results-off)) |
 | `descriptions` | `true` | `false`, or `(toolName) => boolean`. On a low-level `Server`, a call has the description its instance last listed ([details](REFERENCE.md#tool-descriptions)) |
 | `instructions` | `true` | `false`: calls don't carry the server's instructions ([details](REFERENCE.md#server-instructions)) |
-| `discovery` | `true` | `false`: tool lists are left alone, and calls don't name their parameters ([what it records](#who-connects-and-what-theyre-offered)) |
+| `discovery` | `true` | `false`: tool lists are left alone, and calls don't name their parameters or say whether they found anything ([what it records](#who-connects-and-what-theyre-offered)) |
 | `extras` | all on (high-level), all off (low-level) | `{ sessions, intent, missingTools }`; one left out keeps its default. `false`: all off |
 | `waitUntil` | | The current request's `waitUntil`: each call's sending, and each tool list's, is handed to it ([serverless hosts](REFERENCE.md#serverless-hosts-and-frameworks)) |
 | `flushBeforeReply` | `false` | Wait for each call's event, and what a tool list records, to be sent, up to `flushTimeoutMs`, before replying |
@@ -321,6 +325,7 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
 ## Privacy checklist
 
 - Turn results off for tools that return customer records: `results: (tool) => tool !== 'get_customer'`.
+  What is still sent is whether one was empty, yes or no: `discovery: false` stops that.
 - Turn `errors` on only for tools whose error messages hold nothing of your customers'. It is off
   wherever inputs or results are, unless you turn it on.
 - Tool descriptions are sent as you wrote them, redacted like any text. If one names an internal

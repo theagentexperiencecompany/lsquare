@@ -831,7 +831,7 @@ describe('dry run on a low-level server', () => {
         server: 'orders',
         level: 'low',
         records: 'every tools/call',
-        discovery: 'the tools listed, the names of the parameters a call passes',
+        discovery: 'the tools listed, the names of the parameters a call passes, whether its result was empty',
         extras:
           'off on a low-level server; extras: { sessions: true, intent: true, missingTools: true } turns them on, for a server whose instances list and serve their own tools, the same to every request',
       },
@@ -839,7 +839,7 @@ describe('dry run on a low-level server', () => {
         server: 'orders',
         level: 'low',
         records: 'every tools/call',
-        discovery: 'the tools listed, the names of the parameters a call passes',
+        discovery: 'the tools listed, the names of the parameters a call passes, whether its result was empty',
         extras: {
           on: ['session_id', 'get_more_tools'],
           from: "the server's own tool list: every page, read before anything changes and again after it changes; a call waits at most 1 second for it",

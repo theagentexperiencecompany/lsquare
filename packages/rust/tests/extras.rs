@@ -2947,7 +2947,7 @@ async fn get_more_tools_without_the_two_inputs() {
     let _ = instrument(Desk::default(), &dry, options());
     assert_eq!(
         seen.lines()[0],
-        r#"[lsquare dry-run] {"server":"desk","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes","extras":{"on":["get_more_tools"],"get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}"#
+        r#"[lsquare dry-run] {"server":"desk","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes, whether its result was empty","extras":{"on":["get_more_tools"],"get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}"#
     );
     let (lsquare, _) = client(&ingestion, |options| options);
     let mcp = modern(instrument(Desk::default(), &lsquare, options())).await;

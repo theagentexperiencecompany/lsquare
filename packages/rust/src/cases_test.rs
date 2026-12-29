@@ -170,6 +170,7 @@ fn head_of(call: &Map<String, Value>) -> CallHead {
         round: call.get("round").and_then(Value::as_str).map(str::to_owned),
         extra: call.get("extra").and_then(Value::as_str).map(str::to_owned),
         passed: Passed::default(),
+        empty_result: None,
         metadata: call.get("metadata").cloned(),
         diagnostics: call.get("diagnostics") == Some(&Value::Bool(true)),
     }

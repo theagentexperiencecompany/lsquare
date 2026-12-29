@@ -346,4 +346,7 @@ func shapeInputNames(source, shaped *jsonv.Object) {
 	if count, ok := wholeNumber(field(source, "undeclaredInputs")); ok && count.Float64() > 0 {
 		shaped.Set("undeclaredInputs", count)
 	}
+	if empty, ok := field(source, "emptyResult").(bool); ok {
+		shaped.Set("emptyResult", empty)
+	}
 }

@@ -150,6 +150,8 @@ class CallRecord(_CallRecordRequired, total=False):
     #: are known.
     inputNames: Sequence[str]
     undeclaredInputs: int
+    #: Whether its result held nothing, when it completed.
+    emptyResult: bool
     extra: Literal["missing_tools"]
     #: What `capture()` sent from inside the call: from the client, a `Captured`, read and shaped then.
     agent: Mapping[str, Any]
@@ -184,7 +186,7 @@ class ToolsRecord(_ToolsRecordRequired, total=False):
 
 
 RECORD_FIELDS: Final = (
-    "callId", "capturedAt", "toolName", "toolDescription", "serverInstructions", "inputNames", "undeclaredInputs", "status", "durationMs", "ids", "turnRef", "server", "client", "protocolVersion",
+    "callId", "capturedAt", "toolName", "toolDescription", "serverInstructions", "inputNames", "undeclaredInputs", "emptyResult", "status", "durationMs", "ids", "turnRef", "server", "client", "protocolVersion",
     "sessionId", "sessionSource", "input", "result", "error", "round", "task", "intent", "extra", "agent", "metadata", "diagnostics",
 )  # fmt: skip
 _TURN_REF: Final = re.compile(r"k/[0-9a-f]{64}", re.ASCII)
@@ -679,6 +681,7 @@ class ShapedCall(_ShapedCallRequired, total=False):
     #: Checked, not redacted yet.
     inputNames: list[str]
     undeclaredInputs: Union[int, float]
+    emptyResult: bool
     agent: ShapedTurn
     metadata: Metadata
 
@@ -745,14 +748,17 @@ def _task_value(value: object, notes: Notes, path: str) -> dict[str, str] | None
 
 
 def _shape_input_names(source: Mapping[str, Any], shaped: ShapedCall) -> None:
-    """The names of a call's parameters and how many more it passed, as the wrapper or `before_send`
-    gave them."""
+    """The names of a call's parameters, how many more it passed, and whether its result was empty, as
+    the wrapper or `before_send` gave them."""
     names = source.get("inputNames")
     if isinstance(names, (list, tuple)):
         shaped["inputNames"] = [name for name in map(parameter_name, names) if name is not None][:MAX_PARAMETERS]
     undeclared = js_number(source.get("undeclaredInputs"))
     if undeclared is not None and is_safe_integer(undeclared) and undeclared > 0:
         shaped["undeclaredInputs"] = undeclared
+    empty = source.get("emptyResult")
+    if isinstance(empty, bool):
+        shaped["emptyResult"] = empty
 
 
 def _error_fields(fields: Mapping[str, Any], state: ShapeState, notes: Notes, field: Callable[[str, Callable[[], Any]], Any]) -> ShapedCallError:
@@ -902,7 +908,7 @@ def _reshape_call(out: Mapping[str, Any], draft: Draft, state: ShapeState, notes
     # A field whose read raises drops the event, as for capture()'s fields.
     source = read_fields(
         out,
-        ("input", "result", "error", "intent", "toolDescription", "serverInstructions", "inputNames", "undeclaredInputs", "agent", "metadata", "task", "client", "server", "protocolVersion"),
+        ("input", "result", "error", "intent", "toolDescription", "serverInstructions", "inputNames", "undeclaredInputs", "emptyResult", "agent", "metadata", "task", "client", "server", "protocolVersion"),
         strict=True,
     )
     shaped: ShapedCall = {"fixed": {}}
@@ -1134,6 +1140,8 @@ def _call_event(identity: Mapping[str, Any], shaped: ShapedCall, redactor: Redac
         event["inputNames"] = [redactor.text(name) for name in shaped["inputNames"]] if all_ else shaped["inputNames"]
     if "undeclaredInputs" in shaped:
         event["undeclaredInputs"] = shaped["undeclaredInputs"]
+    if "emptyResult" in shaped:
+        event["emptyResult"] = shaped["emptyResult"]
     if "input" in shaped:
         event["input"] = redactor.finalize(shaped["input"], replace(JSON_FIELD, all=all_))
     if "result" in shaped:

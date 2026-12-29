@@ -46,8 +46,9 @@ type listCase struct {
 }
 
 var (
-	prose  = regexp.MustCompile(`\{\s*"\$prose":\s*(\d+)\s*\}`)
-	joined = regexp.MustCompile(`\{\s*"\$concat":\s*\[\s*"([^"]*)",\s*"([^"]*)"\s*\]\s*\}`)
+	prose    = regexp.MustCompile(`\{\s*"\$prose":\s*(\d+)\s*\}`)
+	repeated = regexp.MustCompile(`\{\s*"\$repeat":\s*\[\s*"([^"]*)",\s*(\d+)\s*\]\s*\}`)
+	joined   = regexp.MustCompile(`\{\s*"\$concat":\s*\[\s*"([^"]*)",\s*"([^"]*)"\s*\]\s*\}`)
 )
 
 // inFull expands the compact forms packages/contract/cases/README.md describes, in the text: a
@@ -56,6 +57,11 @@ func inFull(text []byte) []byte {
 	text = prose.ReplaceAllFunc(text, func(match []byte) []byte {
 		length, _ := strconv.Atoi(string(prose.FindSubmatch(match)[1]))
 		return []byte(`"` + strings.Repeat("lorem ipsum ", (length+11)/12)[:length] + `"`)
+	})
+	text = repeated.ReplaceAllFunc(text, func(match []byte) []byte {
+		parts := repeated.FindSubmatch(match)
+		times, _ := strconv.Atoi(string(parts[2]))
+		return []byte(`"` + strings.Repeat(string(parts[1]), times) + `"`)
 	})
 	return joined.ReplaceAll(text, []byte(`"$1$2"`))
 }
@@ -75,11 +81,16 @@ func TestTheSharedToolLists(t *testing.T) {
 			InputNames       []string
 			UndeclaredInputs int
 		}
+		Results []struct {
+			Name        string
+			Result      json.RawMessage
+			EmptyResult bool
+		}
 	}
 	if err := json.Unmarshal(inFull(text), &cases); err != nil {
 		t.Fatal(err)
 	}
-	if len(cases.Connections) == 0 || len(cases.Tools) == 0 || len(cases.Calls) == 0 {
+	if len(cases.Connections) == 0 || len(cases.Tools) == 0 || len(cases.Calls) == 0 || len(cases.Results) == 0 {
 		t.Fatal("no cases")
 	}
 	const capturedAt = "2026-10-28T00:00:00.000Z"
@@ -158,6 +169,24 @@ func TestTheSharedToolLists(t *testing.T) {
 			got := passedOf(declared, c.Args)
 			if got == nil || asJSON(got.names) != asJSON(c.InputNames) || got.undeclared != c.UndeclaredInputs {
 				t.Errorf("got %+v, want %v and %d", got, c.InputNames, c.UndeclaredInputs)
+			}
+		})
+	}
+	for _, c := range cases.Results {
+		t.Run(c.Name, func(t *testing.T) {
+			var result mcp.CallToolResult
+			if err := json.Unmarshal(c.Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			if got := emptyResult(&result); got == nil || *got != c.EmptyResult {
+				t.Errorf("got %s, want %v", asJSON(got), c.EmptyResult)
+			}
+			// The same, as the JSON mcp.AddTool leaves there.
+			if result.StructuredContent != nil {
+				result.StructuredContent = json.RawMessage(asJSON(result.StructuredContent))
+				if got := emptyResult(&result); got == nil || *got != c.EmptyResult {
+					t.Errorf("got %s from raw JSON, want %v", asJSON(got), c.EmptyResult)
+				}
 			}
 		})
 	}
@@ -681,6 +710,94 @@ func TestNoValueIsSent(t *testing.T) {
 		t.Errorf("the second call: %s", asJSON(calls[1]))
 	}
 }
+
+// Whether a call found anything is said of a completed one, with its results off too, as the tool
+// gave it: never of a failed one, or where Discovery is off.
+func TestWhetherACallFoundAnythingIsSent(t *testing.T) {
+	type orders struct {
+		Orders []string `json:"orders"`
+		Total  int      `json:"total"`
+	}
+	type odd struct{ At hooks }
+	answers := map[string]func() (*mcp.CallToolResult, error){
+		"none": func() (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{StructuredContent: orders{Orders: []string{}}}, nil
+		},
+		"some": func() (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{StructuredContent: orders{Orders: []string{"order-canary"}, Total: 1}}, nil
+		},
+		"text": func() (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "[]"}}}, nil
+		},
+		"odd":    func() (*mcp.CallToolResult, error) { return &mcp.CallToolResult{StructuredContent: odd{}}, nil },
+		"failed": func() (*mcp.CallToolResult, error) { return &mcp.CallToolResult{IsError: true}, nil },
+		"broken": func() (*mcp.CallToolResult, error) { return nil, errors.New("down") },
+	}
+	said := func(options *Options, tool string) (map[string]any, *mcp.CallToolResult) {
+		h := newHarnessWith(t, lsquare.Options{}, nil, func(h *harness) {
+			for name, answer := range answers {
+				h.server.AddTool(&mcp.Tool{Name: name, InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false}`)}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) { return answer() })
+			}
+			mcp.AddTool(h.server, &mcp.Tool{Name: "typed"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, orders, error) {
+				return nil, orders{Orders: []string{}}, nil
+			})
+			// A nil slice is null in the JSON, which doesn't say it was a list: the zero may be the answer.
+			mcp.AddTool(h.server, &mcp.Tool{Name: "nil"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, orders, error) {
+				return nil, orders{}, nil
+			})
+			Instrument(h.server, h.client, options)
+		})
+		list(t, h.session)
+		reply, _ := h.call(tool, raw(`{}`))
+		if strings.Contains(h.sent(), "canary") {
+			t.Errorf("a value was sent: %s", h.sent())
+		}
+		return h.latest(), reply
+	}
+	for tool, want := range map[string]any{"none": true, "some": false, "text": true, "typed": true, "nil": false, "odd": nil, "failed": nil, "broken": nil, "get_more_tools": nil} {
+		event, reply := said(&Options{Results: Off, Inputs: func(name string) bool { return name == "get_more_tools" }}, tool)
+		if event["emptyResult"] != want || event["result"] != nil {
+			t.Errorf("%s: %s", tool, asJSON(event))
+		}
+		if tool == "text" && (reply == nil || len(reply.Content) != 2) {
+			t.Errorf("the reply has no ID line beside it: %s", asJSON(reply))
+		}
+	}
+	if event, _ := said(&Options{Discovery: Off}, "none"); event["emptyResult"] != nil {
+		t.Errorf("with Discovery off: %s", asJSON(event))
+	}
+}
+
+// BeforeSend can change whether a call found anything, and leave it out.
+func TestBeforeSendGetsWhetherACallFoundAnything(t *testing.T) {
+	for _, given := range []*bool{nil, new(bool)} {
+		var got *bool
+		h := newHarness(t, nil, lsquare.Options{BeforeSend: func(_ context.Context, event *lsquare.Event) (*lsquare.Event, error) {
+			if event.Kind == "tool_call" {
+				got, event.EmptyResult = event.EmptyResult, given
+			}
+			return event, nil
+		}})
+		h.server.AddTool(orderTool("status", ""), func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{}, nil
+		})
+		if _, err := h.call("update_order", raw(`{"id":"1"}`)); err != nil {
+			t.Fatal(err)
+		}
+		event := h.latest()
+		if got == nil || !*got {
+			t.Errorf("the hook got %s", asJSON(got))
+		}
+		if asJSON(event["emptyResult"]) != asJSON(given) {
+			t.Errorf("given %s, the event is %s", asJSON(given), asJSON(event))
+		}
+	}
+}
+
+// hooks is a value only the app's own code can write.
+type hooks struct{}
+
+func (hooks) MarshalJSON() ([]byte, error) { return []byte(`"canary"`), nil }
 
 // Where a call's names come from, and the calls that have none.
 func TestWhatTellsACallsNames(t *testing.T) {

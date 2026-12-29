@@ -11,6 +11,7 @@ import { blank, definedBelowObjectPrototype, hasOwn } from '../json.js'
 import type { ErrorCategory, LSquareError, ToolDefinition } from '../types.js'
 import { sentValues, withoutSent } from './blanking.js'
 import { definitionOf, keepParameters, keptParameters, onDay, parametersNamed, unsent } from './catalog.js'
+import { emptyResult } from './empty.js'
 import { advertise, idBlock, INTENT, listedOwnership, MISSING_TOOLS, missingToolsReply, missingToolsTool, newSessionId, type Ownership, parameterNames, SESSION_FORMAT, SESSION_ID, sameOwnership, toolOwnership } from './extras.js'
 import { describe, fresh, type Lists, mark, newLists, newWait, type Reader, type Snapshot, waitOnce, withSnapshot } from './lists.js'
 import { adopted, copied, declared, follow, own, read, silence } from './read.js'
@@ -87,8 +88,8 @@ export interface InstrumentOptions {
    * Record who connects and what the server offers, from its `tools/list`: the organization
    * `identify` gives, once a day; the tools as listed, with their parameters' names, types and
    * descriptions, once a day and when they change; and on each call, the names of the parameters it
-   * passed. Never a value: not an argument, a default, an example, or what an enum accepts. `false`
-   * turns it off.
+   * passed and whether its result was empty. Never a value: not an argument, a result, a default, an
+   * example, or what an enum accepts. `false` turns it off.
    */
   discovery?: boolean | undefined
   /** The current request's `waitUntil` (Cloudflare Workers, Vercel): each call's sending is handed to it. */
@@ -175,7 +176,7 @@ interface Settings {
   descriptionsMode: 'off' | 'asked' | 'on'
   /** Each call carries the server's instructions: on unless passed as false. */
   instructions: boolean
-  /** Connections, the tools listed and the names of a call's parameters: on unless passed as false. */
+  /** Connections, the tools listed, the names of a call's parameters and whether it found anything: on unless passed as false. */
   discovery: boolean
   waitUntil: InstrumentOptions['waitUntil']
   flushBeforeReply: boolean
@@ -1316,7 +1317,7 @@ function dryRun(state: Instrumented): Record<string, unknown> {
     server: serverName(state.low) ?? 'unnamed',
     level: state.high ? 'high' : 'low',
     records: 'every tools/call',
-    discovery: discovery ? `the tools listed, the names of the parameters a call passes${identify ? ', and the organizations that connect' : ''}` : 'off',
+    discovery: discovery ? `the tools listed, the names of the parameters a call passes, whether its result was empty${identify ? ', and the organizations that connect' : ''}` : 'off',
   })
   if (!state.high) {
     const extras = state.lowExtras
@@ -1422,6 +1423,8 @@ interface Outcome {
   task?: { id: unknown; status: unknown }
   /** The result is recorded. */
   result: boolean
+  /** Whether a completed call's result held nothing, where that is recorded. */
+  empty?: boolean | undefined
 }
 
 /**
@@ -2163,6 +2166,7 @@ function buildRecord(
     record.inputNames = call.passed.names
     record.undeclaredInputs = call.passed.undeclared
   }
+  if (outcome.empty !== undefined) record.emptyResult = outcome.empty
   if (call.extras.answer) record.extra = 'missing_tools'
   if (call.inputs) record.input = { value: call.args }
   if (outcome.error) record.error = call.text === 'blanked' ? blanked(outcome.error, call.sent) : outcome.error
@@ -2228,6 +2232,8 @@ function outcomeOf(state: Instrumented, call: Running, result: unknown, thrown: 
       }
       outcome.error = error
     }
+  } else if (state.options.discovery && !call.extras.answer && !outcome.task && outcome.round !== 'input_required') {
+    outcome.empty = emptyResult(result)
   }
   return outcome
 }

@@ -181,6 +181,11 @@ func publicEvent(event *jsonv.Object, limited bool) *Event {
 		}
 	}
 	out.UndeclaredInputs = countOf(event, "undeclaredInputs")
+	if value, _ := event.Get("emptyResult"); value != nil {
+		if empty, ok := value.(bool); ok {
+			out.EmptyResult = &empty
+		}
+	}
 	if value, _ := event.Get("tools"); value != nil {
 		if tools, ok := value.([]any); ok {
 			out.Tools = publicTools(tools)
@@ -317,6 +322,9 @@ func hookOutput(event *Event) *jsonv.Object {
 	}
 	if event.UndeclaredInputs > 0 {
 		out.Set("undeclaredInputs", jsonv.Int(int64(event.UndeclaredInputs)))
+	}
+	if event.EmptyResult != nil {
+		out.Set("emptyResult", *event.EmptyResult)
 	}
 	// Read back only for a list of tools: none is a list of none.
 	out.Set("tools", toolsList(event.Tools))

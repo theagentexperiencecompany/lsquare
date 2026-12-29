@@ -102,6 +102,7 @@ func differentialListed(r *rand.Rand, call *jsonv.Object) {
 		}
 		call.Set("inputNames", names)
 		call.Set("undeclaredInputs", jsonv.Int(int64(r.Intn(4))))
+		call.Set("emptyResult", r.Intn(2) == 0)
 	}
 }
 

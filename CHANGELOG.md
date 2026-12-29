@@ -20,6 +20,8 @@ events as they were: `discovery: false` (`discovery=False`, `Discovery: lsquarem
   parameters and hints, as your server lists them. Never a default, an example or an allowed value.
 - **`inputNames` and `undeclaredInputs` on each `tool_call`:** which of the tool's parameters the
   call passed, and how many others it made up. Names only, with inputs off too.
+- **`emptyResult` on each completed `tool_call`:** whether its result held nothing, as `[]` or
+  `{"orders": [], "total": 0}` do. Yes or no only, with results off too.
 - **A `descriptions` function is asked about every tool a list has,** not only the ones called.
 - **`beforeSend` gets the two new kinds.** One that expects only turns and tool calls should pass on
   the events it doesn't know, or drop them.
@@ -41,7 +43,7 @@ events as they were: `discovery: false` (`discovery=False`, `Discovery: lsquarem
 
 ### The contract
 
-- `@lsquare/contract` 0.1.13 has the two kinds and the two fields, and the cases every SDK passes, in
+- `@lsquare/contract` 0.1.13 has the two kinds and the three fields, and the cases every SDK passes, in
   `tool-lists.json`. An ingestion on an earlier contract refuses the two kinds.
 
 ## `lsquare` 0.2.0-beta.8 on crates.io

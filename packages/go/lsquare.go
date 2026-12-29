@@ -221,7 +221,7 @@ func (e *Error) Error() string { return "lsquare: " + string(e.Code) + ": " + e.
 // tool list says, which is that an organization connected, or the tools listed.
 //
 // For a tool call, BeforeSend may change Intent, ToolDescription, ServerInstructions, Client,
-// Server, ProtocolVersion, Input, InputNames, UndeclaredInputs, Result, Error, Agent and Metadata.
+// Server, ProtocolVersion, Input, InputNames, UndeclaredInputs, EmptyResult, Result, Error, Agent and Metadata.
 // For a turn, it may change what Turn says (all of it but its IDs) and Metadata; for a connection,
 // Client, Server and ProtocolVersion; for a list of tools, Server and Tools. The other fields say
 // which event this is and how it went: changes to them are ignored.
@@ -288,6 +288,9 @@ type Event struct {
 	// UndeclaredInputs is how many it passed that the tool doesn't declare: what an agent called
 	// them isn't recorded.
 	UndeclaredInputs int
+	// EmptyResult is whether a completed call's result held nothing, as [] or
+	// {"orders":[],"total":0} do, whether or not results are recorded. Nil for any other call.
+	EmptyResult *bool
 	// Result is what the tool returned; nil when results aren't recorded for the tool.
 	Result *Result
 	// Error says how the call failed; nil when it completed.

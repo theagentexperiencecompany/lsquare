@@ -28,8 +28,8 @@
 //! nothing, and logs one line per event with its fields and size.
 //!
 //! The wrapper also records which organizations connect and what tools the server lists, from
-//! `tools/list`, and the names of the parameters each call passes, never their values:
-//! `InstrumentOptions::discovery(false)` turns that off.
+//! `tools/list`, the names of the parameters each call passes, never their values, and whether its
+//! result was empty: `InstrumentOptions::discovery(false)` turns that off.
 //!
 //! [`Client::capture`] records a turn of an agent your own code runs: as an event of its own, or,
 //! inside a tool of an instrumented server, as part of that call's event.
@@ -59,6 +59,8 @@
 mod blanking;
 mod catalog;
 mod client;
+#[cfg(feature = "rmcp")]
+mod empty;
 mod event;
 #[cfg(feature = "rmcp")]
 mod extras;

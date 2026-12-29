@@ -96,7 +96,7 @@ A server with one tool, served over HTTP on your machine, and one call to it wit
    [those](#who-connects-and-what-theyre-offered) too.)
 
    ```
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","inputNames","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":668}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":688}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -135,7 +135,7 @@ it puts in the context reaches `Identify`, and a call it refuses is never record
 
 Each `tools/call` that reaches the middleware becomes one `tool_call` event: the tool's name and
 description, the server's instructions, the call's arguments (`input`) and which of the tool's
-parameters they are (`inputNames`), its result, how it ended
+parameters they are (`inputNames`), its result and whether it was empty (`emptyResult`), how it ended
 (`status`, and an `error` with its `category`), how long it took, the calling app and protocol
 version, the IDs `Identify` returns, and, with the extras, the task the call belongs to and why it
 was made. Results are
@@ -178,7 +178,8 @@ To read a call, the wrapper runs as little of your code as it can:
 ### Who connects, and what they're offered
 
 An app asks a server for its tools when it connects, before any call. From that list the wrapper
-records two events of their own, and adds the names of its parameters to each call's:
+records two events of their own, and the names of its parameters on each call's. It also says
+whether each call found anything:
 
 - **`connection`**: the organization [`Identify`](#who-the-call-is-for) gives, the calling app, the
   server and the protocol version, once a day per organization and server. So you can tell an
@@ -190,15 +191,19 @@ records two events of their own, and adds the names of its parameters to each ca
 - **On each `tool_call`**: `inputNames`, which of its tool's parameters the call passed, and
   `undeclaredInputs`, how many others it made up, whose names aren't sent. With `Inputs` off too:
   they are names from your own schema.
+- **`emptyResult`, on each completed `tool_call`:** whether the tool found nothing, as with `[]` or
+  `{"orders": [], "total": 0}`. With `Results` off too: a yes or no, worked out on your server. A zero
+  on its own (`{"balance": 0}`) is an answer, and so is a sentence like "No orders found".
 
-Never a value: not an argument, nor a default, an example, a constant or an allowed value from a
+Never a value: not an argument, a result, a default, an example, a constant or an allowed value from a
 schema. The list goes back as it did before, without waiting (with `FlushBeforeReply`, it waits for
 its events as a call's reply does). What is recorded is what your own server answered, before
 [the extras](#the-extras) are added to it.
 
 `Discovery: lsquaremcp.Off` turns all of it off: nothing is recorded from a tool list, `Identify`
-isn't asked about one, and calls don't name their parameters. A function of your own is asked with
-each tool's name, for its listing and its calls, and with `""` for the connection. Turn it off if
+isn't asked about one, and calls don't name their parameters or say whether they found anything. A
+function of your own is asked with each tool's name, for its listing and its calls, and with `""`
+for the connection. Turn it off if
 your tools' names or parameters are private, or hold something of a customer's: `Descriptions`
 covers their texts alone (a tool's title and its parameters' descriptions with its own).
 
@@ -250,11 +255,11 @@ asks your server for its tools. [The extras](#the-extras) says exactly what each
 |---|---|---|
 | `Identify` | | `func(ctx, call) (*Identity, error)`: who the call is for ([below](#who-the-call-is-for)) |
 | `Inputs` | every tool | `lsquaremcp.Off` for none, or your own `func(toolName string) bool` |
-| `Results` | every tool | The same |
+| `Results` | every tool | The same. Off, [`emptyResult`](#who-connects-and-what-theyre-offered) is still sent |
 | `Errors` | the tools with both `Inputs` and `Results` on | A failed call's message: `lsquaremcp.On`, `lsquaremcp.Off`, or your own function ([below](#why-a-call-failed-with-inputs-or-results-off)) |
 | `Descriptions` | every tool | As `Inputs` |
 | `Instructions` | every tool | `lsquaremcp.Off` leaves the server's instructions out of its calls' events; a function of your own chooses per tool, as for the others ([below](#server-instructions)) |
-| `Discovery` | all of it | `lsquaremcp.Off`: nothing is recorded from tool lists, and calls don't name their parameters; or your own function ([above](#who-connects-and-what-theyre-offered)) |
+| `Discovery` | all of it | `lsquaremcp.Off`: nothing is recorded from tool lists, and calls don't name their parameters or say whether they found anything; or your own function ([above](#who-connects-and-what-theyre-offered)) |
 | `Tools` | | The tools you registered, for their descriptions ([below](#tool-descriptions)) and the names of their parameters |
 | `ServerInfo` | | What you gave `mcp.NewServer`, for the event's `server`. Without it, the server's name is learned from the first `initialize` it answers, which a client on protocol 2026-07-28 never sends |
 | `ServerInstructions` | | What you gave `mcp.NewServer` in `ServerOptions.Instructions`, for the event's `serverInstructions` ([below](#server-instructions)) |
@@ -768,6 +773,9 @@ and its MCP SDK:
   server's listings ([above](#which-tools-get-the-inputs)).
 - The names a call passed (`inputNames`) are told by the tool as last listed too, where the other
   SDKs can read its registration.
+- A nil slice is `null` in a result's JSON, which doesn't say it was a list, so
+  `{"orders": null, "total": 0}` isn't taken for empty (`emptyResult`): the zero may be the answer.
+  An empty slice (`[]Order{}`) is.
 - `Discovery` can be chosen per tool, as `Inputs` can. A `ReadOnlyHint` or `IdempotentHint` that is
   false is left out of a `tools` event: the Go MCP SDK has it and one that isn't given as the same.
 - An error returned by a handler added with `server.AddTool`, and a result that the tool's own

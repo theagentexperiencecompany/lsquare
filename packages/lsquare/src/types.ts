@@ -170,6 +170,8 @@ export interface ToolCallEvent extends EventBase {
   inputNames?: string[]
   /** How many it passed that the tool doesn't declare: what an agent called them isn't recorded. */
   undeclaredInputs?: number
+  /** Whether a completed call's result held nothing (`[]`, `{ orders: [], total: 0 }`), whether or not results are recorded. See `discovery`. */
+  emptyResult?: boolean
   server?: { name: string; version?: string }
   client?: { name: string; version?: string }
   protocolVersion?: string

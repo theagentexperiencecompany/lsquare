@@ -69,7 +69,7 @@ describe('the shared cases', () => {
 
 // tool-lists.json is apart from the cases: an SDK that records no tool lists passes all of those.
 describe('the shared tool lists', () => {
-  const lists = JSON.parse(readFileSync(fileURLToPath(new URL('../tool-lists.json', import.meta.url)), 'utf8')) as { connections: Case[]; tools: Case[]; calls: Case[] }
+  const lists = JSON.parse(readFileSync(fileURLToPath(new URL('../tool-lists.json', import.meta.url)), 'utf8')) as { connections: Case[]; tools: Case[]; calls: Case[]; results: Case[] }
   const check = (event: unknown) => {
     const sent = { eventId: 't/1', ...(expand(event) as object), capturedAt: '2026-10-28T00:00:00.000Z', sdk: { name: 'lsquare', version: '0.2.0', language: 'js' } }
     const result = validateEvent(JSON.parse(JSON.stringify(sent)))
@@ -77,7 +77,7 @@ describe('the shared tool lists', () => {
   }
 
   it('hold named cases, whose events pass the checks', () => {
-    for (const cases of [lists.connections, lists.tools, lists.calls]) {
+    for (const cases of [lists.connections, lists.tools, lists.calls, lists.results]) {
       expect(cases.length).toBeGreaterThan(0)
       expect(new Set(cases.map((test) => test.name)).size).toBe(cases.length)
     }

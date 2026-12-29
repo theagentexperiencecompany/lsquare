@@ -217,6 +217,8 @@ pub(crate) struct CallHead {
     pub extra: Option<String>,
     /// The parameters it passed, when its tool's are known.
     pub passed: Passed,
+    /// Whether its result held nothing, when it completed.
+    pub empty_result: Option<bool>,
     /// `identify`'s.
     pub metadata: Option<Value>,
     /// `identify` failed: sent as limited diagnostics.
@@ -260,6 +262,7 @@ struct ShapedCall {
     tool_description: Option<Shaped>,
     server_instructions: Option<Shaped>,
     passed: Passed,
+    empty_result: Option<bool>,
     agent: Option<ShapedTurn>,
     metadata: Option<Map<String, Value>>,
 }
@@ -763,6 +766,7 @@ pub(crate) fn finish_call(
         _ => {}
     }
     shaped.passed = head.passed.clone();
+    shaped.empty_result = head.empty_result;
     let identity = call_identity(head, &ids, context, &mut notes);
     reserve_call(&shaped, &identity, &mut redactor);
     let event = call_event(&identity, &shaped, &mut redactor, !hook);
@@ -1337,6 +1341,7 @@ fn reshape_call(
             }),
         undeclared: out.get("undeclaredInputs").and_then(count).unwrap_or(0),
     };
+    shaped.empty_result = out.get("emptyResult").and_then(Value::as_bool);
     shaped.task = task_value(out.get("task"), notes, "task");
     if let Some(intent) = given("intent") {
         shaped.intent = shape_field(state, notes, "intent", |state, notes| {
@@ -1689,6 +1694,9 @@ fn call_event(
     }
     if shaped.passed.undeclared > 0 {
         event.insert("undeclaredInputs".into(), shaped.passed.undeclared.into());
+    }
+    if let Some(empty) = shaped.empty_result {
+        event.insert("emptyResult".into(), empty.into());
     }
     if let Some(input) = &shaped.input {
         event.insert(

@@ -149,6 +149,9 @@ class ToolCallEvent(EventBase, total=False):
     inputNames: List[str]
     #: How many it passed that the tool doesn't declare: what an agent called them isn't recorded.
     undeclaredInputs: int
+    #: Whether a completed call's result held nothing (``[]``, ``{"orders": [], "total": 0}``), whether
+    #: or not results are recorded.
+    emptyResult: bool
     extra: Literal["missing_tools"]
     #: What ``capture()`` sent from inside the call before the tool returned.
     agent: TurnFields

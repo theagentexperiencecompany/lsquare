@@ -21,6 +21,7 @@ from lsquare._event import BuiltOk, Context, after_hook, build_call, build_conne
 from lsquare._jsjson import dumps
 from lsquare._redact import resolve_patterns
 from lsquare.mcp._catalog import MAX_EVENT_CHARS, MAX_TOOLS_A_DAY, declared_names, definition_of, keep_parameters, on_day, unsent
+from lsquare.mcp._empty import empty_result
 
 LISTS = REPO / "packages" / "contract" / "tool-lists.json"
 SERVER = {"name": "orders", "version": "1.0.0"}
@@ -101,11 +102,48 @@ def test_a_calls_parameter_names_are_the_shared_cases(case: dict[str, Any]) -> N
     assert event.get("undeclaredInputs", 0) == case["undeclaredInputs"] and ("undeclaredInputs" in event) == (case["undeclaredInputs"] > 0)
 
 
+@pytest.mark.parametrize("case", params("results"))
+def test_whether_a_result_is_empty_is_the_shared_cases(case: dict[str, Any]) -> None:
+    result = expand(case["result"])
+    empty = empty_result(result.get("content"), result.get("structuredContent"))
+    assert empty is case["emptyResult"]
+    assert sent(call(emptyResult=empty))["emptyResult"] is empty
+
+
+def test_a_result_that_cant_be_read_isnt_said_to_be_empty() -> None:
+    class Odd:
+        pass
+
+    class Trap(dict[str, Any]):
+        def get(self, key: Any, default: Any = None) -> Any:
+            raise RuntimeError("no")
+
+    assert empty_result(None, None) is None
+    assert empty_result([Trap()], None) is False
+    # What JSON may write in a way of its own holds something.
+    assert empty_result([], {"orders": [], "at": Odd()}) is False
+    loop: dict[str, Any] = {"orders": []}
+    loop["self"] = loop
+    assert empty_result([], loop) is False
+
+
+def test_whether_a_result_was_empty_is_a_boolean_the_hook_may_change_and_never_in_limited_diagnostics() -> None:
+    for given in (1, "true", None):
+        assert "emptyResult" not in sent(call(emptyResult=given))
+    assert "emptyResult" not in sent(call(emptyResult=True, diagnostics=True))
+    built = call(hook=True, emptyResult=True)
+    for changed in (False, True):
+        assert sent(after_hook({**sent(built), "emptyResult": changed}, built.draft, context()))["emptyResult"] is changed
+    out = {key: value for key, value in sent(built).items() if key != "emptyResult"}
+    assert "emptyResult" not in sent(after_hook(out, built.draft, context()))
+
+
 def test_the_ingestion_accepts_every_shared_event() -> None:
     require_node()
     events = [sent(connection(expand(case["connection"]))) for case in shared()["connections"]]
     events += [sent(listed(expand(case["listed"]), case.get("descriptions", True))) for case in shared()["tools"]]
     events += [sent(call(inputNames=case["inputNames"], undeclaredInputs=case["undeclaredInputs"])) for case in shared()["calls"]]
+    events += [sent(call(emptyResult=case["emptyResult"])) for case in shared()["results"]]
     assert ingestion(events) == ["valid"] * len(events)
 
 

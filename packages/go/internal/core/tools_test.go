@@ -202,6 +202,9 @@ func TestACallsInputNames(t *testing.T) {
 		{`"inputNames":"canary","undeclaredInputs":"3"`, ``},
 		{`"undeclaredInputs":-1`, ``},
 		{`"undeclaredInputs":1.5`, ``},
+		{`"emptyResult":true`, `"emptyResult":true`},
+		{`"emptyResult":false`, `"emptyResult":false`},
+		{`"emptyResult":"canary"`, ``},
 		{`"inputNames":[` + strings.Join(names, ",") + `]`, `"inputNames":[` + strings.Join(names[:MaxParameters], ",") + `]`},
 	} {
 		given := `{"callId":"c1","capturedAt":"` + caseCapturedAt + `","toolName":"search","status":"completed","durationMs":1,"ids":{},"diagnostics":false`
@@ -213,7 +216,7 @@ func TestACallsInputNames(t *testing.T) {
 			t.Fatalf("%s: %s", test.given, failed.Code)
 		}
 		got := jsonv.NewObject()
-		for _, key := range []string{"inputNames", "undeclaredInputs"} {
+		for _, key := range []string{"inputNames", "undeclaredInputs", "emptyResult"} {
 			if value, has := draft.Event.Get(key); has {
 				got.Set(key, value)
 			}

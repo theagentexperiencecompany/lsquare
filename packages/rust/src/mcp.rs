@@ -69,6 +69,7 @@ use crate::client::{
     both, CallScope, Captured, Client, Connecting, Error, ErrorCode, Followed, FollowedList, Inner,
     Left, Level, CALL, CONVERSATION, IDENTIFYING, ORG, USER,
 };
+use crate::empty::empty_result;
 use crate::event::{
     Announced, BlockIn, CallData, CallHead, CallShaper, Listing, ResourceIn, ResultIn, TypedResult,
 };
@@ -403,6 +404,9 @@ impl InstrumentOptions {
     ///   of those its tool declares, and `undeclaredInputs` is how many others there were, whose
     ///   names aren't recorded. They are there with [`inputs`](Self::inputs) off too: names, never
     ///   values.
+    /// - Whether each completed call found anything: `emptyResult` is true when its result held
+    ///   nothing, as `[]` or `{"orders":[],"total":0}` do. It is there with
+    ///   [`results`](Self::results) off too, and says no more of the result than that.
     ///
     /// Off, `identify` isn't asked about a list, and none of this is recorded.
     pub fn discovery(mut self, record: bool) -> InstrumentOptions {
@@ -656,8 +660,8 @@ pub fn instrument<H: ServerHandler>(
 fn discovery_line(options: &InstrumentOptions) -> &'static str {
     match (options.discovery, &options.identify) {
         (false, _) => "off",
-        (true, None) => "the tools listed, the names of the parameters a call passes",
-        (true, Some(_)) => "the tools listed, the names of the parameters a call passes, and the organizations that connect",
+        (true, None) => "the tools listed, the names of the parameters a call passes, whether its result was empty",
+        (true, Some(_)) => "the tools listed, the names of the parameters a call passes, whether its result was empty, and the organizations that connect",
     }
 }
 
@@ -1211,6 +1215,8 @@ struct Call {
     description: Option<Value>,
     /// The parameters it passed.
     passed: Passed,
+    /// Whether its result is empty is recorded.
+    finds: bool,
     /// Its arguments, read already when they are recorded, and the rest to come.
     shaper: CallShaper,
     /// It brings what an earlier round asked for.
@@ -1756,6 +1762,7 @@ impl<H: ServerHandler> Instrumented<H> {
             failure_text,
             description,
             passed,
+            finds: names,
             shaper,
             continued: request.input_responses.is_some() || request.request_state.is_some(),
             supports_tasks: context
@@ -2311,6 +2318,7 @@ impl<H: ServerHandler> Instrumented<H> {
         let mut failure: Option<Map<String, Value>> = None;
         let mut task: Option<Value> = None;
         let mut result: Option<ResultIn> = None;
+        let mut found_nothing: Option<bool> = None;
         let empty = Value::Object(Map::new());
         let mut unknown: Vec<Option<Value>> = Vec::new();
         let round = match outcome {
@@ -2380,6 +2388,8 @@ impl<H: ServerHandler> Instrumented<H> {
                             returned.insert("message".into(), text);
                         }
                         failure = Some(returned);
+                    } else if call.finds {
+                        found_nothing = Some(empty_result(complete));
                     }
                     // An error result has the text too: only where that is kept whole.
                     let kept = !is_error || matches!(call.failure_text, FailureText::Whole);
@@ -2508,6 +2518,7 @@ impl<H: ServerHandler> Instrumented<H> {
             round: round.map(str::to_owned),
             extra: call.answer.then(|| "missing_tools".to_owned()),
             passed: call.passed,
+            empty_result: found_nothing,
             metadata: None,
             diagnostics: false,
         };

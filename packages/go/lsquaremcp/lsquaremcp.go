@@ -135,8 +135,8 @@ type Options struct {
 	// for every tool: Off is the choice most servers have to make.
 	Instructions Choice
 	// Discovery says whether what the server's tools/list says is recorded: nil, all of it; Off,
-	// none, and a tools/list is then left as it is. It is three things, and never a value: not an
-	// argument, a default, an example, or what an enum accepts.
+	// none, and a tools/list is then left as it is. It is four things, and never a value: not an
+	// argument, a result, a default, an example, or what an enum accepts.
 	//
 	//   - That an organization connected: when a client asks for the tools, Identify is asked who it
 	//     is for (see Call.Request), and the OrgID it gives is sent once a day (UTC), with what the
@@ -149,6 +149,8 @@ type Options struct {
 	//     and neither do its parameters.
 	//   - On each call, the names of the parameters it passed, of those its tool declares, and how
 	//     many others, whether or not its inputs are recorded. It is asked with the tool's name.
+	//   - On each completed call, whether its result held nothing, as [] or {"orders":[],"total":0}
+	//     do, whether or not its results are recorded. It is asked with the tool's name.
 	Discovery Choice
 
 	// Tools are the server's tools, as registered: a call's description comes from here until the
@@ -575,6 +577,8 @@ type running struct {
 	results bool
 	// The names of the parameters it passed, when they are recorded and the tool's are known.
 	passed *passed
+	// Whether its result is empty is recorded.
+	finds bool
 	// The text of its failure is recorded: whole, or, without the inputs, less what it quotes of
 	// given, what the call was sent.
 	errors bool
@@ -1119,6 +1123,7 @@ func (w *instrumented) start(ctx context.Context, typed *mcp.CallToolRequest, no
 	if w.choose(w.options.Discovery, "Discovery", toolName) {
 		// Now: the tool may change the bytes it is given.
 		call.passed = w.passedNames(toolName, took.arguments)
+		call.finds = true
 	}
 	if w.choose(w.options.Instructions, "Instructions", toolName) {
 		call.instructions = w.serverInstructions(typed)
@@ -1308,6 +1313,8 @@ type outcome struct {
 	// Whether the result is recorded.
 	recorded bool
 	result   *snapshot
+	// Whether a completed call's result held nothing; nil where that isn't recorded, or can't be told.
+	empty *bool
 }
 
 // finish reads how the call ended, and hands the rest to a goroutine of its own: nothing below
@@ -1476,6 +1483,8 @@ func (w *instrumented) outcomeOf(call *running, result *mcp.CallToolResult, err 
 				}
 			}
 		}
+	} else if call.finds && how.round != "input_required" {
+		how.empty = emptyResult(result)
 	}
 	return how
 }
@@ -2186,6 +2195,9 @@ func (w *instrumented) build(call *running, how outcome, took time.Duration) {
 	if call.passed != nil && !call.answered {
 		record.Set("inputNames", call.passed.names)
 		record.Set("undeclaredInputs", jsonv.Int(int64(call.passed.undeclared)))
+	}
+	if how.empty != nil && !call.answered {
+		record.Set("emptyResult", *how.empty)
 	}
 	if call.instructions != "" {
 		// Valid UTF-8 already: made so once, as they were noted.

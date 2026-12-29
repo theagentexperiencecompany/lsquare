@@ -121,6 +121,16 @@ them up. They come from the tool's registration on a high-level server, and from
 last listed on a low-level one: a call before any list has neither. Nor do `get_more_tools` or a
 limited-diagnostics event.
 
+**Whether it found anything.** `emptyResult` is on every completed call, whether or not its result is
+recorded. It's `true` when everything in the result is `null`, blank, or a list or object of such
+values. Next to a list with no items, a zero or `false` counts as blank too (`{"orders": [],
+"total": 0}`); anywhere else it is the answer (`{"balance": 0}`). Text is read as JSON where it is
+JSON, and any other text, a page number or a file is something found. Structured content with an
+empty list decides, whatever the text beside it says. It is worked out from what the tool gave,
+before the extras add to it, and never from more than 10,000 characters of text or 1,000 values: a
+result past those holds something. A failed call, a task, a request for input and `get_more_tools`
+have none, nor does a limited-diagnostics event.
+
 An app may list the tools at other times than when it connects, and `identify` is asked then too.
 What a list records is handed to `waitUntil`, and with `flushBeforeReply` the list's reply waits for
 it, as a call's does. `flush()` and `shutdown()` wait for a list `identify` is still running for, but

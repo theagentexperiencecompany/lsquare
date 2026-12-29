@@ -75,8 +75,8 @@ folder.
    content or IDs.
 
    ```
-   [lsquare dry-run] {"server":"weather","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes","extras":{"on":["session_id","intent","get_more_tools"],"for":"tools the handler's get_tool gives a definition for, whose input schema is an object of named properties without an input of that name","get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","inputNames","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":668}
+   [lsquare dry-run] {"server":"weather","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes, whether its result was empty","extras":{"on":["session_id","intent","get_more_tools"],"for":"tools the handler's get_tool gives a definition for, whose input schema is an object of named properties without an input of that name","get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":688}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -134,6 +134,7 @@ its way is an event of its own. Each `tools/call` becomes one `tool_call` event:
 | `serverInstructions` | The instructions your server gives clients (`get_info().instructions`), on every call whichever the tool. Read when `instrument()` is called, not on each call: your `get_info` never runs on a call's path. Cut at 2,000 characters |
 | `input` | The arguments. Strings are cut at 16,000 characters |
 | `inputNames`, `undeclaredInputs` | The names of the parameters the call passed, of those its tool declares, and how many others it made up: [below](#who-connects-and-what-theyre-offered) |
+| `emptyResult` | Whether a completed call's result held nothing: [below](#who-connects-and-what-theyre-offered) |
 | `result` | MCP's result as your handler returned it: text cut at 4,000 characters, images, audio and blobs as their size in bytes |
 | `error` | For a failed call, its `category`: `protocol` (the handler returned an `ErrorData`; its `code` is kept), `tool_error` (an `isError` result), `timeout` (the request was cancelled), `thrown` (the handler panicked). Its message is kept only when both inputs and results are recorded for the tool, since it can quote either, unless the [`errors` option](#instrument-options) says otherwise |
 | `client`, `protocolVersion`, `server` | The calling app as it named itself, the protocol version, and your server's name and version. A client that gave no name has none: `rmcp` fills in its own name for a request that came without one, which is left out |
@@ -160,11 +161,11 @@ let options = InstrumentOptions::new()
 | --- | --- | --- |
 | `identify` | none | Who the call is for. It starts once the tool has, never before it, and is waited for at most a second after the tool returns. If it fails (any error converts with `?`), takes longer, panics or returns an invalid ID, the call is sent as limited diagnostics (its tool, status, duration and error category, nothing that could name anyone) and `on_error` is told (`identify_failed`); a [`capture()` inside the tool](#inside-a-tool) that says whose call it is keeps it whole. It gets its own copy of the arguments, as your handler gets them (without the extras' inputs). Without `identify`, arguments and results are read where they are, with one exception: with `errors` on and inputs off for a tool, the strings and numbers in its arguments are copied, to look for them in a failure's text. It is also asked as an app lists your tools, with no tool name and no arguments: [below](#who-connects-and-what-theyre-offered) |
 | `inputs`, `inputs_for` | everywhere | Record arguments: everywhere, nowhere, or for the tools a function returns true for |
-| `results`, `results_for` | everywhere | Record results, the same way |
+| `results`, `results_for` | everywhere | Record results, the same way. Off, [`emptyResult`](#who-connects-and-what-theyre-offered) is still sent |
 | `errors`, `errors_for` | where inputs and results both are | Record a failed call's message, the same way, whatever `inputs` and `results` say: [below](#why-a-call-failed-with-inputs-or-results-off) |
 | `descriptions`, `descriptions_for` | everywhere | Record each call's tool description, the same way |
 | `instructions` | on | Record the server's instructions on each call. `instructions(false)` turns it off |
-| `discovery` | on | Record who connects, what tools your server lists, and the names of the parameters each call passes: [below](#who-connects-and-what-theyre-offered). `discovery(false)` turns it off |
+| `discovery` | on | Record who connects, what tools your server lists, the names of the parameters each call passes, and whether it found anything: [below](#who-connects-and-what-theyre-offered). `discovery(false)` turns it off |
 | `extras`, `sessions`, `intent`, `missing_tools` | on | [The extras](#the-extras): `extras(false)` turns all three off, `sessions(false)`, `intent(false)` or `missing_tools(false)` one of them |
 | `flush_before_reply` | off | Each reply waits for its call's event to be sent, up to the client's `flush_timeout`: for [hosts that stop after the reply](#hosts-that-stop-after-the-reply) |
 | `wait_until` | none | Each call's sending is handed to the host instead, which keeps the request alive for it; the reply doesn't wait |
@@ -196,7 +197,8 @@ either. The exact rule is in [`REDACTION.md`](../contract/REDACTION.md#a-failed-
 ### Who connects, and what they're offered
 
 An app asks a server for its tools when it connects, before any call. From that list the wrapper
-records two events of their own, and adds the names of its parameters to each call's:
+records two events of their own, and the names of its parameters on each call's. It also says
+whether each call found anything:
 
 - **`connection`:** the organization `identify` gives, the calling app, the server and the protocol
   version, once a day (UTC) for each organization and server. So you can tell an organization that
@@ -209,8 +211,11 @@ records two events of their own, and adds the names of its parameters to each ca
 - **On each `tool_call`:** `inputNames`, which of its tool's parameters the call passed, in the
   order sent, and `undeclaredInputs`, how many others the agent made up, whose names aren't sent.
   With `inputs(false)` too: they are names from your own schema.
+- **`emptyResult`, on each completed `tool_call`:** whether the tool found nothing, as with `[]` or
+  `{"orders": [], "total": 0}`. With `results(false)` too: a yes or no, worked out on your server. A zero
+  on its own (`{"balance": 0}`) is an answer, and so is a sentence like "No orders found".
 
-Never a value: not an argument, nor a default, an example, a constant or an allowed value from a
+Never a value: not an argument, a result, a default, an example, a constant or an allowed value from a
 schema. The list goes back as it did before, without waiting.
 
 `discovery(false)` turns all of it off: `identify` isn't asked about lists, and events are what they

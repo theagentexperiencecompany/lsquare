@@ -145,6 +145,16 @@ registration, or else what this process last listed under that server's name, by
 instances. A call before any list then has neither. Nor do `get_more_tools` or a
 limited-diagnostics event.
 
+**Whether it found anything.** `emptyResult` is on every completed call, whether or not its result is
+recorded. It's `true` when everything in the result is `null`, blank, or a list or object of such
+values. Next to a list with no items, a zero or `false` counts as blank too (`{"orders": [],
+"total": 0}`); anywhere else it is the answer (`{"balance": 0}`). Text is read as JSON where it is
+JSON, and any other text, a page number or a file is something found. Structured content with an
+empty list decides, whatever the text beside it says. It is worked out from what the tool gave,
+before the extras add to it, and never from more than 10,000 characters of text or 1,000 values: a
+result past those holds something. A failed call, a task, a request for input and `get_more_tools`
+have none, nor does a limited-diagnostics event.
+
 An app may list the tools at other times than when it connects: the MCP Python SDK's own client
 does after calling a tool it hasn't listed. `identify` is asked then too. When a low-level server on
 mcp 1.x lists its own tools as it handles a call, only their parameters' names are kept, for the

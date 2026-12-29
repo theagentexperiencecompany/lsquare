@@ -515,6 +515,10 @@ async def test_names_the_parameters_a_call_passed_with_inputs_off_and_only_count
         ("nowhere", None, None),
         ("get_more_tools", None, None),
     ]
+    # The first found something, as did the second where the SDK lets a made-up name through. The
+    # rest failed, or are the SDK's own.
+    first, second, *others = (event.get("emptyResult") for event in events.calls())
+    assert first is False and second in (False, None) and others == [None, None, None]
     said = json.dumps(events.events)
     # What the agent said it wants (the intent extra) is recorded whatever `inputs` says.
     assert [word for word in ("jane", "secret", "4217000019") if word in said] == []
@@ -532,6 +536,44 @@ async def test_a_call_with_no_arguments_of_a_known_tool_has_no_names_to_give() -
     await flushed(lsquare)
     [event] = events.calls()
     assert event["inputNames"] == [] and "undeclaredInputs" not in event
+
+
+def find(kind: str) -> Any:
+    if kind == "raises":
+        raise RuntimeError("down")
+    return {"none": {"orders": [], "total": 0}, "some": {"orders": [{"buyer": "rose"}], "total": 1}, "sentence": "No orders found."}[kind]
+
+
+async def said(lsquare: LSquare, events: Events, app: Any, *kinds: str) -> list[Any]:
+    async with connect(app) as connection:
+        for kind in kinds:
+            await connection.call("find", {"kind": kind})
+            await flushed(lsquare)
+    assert "rose" not in json.dumps(events.events)
+    return [event.get("emptyResult") for event in events.calls()]
+
+
+@pytest.mark.parametrize("discovery", [True, False])
+async def test_says_whether_a_call_found_anything_with_results_off(discovery: bool) -> None:
+    lsquare, events = client()
+    app = high("orders")
+    tool(app, find)
+    instrument(app, lsquare, inputs=False, results=False, discovery=discovery)
+    # Not of a call that failed.
+    wanted = [True, False, False, None] if discovery else [None] * 4
+    assert await said(lsquare, events, app, "none", "some", "sentence", "raises") == wanted
+    # The first is empty as the tool gave it: its reply had the wrapper's ID line too.
+    assert events.calls()[0]["sessionSource"] == "issued"
+
+
+async def test_says_whether_a_low_level_servers_call_found_anything() -> None:
+    async def answer(name: str, arguments: dict[str, Any]) -> Any:
+        return [{"type": "text", "text": json.dumps(find(arguments["kind"]))}]
+
+    lsquare, events = client()
+    tools = [{"name": "find", "inputSchema": {"type": "object", "properties": {"kind": {"type": "string"}}, "additionalProperties": False}}]
+    app = instrument(low("orders", tools, answer), lsquare, results=False)
+    assert await said(lsquare, events, app, "none", "some") == [True, False]
 
 
 async def test_names_none_on_a_call_sent_as_limited_diagnostics() -> None:
@@ -836,8 +878,8 @@ async def test_identify_input_takes_what_it_took_before() -> None:
 
 async def test_the_dry_run_says_whether_it_is_on() -> None:
     for options, expected in [
-        ({}, "the tools listed, the names of the parameters a call passes"),
-        ({"identify": acme}, "the tools listed, the names of the parameters a call passes, and the organizations that connect"),
+        ({}, "the tools listed, the names of the parameters a call passes, whether its result was empty"),
+        ({"identify": acme}, "the tools listed, the names of the parameters a call passes, whether its result was empty, and the organizations that connect"),
         ({"discovery": False, "identify": acme}, "off"),
     ]:
         recorder = Recorder()

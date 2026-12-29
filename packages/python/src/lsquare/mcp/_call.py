@@ -51,6 +51,7 @@ from ._extras import (
 )
 from ._blanking import sent_values, without_sent
 from ._boundary import tap, watches
+from ._empty import empty_result
 from ._lists import Lists, Reader, Snapshot, Wait, describe, described, fresh, mark, wait_once, with_snapshot
 from ._read import attr, cancelled, close, field, item, plain_text, scope_cancelled, wire
 from ._registry import Read, Registry
@@ -518,6 +519,8 @@ class Outcome:
     task: dict[str, Any] | None = None
     #: The result is recorded.
     result: bool = False
+    #: Whether a completed call's result held nothing, where that is recorded.
+    empty: bool | None = None
 
 
 # -- The extras' inputs -----------------------------------------------------------------------------
@@ -1692,6 +1695,8 @@ def build_record(
         record["serverInstructions"] = call.instructions
     if call.passed is not None:
         record["inputNames"], record["undeclaredInputs"] = call.passed
+    if outcome.empty is not None:
+        record["emptyResult"] = outcome.empty
     if call.extras.answer:
         record["extra"] = "missing_tools"
     if call.inputs:
@@ -1784,6 +1789,8 @@ def outcome_of(state: State, call: Running, dispatch: Dispatch, result: Any, thr
                 if text is not None:
                     error["message"] = text
             outcome.error = error
+    elif state.settings.discovery and not call.extras.answer and outcome.task is None and outcome.round != "input_required":
+        outcome.empty = empty_result(dispatch.read(result, "content"), dispatch.read(result, "structuredContent"))
     return outcome
 
 
