@@ -96,7 +96,7 @@ A server with one tool, served over HTTP on your machine, and one call to it wit
    [those](#who-connects-and-what-theyre-offered) too.)
 
    ```
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":688}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName","userAgent"],"bytes":714}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -137,7 +137,7 @@ Each `tools/call` that reaches the middleware becomes one `tool_call` event: the
 description, the server's instructions, the call's arguments (`input`) and which of the tool's
 parameters they are (`inputNames`), its result and whether it was empty (`emptyResult`), how it ended
 (`status`, and an `error` with its `category`), how long it took, the calling app and protocol
-version, the IDs `Identify` returns, and, with the extras, the task the call belongs to and why it
+version, over HTTP the request's `User-Agent`, the IDs `Identify` returns, and, with the extras, the task the call belongs to and why it
 was made. Results are
 sent by default, each string cut at 4,000 characters and files kept as their size only; turn inputs
 or results off everywhere, or for chosen tools, with `Inputs` and `Results`. An event that can't
@@ -147,7 +147,7 @@ run unrecorded, which is reported once. Each `tools/list` can give events of its
 
 The tool runs unchanged, and its reply or error goes back as it came, but for what
 [the extras](#what-the-defaults-change-in-your-server) do. Before the tool, the wrapper
-reads the call (its tool, the calling app, the protocol version), copies its arguments when they
+reads the call (its tool, the calling app, its `User-Agent`, the protocol version), copies its arguments when they
 are recorded (up to 256 KB; larger ones are read as the tool returns), or when
 [`Errors`](#why-a-call-failed-with-inputs-or-results-off) may have to take them out of a failure's
 text (larger ones are read then), copies them all for `Identify` when you set one, and asks your
@@ -156,6 +156,16 @@ answer at once. As the tool returns, it reads how the call ended and notes what 
 The event is built from there, in a goroutine of its own, so the reply doesn't wait for `Identify`,
 redaction or the network, unless it is asked to ([inside a tool](#inside-a-tool)). A call the SDK refuses before the middleware, such as one whose JSON it can't
 read, makes no event.
+
+The calling app (`client`) is the name the MCP client gives itself. A client on a protocol version
+before 2026-07-28 gives it only in `initialize`, so on a stateless server its calls are recorded
+without it. What is left to tell those apps apart is the request's `User-Agent`, so every call that
+came over HTTP carries it, as `userAgent`, cut at 200 characters and redacted like any text (a
+version of four numbers, as in `Chrome/143.0.0.0`, is masked as an IP address). Many apps name
+themselves there, such as `acme-agent/2.1.0`. Others send the name of their HTTP library, such as
+`node`, so it is a value of its own, beside the calling app and never in its place. From an MCP
+client that runs in a browser, it says which browser and system the person uses. To leave it out,
+set `event.UserAgent = ""` in `BeforeSend`.
 
 To read a call, the wrapper runs as little of your code as it can:
 
@@ -681,8 +691,8 @@ mcp.AddTool(server, ask, func(ctx context.Context, request *mcp.CallToolRequest,
   shortened and redacted again, and is what is sent: an input, result, description or instructions
   it adds are sent even where `Inputs`, `Results`, `Descriptions` or `Instructions` left them out.
 - The wrapper never records HTTP headers, tokens, environment variables or anything else of the
-  request by itself, except the calling app, the protocol version and, as `sessionId`, a SHA-256
-  hash of the conversation ID Codex sends in a request's `_meta`, or, for another client, of a
+  request by itself, except the calling app, the `User-Agent` header, the protocol version and, as
+  `sessionId`, a SHA-256 hash of the conversation ID Codex sends in a request's `_meta`, or, for another client, of a
   Streamable HTTP session's ID. The hash groups a task's calls, and `DisableSessions` stops it.
   `Identify` can read the rest; only what it returns is sent. A Streamable HTTP session's ID can be
   a live handle to the session, so its hash also replaces it in a call's `input` and `intent`,

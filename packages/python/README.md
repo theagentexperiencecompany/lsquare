@@ -77,7 +77,7 @@ A server with one tool, served over HTTP on your machine, and one call to it wit
 
    ```
    [lsquare dry-run] {"server":"weather","level":"high","records":"every tools/call","discovery":"…","extras":{…}}
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":672}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","result","server","sessionId","sessionSource","status","toolDescription","toolName","userAgent"],"bytes":699}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -129,7 +129,8 @@ afterwards removes the wrapper.
 Each call that reaches the server's `tools/call` dispatch becomes one `tool_call` event: the tool's
 name, its arguments (`input`), its result, how it ended (`status`, and an `error` with its
 `category`: `thrown`, `tool_error`, `protocol` or `timeout`), how long it took, the calling app and
-protocol version, and the IDs below. Results are recorded as the SDK sends them, each string cut at
+protocol version, over HTTP the request's `User-Agent` (`userAgent`,
+[for calls whose app isn't known](REFERENCE.md#the-calling-app)), and the IDs below. Results are recorded as the SDK sends them, each string cut at
 4,000 characters; turn inputs or results off everywhere, or for chosen tools, with `inputs` and
 `results`. The event also carries the tool's description as agents were listed it
 (`toolDescription`, cut at 1,000 characters), so you can tell which wording a call was made under;
@@ -343,7 +344,7 @@ from the TypeScript server only, are in that package's README.
   that reading takes, up to twice that deadline, after which the event is dropped as `hook_failed`.
   `event["kind"]` tells a `turn`, a `tool_call`, a `connection` and a `tools` apart.
 - The wrapper never records HTTP headers, auth info, environment variables or anything else from the
-  request context by itself, with four exceptions: the calling app, MCP's own
+  request context by itself, with five exceptions: the calling app, the `User-Agent` header, MCP's own
   `MCP-Protocol-Version` header, as the call's protocol version, and, as `sessionId`, a SHA-256 hash
   of the conversation ID Codex sends in a request's `_meta`, or, for another client on a protocol
   version before 2026-07-28, of a stateful HTTP server's `Mcp-Session-Id`. The hash groups a task's

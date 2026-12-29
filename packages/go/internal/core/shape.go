@@ -25,6 +25,8 @@ const (
 	LimitInstructions = 2_000
 	// LimitParameter is for a tool's title and its parameters' descriptions, in a list of tools.
 	LimitParameter = 300
+	// LimitUserAgent is for a request's User-Agent.
+	LimitUserAgent = 200
 
 	// MaxEntries is how many entries a list or an object keeps.
 	MaxEntries = 100
