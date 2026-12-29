@@ -27,6 +27,10 @@
 //! wrong is reported to [`Options::on_error`], or logged. With `LSQUARE_DRY_RUN=1` it sends
 //! nothing, and logs one line per event with its fields and size.
 //!
+//! The wrapper also records which organizations connect and what tools the server lists, from
+//! `tools/list`, the names of the parameters each call passes, never their values, and whether its
+//! result was empty: `InstrumentOptions::discovery(false)` turns that off.
+//!
 //! [`Client::capture`] records a turn of an agent your own code runs: as an event of its own, or,
 //! inside a tool of an instrumented server, as part of that call's event.
 //!
@@ -53,7 +57,10 @@
 
 #[cfg(feature = "rmcp")]
 mod blanking;
+mod catalog;
 mod client;
+#[cfg(feature = "rmcp")]
+mod empty;
 mod event;
 #[cfg(feature = "rmcp")]
 mod extras;
@@ -64,6 +71,7 @@ mod normalize;
 mod redact;
 mod shape;
 mod time;
+mod tools;
 mod turn;
 
 pub use client::{Client, Error, ErrorCode, Event, FlushResult, Level, Options, DEFAULT_ENDPOINT};
@@ -74,6 +82,8 @@ pub use turn::{ToolCall, Turn, TurnStatus, Usage};
 mod cases_test;
 #[cfg(test)]
 mod contract_test;
+#[cfg(test)]
+mod discovery_test;
 #[cfg(test)]
 mod generated_test;
 #[cfg(test)]

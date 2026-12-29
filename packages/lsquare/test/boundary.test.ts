@@ -36,23 +36,25 @@ describe('package boundary', () => {
 const valueImports = (code: string) => [...code.matchAll(/^import\s+(?!type\b)[^'"]*['"]([^'"]+)['"]/gm)].map(([statement, specifier]) => ({ statement, specifier: specifier! }))
 
 describe('lsquare/mcp', () => {
-  it("imports only types from the core, and json.ts's reading helpers: it reaches the client through its object, never its code", () => {
+  /** Core files whose code the wrapper takes a copy of: they keep no state (below), so the copy shares nothing with the client's. */
+  const SHARED: Record<string, string[]> = { 'json.ts': ['node:util'], 'parameters.ts': [] }
+
+  it("imports only types from the core, and json.ts's and parameters.ts's helpers: it reaches the client through its object, never its code", () => {
     const files = readdirSync(join(src, 'mcp'), { recursive: true, encoding: 'utf8' }).filter((name) => name.endsWith('.ts'))
     const values: string[] = []
     for (const file of files) {
       const code = readFileSync(join(src, 'mcp', file), 'utf8')
       for (const { statement, specifier } of valueImports(code)) {
-        // Its own files, inside src/mcp, are part of it. json.ts keeps no state (below): the
-        // bundle's copy of its helpers shares nothing with the client's.
-        if (!specifier.startsWith('node:') && !specifier.startsWith('./') && specifier !== '../json.js') values.push(`${file}: ${statement}`)
+        // Its own files, inside src/mcp, are part of it.
+        if (!specifier.startsWith('node:') && !specifier.startsWith('./') && !Object.keys(SHARED).some((name) => specifier === `../${name.replace('.ts', '.js')}`)) values.push(`${file}: ${statement}`)
       }
     }
     expect(values).toEqual([])
   })
 
-  it('takes code only from a core file that imports nothing but types and node: builtins, and keeps no state', () => {
-    const code = readFileSync(join(src, 'json.ts'), 'utf8')
-    expect(valueImports(code).map(({ specifier }) => specifier)).toEqual(['node:util'])
+  it.each(Object.entries(SHARED))('takes code only from a core file that imports nothing but types and node: builtins, and keeps no state: %s', (file, imports) => {
+    const code = readFileSync(join(src, file), 'utf8')
+    expect(valueImports(code).map(({ specifier }) => specifier)).toEqual(imports)
     expect(code.match(/^(?:export\s+)?(?:let|var)\s/gm)).toBeNull()
   })
 })

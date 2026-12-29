@@ -15,10 +15,10 @@
 //! # Ok(()) }
 //! ```
 //!
-//! [`Instrumented`] is a [`ServerHandler`] itself. It records `call_tool`, notes the descriptions
-//! `list_tools` gives, and passes every other method of this version of `rmcp` on to the handler
-//! it wraps, unchanged. Nothing it does can make a tool call fail: the handler's answer, error or
-//! panic reaches the client as it would without it.
+//! [`Instrumented`] is a [`ServerHandler`] itself. It records `call_tool` and what `list_tools`
+//! gives (see [`InstrumentOptions::discovery`]), and passes every other method of this version of
+//! `rmcp` on to the handler it wraps, unchanged. Nothing it does can make a tool call fail: the
+//! handler's answer, error or panic reaches the client as it would without it.
 //!
 //! It also adds two optional inputs to the tools it can, `session_id` and `intent` (see
 //! [`InstrumentOptions::extras`]): `list_tools` shows them, `call_tool` takes them out before the
@@ -64,11 +64,15 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::blanking::{sent_values, without_sent};
+use crate::catalog::{declared, definition, Group, Listed as ListedTool, Passed};
 use crate::client::{
-    both, CallScope, Captured, Client, Error, ErrorCode, Followed, Inner, Left, Level, CALL,
-    CONVERSATION, IDENTIFYING, ORG, USER,
+    both, CallScope, Captured, Client, Connecting, Error, ErrorCode, Followed, FollowedList, Inner,
+    Left, Level, CALL, CONVERSATION, IDENTIFYING, ORG, USER,
 };
-use crate::event::{BlockIn, CallData, CallHead, CallShaper, ResourceIn, ResultIn, TypedResult};
+use crate::empty::empty_result;
+use crate::event::{
+    Announced, BlockIn, CallData, CallHead, CallShaper, Listing, ResourceIn, ResultIn, TypedResult,
+};
 use crate::extras::{
     advertise, id_block, is_session_id, listed_ownership, missing_tools_reply,
     missing_tools_schema, new_session_id, Ownership, INTENT, MISSING_TOOLS,
@@ -168,22 +172,32 @@ impl<E: std::error::Error> From<E> for IdentifyError {
     }
 }
 
-/// What `identify` is given: the call, and the MCP SDK's request context, with what it knows of
-/// the client (its extensions hold the HTTP request's parts on a streamable HTTP server).
+/// What `identify` is given: the call, or the list of tools an app asked for, and the MCP SDK's
+/// request context, with what it knows of the client (its extensions hold the HTTP request's parts
+/// on a streamable HTTP server).
 pub struct IdentifyInput {
+    request: &'static str,
     tool_name: String,
     arguments: Arc<Value>,
     context: RequestContext<RoleServer>,
 }
 
 impl IdentifyInput {
-    /// The tool that was called.
+    /// The MCP request it is asked about. `tools/call`: who a call is for. `tools/list`: which
+    /// organization connected, as an app lists the server's tools (see
+    /// [`InstrumentOptions::discovery`]): there is no tool and there are no arguments yet, so the
+    /// answer has to come from [`context`](Self::context), and only its `org_id` is used.
+    pub fn request(&self) -> &str {
+        self.request
+    }
+
+    /// The tool that was called; empty for a `tools/list`.
     pub fn tool_name(&self) -> &str {
         &self.tool_name
     }
 
     /// The arguments as the tool gets them: as the client sent them, without the `session_id`
-    /// and `intent` the wrapper added to the tool's inputs.
+    /// and `intent` the wrapper added to the tool's inputs. An empty map for a `tools/list`.
     pub fn arguments(&self) -> Option<&Map<String, Value>> {
         self.arguments.as_object()
     }
@@ -230,6 +244,7 @@ pub struct InstrumentOptions {
     errors: Option<Choice>,
     descriptions: Choice,
     instructions: bool,
+    discovery: bool,
     sessions: bool,
     intent: bool,
     missing_tools: bool,
@@ -246,6 +261,7 @@ impl Default for InstrumentOptions {
             errors: None,
             descriptions: Choice::All,
             instructions: true,
+            discovery: true,
             sessions: true,
             intent: true,
             missing_tools: true,
@@ -274,6 +290,12 @@ impl InstrumentOptions {
     /// a second after the tool returns; one still running then is stopped at its next `await`. If
     /// it fails, takes too long, panics or returns an invalid ID, the call is sent as limited
     /// diagnostics and `on_error` is told (`identify_failed`).
+    ///
+    /// It is asked too as an app lists the server's tools, unless
+    /// [`discovery`](Self::discovery) is off: then [`IdentifyInput::request`] is `tools/list`,
+    /// and the tool's name and the arguments are empty. One that can't tell the organization
+    /// without them may answer with none, or fail: nothing is recorded of that list, and a
+    /// warning says so once.
     pub fn identify<F, Fut>(mut self, identify: F) -> InstrumentOptions
     where
         F: Fn(IdentifyInput) -> Fut + Send + Sync + 'static,
@@ -364,6 +386,34 @@ impl InstrumentOptions {
         self
     }
 
+    /// Record what `tools/list` tells (the default), or not:
+    ///
+    /// - Which organizations connected. As an app asks for the first page of the server's tools,
+    ///   [`identify`](Self::identify) is asked which organization it is for, once the list has
+    ///   been answered: the reply never waits for it. An event of kind `connection` then holds
+    ///   that organization's ID, the server, the app and the protocol version, once a day (UTC)
+    ///   for each organization and server; never a user, a conversation or metadata. Without
+    ///   `identify`, or an `org_id` in its answer, there is none.
+    /// - What the server offers. Events of kind `tools` hold each listed tool as the handler gave
+    ///   it: its name, title, description, parameters (their names, types, descriptions, formats,
+    ///   whether they are required, and how many values they accept) and MCP's hints. Never a
+    ///   value its schema holds: no default, example, constant or accepted value. Each tool is
+    ///   sent once a day, and again when it changes. Where
+    ///   [`descriptions`](Self::descriptions) are off, so are its title and every description.
+    /// - Which parameters each call passed: on its `tool_call` event, `inputNames` are the names
+    ///   of those its tool declares, and `undeclaredInputs` is how many others there were, whose
+    ///   names aren't recorded. They are there with [`inputs`](Self::inputs) off too: names, never
+    ///   values.
+    /// - Whether each completed call found anything: `emptyResult` is true when its result held
+    ///   nothing, as `[]` or `{"orders":[],"total":0}` do. It is there with
+    ///   [`results`](Self::results) off too, and says no more of the result than that.
+    ///
+    /// Off, `identify` isn't asked about a list, and none of this is recorded.
+    pub fn discovery(mut self, record: bool) -> InstrumentOptions {
+        self.discovery = record;
+        self
+    }
+
     /// What the wrapper adds to the server's tools, all of it (the default) or none: the
     /// `session_id` and `intent` inputs, and the `get_more_tools` tool.
     /// [`sessions`](Self::sessions), [`intent`](Self::intent) and
@@ -425,7 +475,8 @@ impl InstrumentOptions {
     /// event was sent or dropped, and so were the turns captured inside the call before the tool
     /// returned. `identify` gets that long too, its second at most. A flush timeout of zero waits
     /// for nothing. A tool makes its own reply wait this way, whatever this option, by calling
-    /// [`Client::flush`] inside it.
+    /// [`Client::flush`] inside it. The reply to a `tools/list` waits in the same way, when it
+    /// gives something to record (see [`discovery`](Self::discovery)).
     pub fn flush_before_reply(mut self, wait: bool) -> InstrumentOptions {
         self.flush_before_reply = wait;
         self
@@ -438,6 +489,9 @@ impl InstrumentOptions {
     /// at most, and `on_error` was told of what failed, for which it has up to a second more.
     /// The reply doesn't wait for it. The events are built and sent on the runtime the server
     /// runs on, which must keep running meanwhile; the host's executor only waits.
+    ///
+    /// It is called for a `tools/list` too, when it gives something to record (see
+    /// [`discovery`](Self::discovery)).
     ///
     /// The options are those of one `instrument()` call, so on a server built for each request,
     /// give it that request's own `wait_until`. With this set, `flush_before_reply` is ignored,
@@ -580,6 +634,7 @@ pub fn instrument<H: ServerHandler>(
         let mut line = Map::new();
         line.insert("server".into(), name.unwrap_or("unnamed").into());
         line.insert("records".into(), "every tools/call".into());
+        line.insert("discovery".into(), discovery_line(&options).into());
         line.insert("extras".into(), extras_line(&options));
         inner.log(
             Level::Info,
@@ -598,6 +653,15 @@ pub fn instrument<H: ServerHandler>(
             noted: Mutex::new(HashSet::new()),
         }),
         connections: Mutex::new(Vec::new()),
+    }
+}
+
+/// What dry run says of what a `tools/list` gives to record.
+fn discovery_line(options: &InstrumentOptions) -> &'static str {
+    match (options.discovery, &options.identify) {
+        (false, _) => "off",
+        (true, None) => "the tools listed, the names of the parameters a call passes, whether its result was empty",
+        (true, Some(_)) => "the tools listed, the names of the parameters a call passes, whether its result was empty, and the organizations that connect",
     }
 }
 
@@ -689,7 +753,37 @@ tokio::task_local! {
     /// that it took the same call, and the outer one then leaves the call to it. A different call
     /// the handler makes on its way (another tool of an instrumented server) is its own event.
     static TAKEN: Arc<Taken>;
+
+    /// Set around a handler's `list_tools` by a wrapper that records it. A wrapper further in says
+    /// there which tools it listed for the same request, which are then its to record: it has them
+    /// as the server's own handler gave them.
+    static LISTING: Arc<Page>;
 }
+
+/// A `tools/list` a wrapper passes on.
+struct Page {
+    id: RequestId,
+    /// The names of the tools a wrapper further in listed, if there is one.
+    further_in: Mutex<Option<HashSet<String>>>,
+}
+
+impl Page {
+    fn further_in(&self) -> MutexGuard<'_, Option<HashSet<String>>> {
+        self.further_in
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a wrapper keeps of a `tools/list` it passes on: what the handler takes.
+struct Asked {
+    page: Arc<Page>,
+    /// The request, for `identify`: on the first page, when there is an `identify`.
+    context: Option<RequestContext<RoleServer>>,
+}
+
+/// What a list's reply waits for, and until when.
+type Announcing = (Vec<Followed>, Option<FollowedList>, Instant);
 
 thread_local! {
     /// Raised by a wrapper's `get_tool` as it passes the question on. A wrapper that asks the
@@ -871,6 +965,9 @@ type Identified = (Result<Identity, String>, bool);
 /// latest), whenever that is looked up. The task `identify` runs on holds it, not the call.
 struct Gate {
     client: Arc<Inner>,
+    /// The client learns from its answer. Not from one about a list, which has no arguments to
+    /// find IDs in: what a call's `capture()` must give is what the calls' answers gave.
+    teaches: bool,
     state: Mutex<GateState>,
 }
 
@@ -892,7 +989,16 @@ impl Gate {
     fn new(client: &Arc<Inner>) -> Gate {
         Gate {
             client: client.clone(),
+            teaches: true,
             state: Mutex::default(),
+        }
+    }
+
+    /// For a `tools/list`.
+    fn of_list(client: &Arc<Inner>) -> Gate {
+        Gate {
+            teaches: false,
+            ..Gate::new(client)
         }
     }
 
@@ -910,7 +1016,7 @@ impl Gate {
         let mut in_time = false;
         let at = self.client.identified().returned(fields, |at| {
             in_time = !expired && deadline.is_none_or(|deadline| at < deadline);
-            in_time && !failed
+            in_time && !failed && self.teaches
         });
         state.returned = Some(at);
         if failed || !in_time {
@@ -1053,6 +1159,19 @@ impl Drop for Undecided {
 /// One of the client's hook slots, held while an `identify` runs.
 struct HookSlot(Arc<Inner>);
 
+impl HookSlot {
+    /// One of them, if fewer than `most` are taken.
+    fn take(client: &Arc<Inner>, most: usize) -> Option<HookSlot> {
+        client
+            .identifying
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < most).then_some(active + 1)
+            })
+            .ok()
+            .map(|_| HookSlot(client.clone()))
+    }
+}
+
 impl Drop for HookSlot {
     fn drop(&mut self) {
         self.0.identifying.fetch_sub(1, Ordering::AcqRel);
@@ -1094,6 +1213,10 @@ struct Call {
     results: bool,
     failure_text: FailureText,
     description: Option<Value>,
+    /// The parameters it passed.
+    passed: Passed,
+    /// Whether its result is empty is recorded.
+    finds: bool,
     /// Its arguments, read already when they are recorded, and the rest to come.
     shaper: CallShaper,
     /// It brings what an earlier round asked for.
@@ -1602,15 +1725,25 @@ impl<H: ServerHandler> Instrumented<H> {
             (true, false) => sent_values(request.arguments.as_ref())
                 .map_or(FailureText::None, FailureText::Without),
         };
-        // The wrapper's own tool has none: its text is LSquare's, the same on every server.
-        let description =
-            if !answer && self.chooses(&options.descriptions, "descriptions", &tool_name) {
-                let registered = looked.unwrap_or_else(|| self.registered(&tool_name));
-                self.description(&tool_name, registered.as_ref())
-                    .map(Value::String)
-            } else {
-                None
-            };
+        // The wrapper's own tool has none: its text and its inputs are LSquare's, the same on
+        // every server.
+        let describes = !answer && self.chooses(&options.descriptions, "descriptions", &tool_name);
+        let names = !answer && options.discovery;
+        // Asked once for the two, if it wasn't for the extras.
+        let registered = if describes || names {
+            looked.unwrap_or_else(|| self.registered(&tool_name))
+        } else {
+            None
+        };
+        let description = describes
+            .then(|| self.description(&tool_name, registered.as_ref()))
+            .flatten()
+            .map(Value::String);
+        let passed = if names {
+            self.passed(&tool_name, registered.as_ref(), request.arguments.as_ref())
+        } else {
+            Passed::default()
+        };
         let mut shaper = CallShaper::new(self.shared.client.context());
         // The intent first, whether or not arguments are recorded. As it came, it is let go here:
         // only what was read of it waits for the tool.
@@ -1623,6 +1756,7 @@ impl<H: ServerHandler> Instrumented<H> {
         let cancellation = context.ct.clone();
         let identification = options.identify.as_ref().map(|_| {
             Identification::Ready(Box::new(IdentifyInput {
+                request: "tools/call",
                 tool_name: tool_name.clone(),
                 // Its own copy of the arguments: the tool takes the call's.
                 arguments: Arc::new(request.arguments.clone().map_or(Value::Null, Value::Object)),
@@ -1639,6 +1773,8 @@ impl<H: ServerHandler> Instrumented<H> {
             results,
             failure_text,
             description,
+            passed,
+            finds: names,
             shaper,
             continued: request.input_responses.is_some() || request.request_state.is_some(),
             supports_tasks: context
@@ -1682,64 +1818,193 @@ impl<H: ServerHandler> Instrumented<H> {
             call.identification = Some(Identification::Ready(input));
             return;
         };
-        if client.identifying.fetch_add(1, Ordering::AcqRel) >= client.max_concurrent_hooks() {
-            client.identifying.fetch_sub(1, Ordering::AcqRel);
+        let Some(slot) = HookSlot::take(client, client.max_concurrent_hooks()) else {
             call.identification = Some(Identification::Skipped);
             gate.fail();
             return;
+        };
+        call.identification = Some(Identification::Running(ask(
+            identify.clone(),
+            *input,
+            slot,
+            gate,
+            &runtime,
+        )));
+    }
+
+    /// The list of a wrapper further out that this one's page is for. It is told which tools are
+    /// on it, whether this one records them or not: wrapped twice, a tool is recorded once, by the
+    /// wrapper nearest to it, with that one's options.
+    fn further_out(&self, context: &RequestContext<RoleServer>) -> Option<Arc<Page>> {
+        if !self.shared.client.enabled() {
+            return None;
         }
-        let slot = HookSlot(client.clone());
-        let identify = identify.clone();
-        let (answer, answered) = oneshot::channel();
-        // Should the task end with no answer (it is stopped, even before it starts, or its
-        // runtime ends), that is a failure, known as it happens.
-        let undecided = Undecided(Some(gate));
-        let task = runtime.spawn(async move {
-            let _slot = slot;
-            let (mut undecided, mut answer) = (undecided, Some(answer));
-            // Its panic is a failure like another. What it panicked with is the app's too, and
-            // is let go of only once the failure is known.
-            let made = catch_unwind(AssertUnwindSafe(|| {
-                IDENTIFYING.sync_scope((), || identify(*input))
-            }));
-            let (mut running, _panicked) = match made {
-                Ok(running) => (Some(CatchUnwind(Box::pin(running))), None),
-                Err(panic) => (None, Some(panic)),
-            };
-            // Marked as `identify` while it runs: a `flush()` from inside it doesn't wait for
-            // the call it is answering for.
-            let deciding = std::future::poll_fn(move |context| {
-                let answered = match &mut running {
-                    None => Err(None),
-                    Some(running) => match Pin::new(running).poll(context) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(answered) => answered.map_err(Some),
-                    },
-                };
-                let (identity, _panicked) = match answered {
-                    Err(panic) => (Err("panicked".to_owned()), panic),
-                    Ok(Err(_)) => (Err("failed".to_owned()), None),
-                    Ok(Ok(identity)) => (checked(identity), None),
-                };
-                // Decided here, the moment it returns, before its future is let go of (which
-                // is the app's code too, and may take its time): in time or late, and what the
-                // client learns from it. The event gets the answer from here as well.
-                let fields = identity.as_ref().map_or(0, id_fields);
-                let in_time = undecided
-                    .0
-                    .take()
-                    .is_some_and(|gate| gate.returned(identity.is_err(), fields));
-                if let Some(answer) = answer.take() {
-                    let _ = answer.send((identity, in_time));
-                }
-                Poll::Ready(())
+        LISTING
+            .try_with(|outer| (outer.id == context.id).then(|| outer.clone()))
+            .ok()
+            .flatten()
+    }
+
+    /// Takes a `tools/list` to record, before the handler does: `None` where nothing is to be.
+    fn take_list(
+        &self,
+        request: Option<&PaginatedRequestParams>,
+        context: &RequestContext<RoleServer>,
+    ) -> Option<Asked> {
+        let client = &self.shared.client;
+        let options = &self.shared.options;
+        if !client.enabled() || !options.discovery || client.closed() {
+            return None;
+        }
+        let first = request.is_none_or(|request| request.cursor.is_none());
+        Some(Asked {
+            page: Arc::new(Page {
+                id: context.id.clone(),
+                further_in: Mutex::default(),
+            }),
+            context: (first && options.identify.is_some()).then(|| context.clone()),
+        })
+    }
+
+    /// Records what a page of the handler's tools tells: those not sent yet today, and which
+    /// organization asked, once `identify` has said. Returns what the reply waits for, if it does.
+    fn discover(&self, page: &ListToolsResult, asked: Asked) -> Option<Announcing> {
+        let client = &self.shared.client;
+        let options = &self.shared.options;
+        let further_in = asked.page.further_in().take();
+        let own = |tool: &&Tool| {
+            further_in
+                .as_ref()
+                .is_none_or(|names| !names.contains(&*tool.name))
+        };
+        let tools: Vec<&Tool> = page.tools.iter().filter(own).take(MAX_LISTED).collect();
+        // Nothing here but what a wrapper further in has recorded.
+        if (further_in.is_some() && tools.is_empty()) || client.closed() {
+            return None;
+        }
+        let listed = Instant::now();
+        let captured_at = iso(now_ms());
+        let timeout = client.flush_timeout();
+        let reply_waits =
+            options.wait_until.is_none() && options.flush_before_reply && !timeout.is_zero();
+        let (send_by, identify_wait) = if reply_waits {
+            (after(listed, timeout), IDENTIFY_WAIT.min(timeout))
+        } else {
+            (after(listed, WAIT_UNTIL), IDENTIFY_WAIT)
+        };
+        let followed = self.announce_tools(&tools, &captured_at);
+        let connection = asked
+            .context
+            .and_then(|context| self.connect(context, captured_at, identify_wait));
+        if followed.is_empty() && connection.is_none() {
+            return None;
+        }
+        if reply_waits {
+            return Some((followed, connection, send_by));
+        }
+        self.hand(client.announcing(followed, connection, send_by));
+        None
+    }
+
+    /// The page's tools: their parameters kept for their calls, and those not sent yet today
+    /// queued. Returns the events queued.
+    fn announce_tools(&self, tools: &[&Tool], captured_at: &str) -> Vec<Followed> {
+        let client = &self.shared.client;
+        let discovery = client.discovery();
+        let server = self.server_name();
+        let day = &captured_at[..10];
+        let describes =
+            |name: &str| self.chooses(&self.shared.options.descriptions, "descriptions", name);
+        let tools: Vec<Value> = tools
+            .iter()
+            .filter_map(|tool| definition(&listed_tool(tool), describes))
+            .collect();
+        discovery.keep(server, &tools);
+        let mut queued = Vec::new();
+        for Group { tools, digests } in discovery.unsent(day, server, tools) {
+            let event = client.announce(&Listing {
+                captured_at: captured_at.to_owned(),
+                server: self.shared.server.clone(),
+                what: Announced::Tools {
+                    tools: tools.into(),
+                    digests: digests.clone(),
+                },
             });
-            IDENTIFYING.scope((), deciding).await;
+            match event {
+                Some(event) => queued.push(event),
+                None => discovery.release(day, server, digests),
+            }
+        }
+        queued
+    }
+
+    /// Asks `identify` which organization the list is for, and queues its connection unless this
+    /// client has today. It is asked on a task of its own, for `wait` at most, and only while
+    /// lists and calls together have less than half of the hooks running: the rest is the calls'.
+    fn connect(
+        &self,
+        context: RequestContext<RoleServer>,
+        captured_at: String,
+        wait: Duration,
+    ) -> Option<FollowedList> {
+        let client = &self.shared.client;
+        let identify = self.shared.options.identify.clone()?;
+        let runtime = Handle::try_current().ok()?;
+        let slot = HookSlot::take(client, client.max_concurrent_hooks().div_ceil(2))?;
+        // Read now: what the app says of itself on a later request changes nothing here.
+        let app = calling_app(&context);
+        let protocol_version = context
+            .protocol_version()
+            .map(|version| Value::String(version.to_string()));
+        let gate = Arc::new(Gate::of_list(client));
+        let (_, deadline) = gate.close(wait);
+        // Waited for by `flush` and `shutdown` from here on.
+        let connecting = client.connecting();
+        let connection = connecting.followed();
+        let input = IdentifyInput {
+            request: "tools/list",
+            tool_name: String::new(),
+            arguments: Arc::new(Value::Object(Map::new())),
+            context,
+        };
+        let asked = ask(identify, input, slot, gate.clone(), &runtime);
+        let shared = self.shared.clone();
+        runtime.spawn(async move {
+            let asked = Some(Identification::Running(asked));
+            let answer = identified(asked, Some(&gate), deadline).await;
+            // Whatever fails in here, only the connection is lost.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                shared.connected(&connecting, answer, captured_at, app, protocol_version);
+            }));
         });
-        call.identification = Some(Identification::Running(Identifying {
-            task,
-            answer: answered,
-        }));
+        Some(connection)
+    }
+
+    /// The parameters a call passed, of those its tool declares: as the handler defines it now,
+    /// or as a list last gave it in this process. Unknown when neither says.
+    fn passed(
+        &self,
+        tool_name: &str,
+        registered: Option<&Registered>,
+        arguments: Option<&Map<String, Value>>,
+    ) -> Passed {
+        let tool = registered.and_then(|registered| registered.tool.as_ref());
+        if let Some(declared) = tool.and_then(|tool| declared(&tool.input_schema)) {
+            return Passed::of(arguments, |name| declared.has(name));
+        }
+        let kept = self
+            .shared
+            .client
+            .discovery()
+            .kept(self.server_name(), tool_name);
+        kept.map_or_else(Passed::default, |kept| {
+            Passed::of(arguments, |name| kept.contains(name))
+        })
+    }
+
+    /// What the server calls itself.
+    fn server_name(&self) -> Option<&str> {
+        self.shared.server_name()
     }
 
     async fn record(
@@ -2066,6 +2331,7 @@ impl<H: ServerHandler> Instrumented<H> {
         let mut failure: Option<Map<String, Value>> = None;
         let mut task: Option<Value> = None;
         let mut result: Option<ResultIn> = None;
+        let mut found_nothing: Option<bool> = None;
         let empty = Value::Object(Map::new());
         let mut unknown: Vec<Option<Value>> = Vec::new();
         let round = match outcome {
@@ -2135,6 +2401,8 @@ impl<H: ServerHandler> Instrumented<H> {
                             returned.insert("message".into(), text);
                         }
                         failure = Some(returned);
+                    } else if call.finds {
+                        found_nothing = Some(empty_result(complete));
                     }
                     // An error result has the text too: only where that is kept whole.
                     let kept = !is_error || matches!(call.failure_text, FailureText::Whole);
@@ -2263,6 +2531,8 @@ impl<H: ServerHandler> Instrumented<H> {
             session_source: session_source.map(str::to_owned),
             round: round.map(str::to_owned),
             extra: call.answer.then(|| "missing_tools".to_owned()),
+            passed: call.passed,
+            empty_result: found_nothing,
             metadata: None,
             diagnostics: false,
         };
@@ -2286,11 +2556,16 @@ impl<H: ServerHandler> Instrumented<H> {
     }
 
     /// Hands a call's sending to the host, where it asked for it (`wait_until`): what is left of
-    /// it once the reply has gone, until `by` at the latest. The host's function is the app's:
-    /// whatever it does, the call goes on.
+    /// it once the reply has gone, until `by` at the latest.
     fn hand_over(&self, followed: Vec<Followed>, by: Instant) {
+        self.hand(self.shared.client.sending(followed, by));
+    }
+
+    /// Hands a sending to the host, where it asked for them. The host's function is the app's:
+    /// whatever it does, the request goes on.
+    fn hand(&self, sending: impl Future<Output = ()> + Send + 'static) {
         if let Some(wait_until) = &self.shared.options.wait_until {
-            let sending = CatchUnwind(Box::pin(self.shared.client.sending(followed, by)));
+            let sending = CatchUnwind(Box::pin(sending));
             let sending: Sending = match Handle::try_current() {
                 // The watching is done here, on the runtime the server runs on, which has the
                 // timers and sends the events. The host is handed only its end: whatever
@@ -2314,6 +2589,140 @@ impl<H: ServerHandler> Instrumented<H> {
             };
             let _ = catch_unwind(AssertUnwindSafe(|| wait_until(sending)));
         }
+    }
+}
+
+impl Shared {
+    fn server_name(&self) -> Option<&str> {
+        self.server.as_ref()?.get("name")?.as_str()
+    }
+
+    /// `identify` answered for a list, or didn't: its organization's connection is queued, unless
+    /// it was today. An answer without one is no error, as the app may only know it from a call's
+    /// arguments: one warning per client says what isn't recorded.
+    fn connected(
+        &self,
+        connecting: &Connecting,
+        answer: Result<Option<Identity>, String>,
+        captured_at: String,
+        client: Option<Value>,
+        protocol_version: Option<Value>,
+    ) {
+        let inner = &self.client;
+        if inner.closed() {
+            return;
+        }
+        let org_id = match answer {
+            Ok(identity) => identity
+                .and_then(|identity| identity.org_id)
+                .ok_or_else(|| "gave no org_id".to_owned()),
+            Err(why) => Err(why),
+        };
+        let org_id = match org_id {
+            Ok(org_id) => org_id,
+            Err(why) => {
+                inner.warn_once("connection-unidentified", &format!("[lsquare] identify {why} for a tools/list, which has no tool name or arguments: an organization that connects isn't recorded until its first call."));
+                return;
+            }
+        };
+        let day = captured_at[..10].to_owned();
+        let discovery = inner.discovery();
+        if !discovery.connect(&day, &org_id, self.server_name()) {
+            return;
+        }
+        let event = inner.announce(&Listing {
+            captured_at,
+            server: self.server.clone(),
+            what: Announced::Connection {
+                org_id: org_id.clone(),
+                client,
+                protocol_version,
+            },
+        });
+        match event {
+            Some(event) => connecting.gives(&event),
+            None => discovery.disconnect(&day, &org_id, self.server_name()),
+        }
+    }
+}
+
+/// A tool of the MCP SDK's, as the catalog reads it.
+fn listed_tool(tool: &Tool) -> ListedTool<'_> {
+    let annotations = tool.annotations.as_ref();
+    let hint = |read: fn(&ToolAnnotations) -> Option<bool>| annotations.and_then(read);
+    ListedTool {
+        name: &tool.name,
+        title: tool.title.as_deref(),
+        annotated_title: annotations.and_then(|annotations| annotations.title.as_deref()),
+        description: tool.description.as_deref(),
+        schema: &tool.input_schema,
+        hints: [
+            hint(|annotations| annotations.read_only_hint),
+            hint(|annotations| annotations.destructive_hint),
+            hint(|annotations| annotations.idempotent_hint),
+            hint(|annotations| annotations.open_world_hint),
+        ],
+    }
+}
+
+/// Runs `identify` on a task of its own, in one of the client's hook slots. Its answer is decided
+/// at its gate: in time or late, and what the client learns from it.
+fn ask(
+    identify: Identify,
+    input: IdentifyInput,
+    slot: HookSlot,
+    gate: Arc<Gate>,
+    runtime: &Handle,
+) -> Identifying {
+    let (answer, answered) = oneshot::channel();
+    // Should the task end with no answer (it is stopped, even before it starts, or its
+    // runtime ends), that is a failure, known as it happens.
+    let undecided = Undecided(Some(gate));
+    let task = runtime.spawn(async move {
+        let _slot = slot;
+        let (mut undecided, mut answer) = (undecided, Some(answer));
+        // Its panic is a failure like another. What it panicked with is the app's too, and
+        // is let go of only once the failure is known.
+        let made = catch_unwind(AssertUnwindSafe(|| {
+            IDENTIFYING.sync_scope((), || identify(input))
+        }));
+        let (mut running, _panicked) = match made {
+            Ok(running) => (Some(CatchUnwind(Box::pin(running))), None),
+            Err(panic) => (None, Some(panic)),
+        };
+        // Marked as `identify` while it runs: a `flush()` from inside it doesn't wait for
+        // the call it is answering for.
+        let deciding = std::future::poll_fn(move |context| {
+            let answered = match &mut running {
+                None => Err(None),
+                Some(running) => match Pin::new(running).poll(context) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(answered) => answered.map_err(Some),
+                },
+            };
+            let (identity, _panicked) = match answered {
+                Err(panic) => (Err("panicked".to_owned()), panic),
+                Ok(Err(_)) => (Err("failed".to_owned()), None),
+                Ok(Ok(identity)) => (checked(identity), None),
+            };
+            // Decided here, the moment it returns, before its future is let go of (which
+            // is the app's code too, and may take its time): in time or late, and what the
+            // client learns from it. The event gets the answer from here as well.
+            let fields = identity.as_ref().map_or(0, id_fields);
+            let in_time = undecided
+                .0
+                .take()
+                .is_some_and(|gate| gate.returned(identity.is_err(), fields));
+            if let Some(answer) = answer.take() {
+                let _ = answer.send((identity, in_time));
+            }
+            Poll::Ready(())
+        });
+        IDENTIFYING.scope((), deciding).await;
+    });
+    Identifying {
+        task,
+        answer: answered,
     }
 }
 
@@ -2707,10 +3116,30 @@ impl<H: ServerHandler> ServerHandler for Instrumented<H> {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let mut listed = self.handler.list_tools(request, context).await;
+        // Read now: the handler takes the request, and its context with it.
+        let cancellation = context.ct.clone();
+        let (further_out, asked) = catch_unwind(AssertUnwindSafe(|| {
+            (
+                self.further_out(&context),
+                self.take_list(request.as_ref(), &context),
+            )
+        }))
+        .unwrap_or_default();
+        let answering = self.handler.list_tools(request, context);
+        let mut listed = match &asked {
+            Some(asked) => LISTING.scope(asked.page.clone(), answering).await,
+            None => answering.await,
+        };
+        let mut waits = None;
         if let Ok(page) = &mut listed {
             // Unnoted, these tools' calls carry the description last noted, or none.
             let _ = catch_unwind(AssertUnwindSafe(|| self.note(page)));
+            // Before the extras change the page: as the handler gave it. Unrecorded, it goes back
+            // as it is all the same.
+            if let Some(asked) = asked {
+                waits = catch_unwind(AssertUnwindSafe(|| self.discover(page, asked)))
+                    .unwrap_or_default();
+            }
             // A page that can't be read is listed as it came.
             let listed =
                 catch_unwind(AssertUnwindSafe(|| self.advertised(page))).unwrap_or_default();
@@ -2720,6 +3149,18 @@ impl<H: ServerHandler> ServerHandler for Instrumented<H> {
                 }
             }
             page.tools.extend(listed.more);
+            if let Some(outer) = further_out {
+                let names = page.tools.iter().map(|tool| tool.name.to_string());
+                *outer.further_in() = Some(names.collect());
+            }
+        }
+        // As a call's reply waits for its event: until each was sent or dropped, the deadline,
+        // or the request's cancellation, whichever comes first.
+        if let Some((followed, connection, by)) = waits {
+            tokio::select! {
+                () = self.shared.client.announced(&followed, connection.as_ref(), by) => {}
+                () = cancellation.cancelled() => {}
+            }
         }
         listed
     }

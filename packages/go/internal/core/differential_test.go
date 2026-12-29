@@ -96,6 +96,71 @@ func differentialListed(r *rand.Rand, call *jsonv.Object) {
 	if r.Intn(9) == 0 {
 		call.Set("extra", "missing_tools")
 	}
+	if r.Intn(3) == 0 {
+		names := make([]any, r.Intn(6))
+		for i := range names {
+			names[i] = differentialName(r)
+		}
+		call.Set("inputNames", names)
+		call.Set("undeclaredInputs", jsonv.Int(int64(r.Intn(4))))
+		call.Set("emptyResult", r.Intn(2) == 0)
+	}
+}
+
+// differentialName is a parameter's name: mostly one, sometimes any text.
+func differentialName(r *rand.Rand) string {
+	if r.Intn(4) == 0 {
+		return differentialText(r)
+	}
+	return differentialKeys[r.Intn(len(differentialKeys))]
+}
+
+// differentialTools is a list of tools as a wrapper reads one, its texts as any text.
+func differentialTools(r *rand.Rand) *jsonv.Object {
+	text := func(into *jsonv.Object, key string) {
+		switch r.Intn(4) {
+		case 0:
+			into.Set(key, differentialText(r))
+		case 1:
+			into.Set(key, strings.Repeat(differentialText(r)+" ", 1+r.Intn(20)))
+		}
+	}
+	record := jsonv.NewObject()
+	server := jsonv.NewObject()
+	server.Set("name", differentialText(r))
+	record.Set("server", server)
+	tools := make([]any, r.Intn(5))
+	digests := make([]any, len(tools))
+	for i := range tools {
+		tool := jsonv.NewObject()
+		tool.Set("name", differentialText(r))
+		text(tool, "title")
+		text(tool, "description")
+		if r.Intn(4) > 0 {
+			parameters := make([]any, r.Intn(5))
+			for j := range parameters {
+				parameter := jsonv.NewObject()
+				parameter.Set("name", differentialName(r))
+				parameter.Set("type", []string{"string", "integer|null", "date", "array"}[r.Intn(4)])
+				parameter.Set("required", r.Intn(2) == 0)
+				parameter.Set("format", []string{"date-time", "user@example.com", "uri"}[r.Intn(3)])
+				parameter.Set("enumCount", jsonv.Int(int64(r.Intn(5))))
+				text(parameter, "description")
+				parameters[j] = parameter
+			}
+			tool.Set("parameters", parameters)
+		}
+		if r.Intn(3) == 0 {
+			hints := jsonv.NewObject()
+			hints.Set("openWorldHint", r.Intn(2) == 0)
+			hints.Set("readOnlyHint", r.Intn(2) == 0)
+			tool.Set("annotations", hints)
+		}
+		tools[i], digests[i] = tool, strconv.Itoa(r.Intn(1000))
+	}
+	record.Set("tools", tools)
+	record.Set("digests", digests)
+	return record
 }
 
 func differentialValue(r *rand.Rand, depth int) jsonv.Value {
@@ -128,7 +193,9 @@ func differentialCases(seed int64, count int) []*jsonv.Object {
 	for i := range cases {
 		c := jsonv.NewObject()
 		c.Set("name", fmt.Sprintf("generated %d", i))
-		switch r.Intn(4) {
+		switch r.Intn(5) {
+		case 4:
+			c.Set("tools", differentialTools(r))
 		case 0:
 			turn := jsonv.NewObject()
 			turn.Set("question", differentialText(r))
@@ -249,7 +316,7 @@ func differentialAgent(r *rand.Rand, c, call *jsonv.Object) bool {
 // agent part that is early is shaped first, as its capture() shapes one inside a call.
 const typescriptScript = `
 import { readFileSync } from 'node:fs'
-const { afterHook, buildCall, buildTurn, capturedIds, readAgent } = await import(process.argv[1])
+const { afterHook, buildCall, buildTools, buildTurn, capturedIds, readAgent } = await import(process.argv[1])
 const { resolveKeys, resolvePatterns } = await import(process.argv[2])
 const cases = JSON.parse(readFileSync(0, 'utf8'))
 const out = cases.map((test) => {
@@ -258,6 +325,7 @@ const out = cases.map((test) => {
   const withHook = (built) => (hook && built.ok ? afterHook(structuredClone(built.draft.event), built.draft, context) : built)
   let built
   if (test.turn) built = withHook(buildTurn(test.turn, '2026-10-28T00:00:00.000Z', context, hook))
+  else if (test.tools) built = withHook(buildTools({ capturedAt: '2026-10-28T00:00:00.000Z', ...test.tools }, context, hook))
   else {
     const { input, result, ...rest } = test.call
     if (test.early && rest.agent) {
@@ -371,7 +439,7 @@ func TestGeneratedEventsAreTypeScripts(t *testing.T) {
 		c.call, _ = asObject(field(object, "call"))
 		c.hook, c.hasHook = asObject(field(object, "hook"))
 		c.early = field(object, "early") == true
-		draft, failed := buildCase(t, c)
+		draft, failed := buildGenerated(t, c, object)
 		input := excerpt(string(jsonv.Marshal(object)))
 		if expected[i].event == nil {
 			if failed == nil {
@@ -399,6 +467,22 @@ func TestGeneratedEventsAreTypeScripts(t *testing.T) {
 		t.Errorf("%s: the event isn't TypeScript's; %s\n  input    %s\n  %s", c.name, verdict, input, firstDifference(got, want))
 	}
 	t.Logf("%d of %d generated events are TypeScript's, byte for byte", equal, len(cases))
+}
+
+// buildGenerated is buildCase, for a list of tools too, which the shared cases have a file of
+// their own for.
+func buildGenerated(t *testing.T, c *sharedCase, generated *jsonv.Object) (*Draft, *Failure) {
+	record, ok := asObject(field(generated, "tools"))
+	if !ok {
+		return buildCase(t, c)
+	}
+	ctx := caseContext(c)
+	record.Set("capturedAt", caseCapturedAt)
+	draft, failed := BuildTools(record, ctx, c.hasHook)
+	if failed != nil || !c.hasHook {
+		return draft, failed
+	}
+	return AfterHook(jsonv.Clone(draft.Event).(*jsonv.Object), draft, ctx)
 }
 
 // firstDifference shows two texts from a little before where they first differ.

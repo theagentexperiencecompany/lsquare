@@ -40,8 +40,8 @@ func (h *harness) callWith(meta mcp.Meta, tool, arguments string) (*mcp.CallTool
 	return h.session.CallTool(context.Background(), &mcp.CallToolParams{Meta: meta, Name: tool, Arguments: raw(arguments)})
 }
 
-// in is the session an event is in, and where its ID came from.
-func in(event map[string]any) string {
+// sessionOf is the session an event is in, and where its ID came from.
+func sessionOf(event map[string]any) string {
 	id, _ := event["sessionId"].(string)
 	source, _ := event["sessionSource"].(string)
 	return strings.TrimSpace(id + " " + source)
@@ -79,8 +79,8 @@ func TestTheIDsAnAgentMaySend(t *testing.T) {
 		if !taken {
 			want = issued(result) + " issued"
 		}
-		if (issued(result) == "") != taken || in(h.latest()) != want {
-			t.Errorf("%q: %v, session %s", id, texts(result), in(h.latest()))
+		if (issued(result) == "") != taken || sessionOf(h.latest()) != want {
+			t.Errorf("%q: %v, session %s", id, texts(result), sessionOf(h.latest()))
 		}
 	}
 }
@@ -138,8 +138,8 @@ func TestCallsMadeAtOnceAndOnesThatFailAreInTheSessionTheAgentChose(t *testing.T
 			t.Fatalf("%s: %d events", protocol, len(events))
 		}
 		for _, event := range events {
-			if in(event) != chosen+" sent" {
-				t.Errorf("%s: session %s", protocol, in(event))
+			if sessionOf(event) != chosen+" sent" {
+				t.Errorf("%s: session %s", protocol, sessionOf(event))
 			}
 		}
 	}
@@ -153,15 +153,15 @@ func TestAFirstCallThatFailsAndItsRetryAreOneSession(t *testing.T) {
 	}
 	id := issued(failed)
 	event := h.latest()
-	if in(event) != id+" issued" || at(event, "error", "message") != "timed out" || strings.Contains(asJSON(event), "Task ID") {
+	if sessionOf(event) != id+" issued" || at(event, "error", "message") != "timed out" || strings.Contains(asJSON(event), "Task ID") {
 		t.Errorf("the first call: %s", asJSON(event))
 	}
 	retried, err := h.call("weather", raw(`{"city":"Rome","session_id":"`+id+`"}`))
 	if err != nil || retried.IsError || len(texts(retried)) != 1 {
 		t.Fatalf("%v %v", err, retried)
 	}
-	if event := h.latest(); in(event) != id+" sent" {
-		t.Errorf("its retry: %s", in(event))
+	if event := h.latest(); sessionOf(event) != id+" sent" {
+		t.Errorf("its retry: %s", sessionOf(event))
 	}
 }
 
@@ -184,7 +184,7 @@ func TestAnErrorThatIsNoResultGetsNoSession(t *testing.T) {
 		if result, err := h.call(tool, raw(arguments)); err == nil || strings.Contains(err.Error(), "Task ID") {
 			t.Errorf("%s: %v %v", tool, err, result)
 		}
-		if event := h.latest(); event["toolName"] != tool || event["status"] != "error" || in(event) != "" {
+		if event := h.latest(); event["toolName"] != tool || event["status"] != "error" || sessionOf(event) != "" {
 			t.Errorf("%s: %s", tool, asJSON(event))
 		}
 	}
@@ -220,8 +220,8 @@ func TestAnAgentsIDIsTiedToWhoTheCallIsFor(t *testing.T) {
 		if _, err := h.call("weather", raw(`{"city":"Rome","session_id":"`+chosen+`"}`)); err != nil {
 			t.Fatal(err)
 		}
-		if event := h.latest(); in(event) != step.want+" sent" {
-			t.Errorf("%+v: session %s, want %s", step.who, in(event), step.want)
+		if event := h.latest(); sessionOf(event) != step.want+" sent" {
+			t.Errorf("%+v: session %s, want %s", step.who, sessionOf(event), step.want)
 		}
 	}
 	// An ID the wrapper gave is tied the same way, so the calls that send it back stay with the
@@ -237,7 +237,7 @@ func TestAnAgentsIDIsTiedToWhoTheCallIsFor(t *testing.T) {
 	}
 	two := h.latest()
 	if one["sessionId"] != two["sessionId"] || len(one["sessionId"].(string)) != 64 || one["sessionSource"] != "issued" || two["sessionSource"] != "sent" {
-		t.Errorf("sessions %s and %s", in(one), in(two))
+		t.Errorf("sessions %s and %s", sessionOf(one), sessionOf(two))
 	}
 }
 
@@ -274,7 +274,7 @@ func TestTheIDsOfATurnTieACallOnlyWhereIdentifyFailed(t *testing.T) {
 			}
 			event := h.one()
 			if id, _ := event["sessionId"].(string); id != test.want || (id != "") != (event["sessionSource"] == "sent") {
-				t.Errorf("session %s, want %s", in(event), test.want)
+				t.Errorf("session %s, want %s", sessionOf(event), test.want)
 			}
 			// The event's own IDs are the turn's, as ever.
 			if want := test.turn.UserID; want != "" && test.want != chosenAcme && event["userId"] != want {
@@ -311,8 +311,8 @@ func TestCodexsCallsAreGroupedByItsConversation(t *testing.T) {
 				t.Errorf("%s: the tool saw %s, want %s", protocol, got, call.tools)
 			}
 			event := h.latest()
-			if in(event) != conversationHash+" protocol" {
-				t.Errorf("%s: %s %s: session %s", protocol, call.tool, call.arguments, in(event))
+			if sessionOf(event) != conversationHash+" protocol" {
+				t.Errorf("%s: %s %s: session %s", protocol, call.tool, call.arguments, sessionOf(event))
 			}
 			if strings.Contains(asJSON(event), conversation) || strings.Contains(asJSON(event), "thread-9") || (call.tool != "open" && strings.Contains(asJSON(event), chosen)) {
 				t.Errorf("%s: recorded %s", protocol, asJSON(event))
@@ -323,7 +323,7 @@ func TestCodexsCallsAreGroupedByItsConversation(t *testing.T) {
 			t.Fatal(err)
 		}
 		if event := h.latest(); event["sessionSource"] != "protocol" || event["sessionId"] == conversationHash {
-			t.Errorf("%s: another conversation's session: %s", protocol, in(event))
+			t.Errorf("%s: another conversation's session: %s", protocol, sessionOf(event))
 		}
 	}
 	// It comes before the conversation of a turn captured inside the call.
@@ -333,8 +333,8 @@ func TestCodexsCallsAreGroupedByItsConversation(t *testing.T) {
 	if _, err := h.callWith(codex(conversation), "ask", `{}`); err != nil {
 		t.Fatal(err)
 	}
-	if event := h.one(); in(event) != conversationHash+" protocol" || event["conversationId"] != "conv_1" {
-		t.Errorf("session %s, conversation %v", in(event), event["conversationId"])
+	if event := h.one(); sessionOf(event) != conversationHash+" protocol" || event["conversationId"] != "conv_1" {
+		t.Errorf("session %s, conversation %v", sessionOf(event), event["conversationId"])
 	}
 }
 
@@ -360,8 +360,8 @@ func TestCodexsConversationOverHTTP(t *testing.T) {
 					t.Fatalf("%s, %s: %v %v", name, protocol, err, result)
 				}
 				event := h.latest()
-				if in(event) != conversationHash+" protocol" {
-					t.Errorf("%s, %s: session %s", name, protocol, in(event))
+				if sessionOf(event) != conversationHash+" protocol" {
+					t.Errorf("%s, %s: session %s", name, protocol, sessionOf(event))
 				}
 				// The MCP SDK has no sessions on 2026-07-28: a server that keeps them negotiates an
 				// earlier version.
@@ -391,8 +391,8 @@ func TestWhatIsNotCodexsConversationIsIgnored(t *testing.T) {
 		if result, err := h.callWith(meta, "weather", `{"city":"Rome","session_id":"`+chosen+`"}`); err != nil || result.IsError {
 			t.Fatalf("%s: %v %v", name, err, result)
 		}
-		if event := h.latest(); in(event) != chosen+" sent" {
-			t.Errorf("%s: session %s", name, in(event))
+		if event := h.latest(); sessionOf(event) != chosen+" sent" {
+			t.Errorf("%s: session %s", name, sessionOf(event))
 		}
 	}
 	// The longest it may be.
@@ -400,7 +400,7 @@ func TestWhatIsNotCodexsConversationIsIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 	if event := h.latest(); event["sessionSource"] != "protocol" {
-		t.Errorf("512 bytes: session %s", in(event))
+		t.Errorf("512 bytes: session %s", sessionOf(event))
 	}
 	// Middleware of the app's can put anything there: another type is left alone.
 	direct1 := newHarness(t, nil, lsquare.Options{})
@@ -410,8 +410,8 @@ func TestWhatIsNotCodexsConversationIsIgnored(t *testing.T) {
 		if _, err := direct(direct1, nil, request, func() (mcp.Result, error) { return &mcp.CallToolResult{}, nil }); err != nil {
 			t.Fatal(err)
 		}
-		if event := direct1.latest(); in(event) != "" {
-			t.Errorf("%T: session %s", value, in(event))
+		if event := direct1.latest(); sessionOf(event) != "" {
+			t.Errorf("%T: session %s", value, sessionOf(event))
 		}
 	}
 	if got := len(direct1.events()); got != 6 || len(direct1.reported()) != 0 {
@@ -439,7 +439,7 @@ func TestWithSessionsOffNoCallIsGrouped(t *testing.T) {
 				if asJSON(got) != asJSON(want) || (gotErr == nil) != (wantErr == nil) || (gotErr != nil && gotErr.Error() != wantErr.Error()) {
 					t.Errorf("%s: %s %s: %s %v, want %s %v", protocol, call.tool, call.arguments, asJSON(got), gotErr, asJSON(want), wantErr)
 				}
-				if event := h.latest(); in(event) != "" || strings.Contains(asJSON(event), conversation) || strings.Contains(asJSON(event), conversationHash) {
+				if event := h.latest(); sessionOf(event) != "" || strings.Contains(asJSON(event), conversation) || strings.Contains(asJSON(event), conversationHash) {
 					t.Errorf("%s: %s %s: recorded %s", protocol, call.tool, call.arguments, asJSON(event))
 				}
 			}

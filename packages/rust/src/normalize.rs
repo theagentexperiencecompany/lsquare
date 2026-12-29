@@ -199,11 +199,41 @@ pub(crate) fn turn_key(org_id: Option<&str>, conversation_id: &str, turn_id: &st
         stringify(conversation_id),
         stringify(turn_id)
     );
-    let digest: String = Sha256::digest(json.as_bytes())
+    format!("k/{}", sha256(&json))
+}
+
+/// The SHA-256 of a text's UTF-8, in hex.
+pub(crate) fn sha256(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A connection's event ID: `c/` and the SHA-256 of `[orgId, server name, day]` as JSON, a server
+/// without a name as null. The same from every process an organization connects to that day (UTC,
+/// `YYYY-MM-DD`), so they count once.
+pub(crate) fn connection_id(org_id: &str, server: Option<&str>, day: &str) -> String {
+    let server = server.map_or_else(|| "null".to_owned(), stringify);
+    let json = format!("[{},{server},{}]", stringify(org_id), stringify(day));
+    format!("c/{}", sha256(&json))
+}
+
+/// A list of tools' event ID, from the server that listed them (`{ name, version? }`), the day and
+/// each tool's digest: the same from every process that lists the same tools that day.
+pub(crate) fn tools_id(server: Option<&Value>, day: &str, digests: &[String]) -> String {
+    let named = |key: &str| {
+        server
+            .and_then(|server| server.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let parts: String = [named("name"), named("version"), day]
+        .into_iter()
+        .chain(digests.iter().map(String::as_str))
+        .map(|part| stringify(part) + "\n")
         .collect();
-    format!("k/{digest}")
+    format!("t/{}", sha256(&parts))
 }
 
 /// A turn's event ID: its key with a conversation and a turnId, or else random.
@@ -226,6 +256,20 @@ pub(crate) fn short(value: Option<&Value>) -> Check<String> {
         Some(Value::String(text)) => Check::Valid(text.clone()),
         Some(_) => Check::Dropped("wrong_type"),
     }
+}
+
+/// A count: a whole number that isn't negative, however it is written (`3.0` is 3), and that
+/// JavaScript holds exactly.
+pub(crate) fn count(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|value| *value >= 0.0 && value.fract() == 0.0)
+                .map(|value| value as u64)
+        })
+        .filter(|count| *count as f64 <= MAX_SAFE_INTEGER)
 }
 
 fn boolean(value: Option<&Value>) -> Check<bool> {

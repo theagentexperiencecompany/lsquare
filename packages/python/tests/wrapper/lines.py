@@ -70,7 +70,10 @@ class Events:
 
 
 def client(**options: Any) -> tuple[LSquare, Events]:
+    """A client and the ingestion it sends to, one request at a time: with several, a later event can
+    arrive first, and the tests read them in order. The core's tests cover sending at once."""
     events = Events()
+    options.setdefault("max_concurrent_requests", 1)
     options.setdefault("api_key", "lsq_test_key")
     options.setdefault("endpoint", "http://localhost:1")
     return LSquare(_transport=events, **options), events

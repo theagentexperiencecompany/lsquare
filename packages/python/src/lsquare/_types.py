@@ -147,6 +147,14 @@ class ToolCallEvent(EventBase, total=False):
     toolDescription: str
     #: The server's instructions, as it gives them to clients: cut at 2,000 characters.
     serverInstructions: str
+    #: The names of the parameters the call passed, of those the tool declares, whether or not inputs
+    #: are recorded: never a value.
+    inputNames: List[str]
+    #: How many it passed that the tool doesn't declare: what an agent called them isn't recorded.
+    undeclaredInputs: int
+    #: Whether a completed call's result held nothing (``[]``, ``{"orders": [], "total": 0}``), whether
+    #: or not results are recorded.
+    emptyResult: bool
     extra: Literal["missing_tools"]
     #: What ``capture()`` sent from inside the call before the tool returned.
     agent: TurnFields
@@ -154,14 +162,69 @@ class ToolCallEvent(EventBase, total=False):
     identity: Literal["failed"]
 
 
-LSquareEvent = Union[TurnEvent, ToolCallEvent]
+class ConnectionEvent(EventBase, total=False):
+    """An organization's app asked the server for its tools: at most once a day (UTC) for an
+    organization from each process. It never has a ``userId``, a ``conversationId`` or ``metadata``."""
+
+    kind: Literal["connection"]
+    server: Named
+    client: Named
+    protocolVersion: str
+
+
+class ToolParameter(TypedDict, total=False):
+    """One parameter of a tool, as its input schema declares it."""
+
+    name: str
+    #: JSON Schema's type, or several joined by ``|``.
+    type: str
+    #: An array's: the type of its items.
+    items: str
+    required: Literal[True]
+    #: Cut at 300 characters. Left out where ``descriptions`` is off for the tool.
+    description: str
+    format: str
+    #: How many values it accepts, where the schema lists them: the values are never recorded.
+    enumCount: int
+
+
+class ToolAnnotations(TypedDict, total=False):
+    readOnlyHint: bool
+    destructiveHint: bool
+    idempotentHint: bool
+    openWorldHint: bool
+
+
+class ToolDefinition(TypedDict, total=False):
+    name: str
+    title: str
+    #: Cut at 1,000 characters. Left out, as the title is, where ``descriptions`` is off for the tool.
+    description: str
+    #: Absent where the schema doesn't say: ``[]`` is a tool that takes none.
+    parameters: List[ToolParameter]
+    annotations: ToolAnnotations
+
+
+class ToolsEvent(EventBase, total=False):
+    """Tools as the server listed them to an agent: the first time each process lists them on a day
+    (UTC), and when one changes. A long list takes several. It doesn't say who asked."""
+
+    kind: Literal["tools"]
+    server: Named
+    tools: List[ToolDefinition]
+
+
+LSquareEvent = Union[TurnEvent, ToolCallEvent, ConnectionEvent, ToolsEvent]
+EventKind = Literal["turn", "tool_call", "connection", "tools"]
 
 __all__ = [
     "BuildError",
     "CallError",
+    "ConnectionEvent",
     "DroppedReason",
     "ErrorCategory",
     "EventBase",
+    "EventKind",
     "Json",
     "LSquareEvent",
     "Named",
@@ -171,8 +234,12 @@ __all__ = [
     "SessionSource",
     "Status",
     "Task",
+    "ToolAnnotations",
     "ToolCall",
     "ToolCallEvent",
+    "ToolDefinition",
+    "ToolParameter",
+    "ToolsEvent",
     "TurnError",
     "TurnEvent",
     "TurnFields",

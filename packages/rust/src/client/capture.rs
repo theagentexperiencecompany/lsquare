@@ -350,15 +350,36 @@ impl Inner {
         }
     }
 
-    /// A turn of its own: built here and now, then queued, or handed to `before_send` first.
-    /// Returns it while it is still on its way.
+    /// A turn of its own. Returns it while it is still on its way.
     fn capture_turn(self: &Arc<Self>, input: &Value, depth: u8) -> Option<Followed> {
         let captured_at = iso(now_ms());
+        let build = |hook| build_turn(input, &captured_at, &self.context, hook, turn_event_id);
+        self.send_alone(Source::Capture, depth, build)
+            .filter(|turn| !turn.ended())
+    }
+
+    /// What a server's list of its tools gives to record. `None` when its event isn't queued, or
+    /// handed to `before_send`: it may be at a later list. Nothing is said of one after shutdown.
+    #[cfg(feature = "rmcp")]
+    pub(crate) fn announce(self: &Arc<Self>, listing: &crate::event::Listing) -> Option<Followed> {
+        let build = |hook| crate::event::build_listing(listing, &self.context, hook);
+        self.send_alone(Source::List, 0, build)
+            .filter(|event| !event.failed())
+    }
+
+    /// An event of its own, which is no call's: built here and now, then queued, or handed to
+    /// `before_send` first. Returns it once it is registered, however it ended since.
+    fn send_alone(
+        self: &Arc<Self>,
+        source: Source,
+        depth: u8,
+        build: impl FnOnce(bool) -> Built,
+    ) -> Option<Followed> {
         // The hook's time counts from here, whenever a runtime gets to start it.
         let deadline = by(self.before_send_timeout);
         let admitted = {
             let mut state = self.lock();
-            self.admission(&mut state, true)
+            self.admission(&mut state, source)
         };
         // Its place as the daily limit's check, if it was given it, is given back wherever this
         // ends before the event is registered with it.
@@ -370,20 +391,16 @@ impl Inner {
         let claim = claim.as_mut()?;
         let hook = self.before_send.clone();
         // Never sent unredacted: a failure here drops the event.
-        let built = catch_unwind(AssertUnwindSafe(|| {
-            build_turn(
-                input,
-                &captured_at,
-                &self.context,
-                hook.is_some(),
-                turn_event_id,
-            )
-        }));
+        let built = catch_unwind(AssertUnwindSafe(|| build(hook.is_some())));
+        let what = match source {
+            Source::Call | Source::Capture => "capture()",
+            Source::List => "A tool list",
+        };
         let refused = |error: Error| {
             let mut state = self.lock();
             // After shutdown that is what is said of it, once.
             if state.closed {
-                Self::refuse_closed(&mut state, true);
+                Self::refuse_closed(&mut state, source);
             } else {
                 state.report(error, None, 0);
             }
@@ -425,7 +442,7 @@ impl Inner {
             let check = claim.check.take();
             if state.closed {
                 Self::release_check(&mut state, check);
-                Self::refuse_closed(&mut state, true);
+                Self::refuse_closed(&mut state, source);
                 None
             } else {
                 self.register(&mut state, &event_id, estimate, check)
@@ -436,7 +453,7 @@ impl Inner {
         let on_its_way = building.followed();
         let Some(hook) = hook else {
             self.conclude(building, Ok(Some(draft)), None);
-            return Some(on_its_way).filter(|turn| !turn.ended());
+            return Some(on_its_way);
         };
         match self.runtime() {
             Some(runtime) => {
@@ -454,14 +471,14 @@ impl Inner {
                 Err(Some(Box::new(
                     Error::new(
                         ErrorCode::InternalError,
-                        "capture() found no Tokio runtime to wait for before_send on; the event was dropped.",
+                        format!("{what} found no Tokio runtime to wait for before_send on; the event was dropped."),
                     )
                     .about(&event_id),
                 ))),
                 None,
             ),
         }
-        Some(on_its_way).filter(|turn| !turn.ended())
+        Some(on_its_way)
     }
 }
 

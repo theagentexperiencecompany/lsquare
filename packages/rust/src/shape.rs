@@ -22,6 +22,8 @@ pub(crate) const LIMIT_RESULT: usize = 4_000;
 pub(crate) const LIMIT_INTENT: usize = 500;
 pub(crate) const LIMIT_DESCRIPTION: usize = 1_000;
 pub(crate) const LIMIT_INSTRUCTIONS: usize = 2_000;
+/// A listed tool's title, and the description of one of its parameters.
+pub(crate) const LIMIT_PARAMETER: usize = 300;
 pub(crate) const LIMIT_USER_AGENT: usize = 200;
 pub(crate) const MAX_ENTRIES: usize = 100;
 pub(crate) const MAX_LEVELS: usize = 10;

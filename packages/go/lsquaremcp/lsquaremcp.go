@@ -15,7 +15,8 @@
 //
 // Each call that reaches the middleware becomes one event: the tool and its description, the
 // server's instructions, the arguments, the result, how it ended and how long it took, and who
-// it was for. The tool runs
+// it was for. A tools/list gives events of its own, unless Options.Discovery is Off: that an
+// organization connected, and the tools as listed, never a value their schemas hold. The tool runs
 // unchanged, and its reply or error goes back as it came, but for what the extras do (see Extras):
 // a tool whose listed schema refuses the inputs it doesn't name takes two more, session_id and
 // intent, which never reach its handler, and its result may end with a line giving the agent a
@@ -77,15 +78,18 @@ const maxTools = 10_000
 
 // Options says what is recorded. The zero value records everything it can.
 type Options struct {
-	// Identify says who a call is for. The event waits for it up to a second after the tool
-	// returns. It runs alongside the tool, in its own goroutine, and doesn't delay the reply,
+	// Identify says who a call is for, and, when a client asks for the server's tools, which
+	// organization connected (see Discovery): call.Request says which of the two it is asked. For a
+	// call, the event waits for it up to a second after the tool returns. It runs alongside the tool, in its own goroutine, and doesn't delay the reply,
 	// unless the reply waits for the call's event (FlushBeforeReply, or Flush inside the tool):
 	// the reply then waits for it too, and its second is cut to the client's FlushTimeout when
 	// that is shorter. If it returns an error, panics, answers later than that or returns an
 	// invalid ID, the call is sent as limited diagnostics (its tool's name, status, duration and
 	// error category, with none of its content and no IDs of Identify's), unless a turn captured
 	// inside the call gives every ID field Identify last returned in time (a UserID before any),
-	// and the client reports identify_failed.
+	// and the client reports identify_failed. For a tools/list, it runs once the list is answered,
+	// for a second at most, and only the OrgID it returns is used: without one, or when it fails,
+	// nothing is recorded or reported, and one warning is logged.
 	//
 	// ctx is the context the call reached Instrument's middleware with: it has what MCP
 	// middleware added after Instrument put in it (that middleware runs first), and not what
@@ -130,10 +134,29 @@ type Options struct {
 	// tool's name and before the tool runs, though the instructions are the server's and the same
 	// for every tool: Off is the choice most servers have to make.
 	Instructions Choice
+	// Discovery says whether what the server's tools/list says is recorded: nil, all of it; Off,
+	// none, and a tools/list is then left as it is. It is four things, and never a value: not an
+	// argument, a result, a default, an example, or what an enum accepts.
+	//
+	//   - That an organization connected: when a client asks for the tools, Identify is asked who it
+	//     is for (see Call.Request), and the OrgID it gives is sent once a day (UTC), with what the
+	//     calling app and the server call themselves and the protocol version. Never a user, a
+	//     conversation or metadata. It is asked with an empty tool name.
+	//   - The tools, as the server lists them: name, title, description, parameters (name, type,
+	//     whether it is required, description, format and how many values its enum has) and MCP's
+	//     hints, once a day from each process and when one changes. It is asked with each tool's
+	//     name. A tool whose descriptions are off (Descriptions) has no title or description here,
+	//     and neither do its parameters.
+	//   - On each call, the names of the parameters it passed, of those its tool declares, and how
+	//     many others, whether or not its inputs are recorded. It is asked with the tool's name.
+	//   - On each completed call, whether its result held nothing, as [] or {"orders":[],"total":0}
+	//     do, whether or not its results are recorded. It is asked with the tool's name.
+	Discovery Choice
 
 	// Tools are the server's tools, as registered: a call's description comes from here until the
 	// server has listed that tool to a client, and from that listing afterwards. Without it, a
-	// call that comes before any listing has no description.
+	// call that comes before any listing has no description. So do the parameters its tool declares
+	// (Discovery), where the wrapper hasn't listed the tools itself.
 	Tools []*mcp.Tool
 	// ServerInfo is what the server calls itself, as given to mcp.NewServer. Without it, it is
 	// learned from the first initialize the server answers, which a client on protocol
@@ -151,7 +174,8 @@ type Options struct {
 
 	// FlushBeforeReply makes each call's reply wait for the call's event to be sent, up to the
 	// client's FlushTimeout, and for the turns captured inside the call: for a host that stops
-	// the process once it has replied. A tool that calls Flush makes its own reply wait so.
+	// the process once it has replied. A tool that calls Flush makes its own reply wait so. A
+	// tools/list's reply waits for its events in the same way (see Discovery).
 	FlushBeforeReply bool
 
 	// Extras turns off, each by itself, what the wrapper adds to the server's tools: the
@@ -161,7 +185,8 @@ type Options struct {
 }
 
 // Choice says which tools something is recorded for: a function that is asked once per call,
-// before the tool runs, so it must answer at once (the call waits for it). On records it for
+// before the tool runs, so it must answer at once (the call waits for it). Discovery and
+// Descriptions are also asked about each tool of a tools/list, before its reply. On records it for
 // every tool, Off for none. Nil is On, but for Options.Errors, where it leaves the choice to
 // Inputs and Results. If it panics, it isn't recorded for that call.
 type Choice func(toolName string) bool
@@ -172,8 +197,8 @@ func On(toolName string) bool { return true }
 // Off is the Choice that records it for no tool.
 func Off(toolName string) bool { return false }
 
-// Call is the call Identify is asked about. Its arguments, header and token are copies, which
-// the tool running alongside doesn't share, with one exception: the values inside
+// Call is the call Identify is asked about, or the tools/list. Its arguments, header and token are
+// copies, which the tool running alongside doesn't share, with one exception: the values inside
 // TokenInfo.Extra are the token's own.
 //
 // Header and TokenInfo are what the MCP SDK gives the tool for this request. Over Streamable
@@ -181,6 +206,10 @@ func Off(toolName string) bool { return false }
 // gives neither, so both are nil there, and only the context has the token of the request that
 // opened the connection.
 type Call struct {
+	// Request is what the client asked for: "tools/call", or "tools/list" when its app asks for the
+	// server's tools (see Options.Discovery), which names no tool: ToolName is then empty and
+	// Arguments an empty object, and the rest says who is asking.
+	Request  string
 	ToolName string
 	// Arguments are the arguments as the client sent them, before the SDK checked them: a copy
 	// of them all, whatever their size, made before the tool runs. They are without the
@@ -219,7 +248,10 @@ type instrumented struct {
 	listed map[string]string
 	// Each tool's description as registered (Options.Tools), until a listing says otherwise.
 	registered map[string]string
-	server     *jsonv.Object
+	// The parameters each tool declares as registered (Options.Tools), for its calls until this
+	// process sees it listed.
+	declared map[string][]string
+	server   *jsonv.Object
 	// The server's instructions for a call on a connection that wasn't given any: the ones
 	// Options said, or without them the ones the server last gave any client.
 	instructions string
@@ -324,14 +356,20 @@ func Instrument(server *mcp.Server, client *lsquare.Client, options *Options) {
 }
 
 func newInstrumented(client bridge.Client, options *Options) *instrumented {
-	w := &instrumented{client: client, listed: map[string]string{}, registered: map[string]string{}, connections: &connections{of: map[weak.Pointer[mcp.ServerSession]]*told{}}}
+	w := &instrumented{client: client, listed: map[string]string{}, registered: map[string]string{}, declared: map[string][]string{}, connections: &connections{of: map[weak.Pointer[mcp.ServerSession]]*told{}}}
 	if options != nil {
 		w.options = *options
 	}
 	w.extras = w.options.Extras
 	for _, tool := range w.options.Tools {
-		if tool != nil && tool.Name != "" && tool.Description != "" {
+		if tool == nil || tool.Name == "" {
+			continue
+		}
+		if tool.Description != "" {
 			w.registered[tool.Name] = tool.Description
+		}
+		if names := declaredNames(definitionOf(tool, false)); names != nil {
+			w.declared[tool.Name] = names
 		}
 	}
 	w.server = named(w.options.ServerInfo)
@@ -381,11 +419,15 @@ func (w *instrumented) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 // quietly runs a step of the wrapper's own: a bug in it must never reach the app's call. It is
 // reported, since the call's event is then lost.
 func (w *instrumented) quietly(step func()) {
+	w.quietlyAs("Recording a tool call failed unexpectedly; its event was dropped.", step)
+}
+
+func (w *instrumented) quietlyAs(message string, step func()) {
 	defer func() {
 		if recover() != nil {
 			func() {
 				defer func() { _ = recover() }()
-				w.client.Report(bridge.Report{Code: string(lsquare.CodeInternal), Message: "Recording a tool call failed unexpectedly; its event was dropped."})
+				w.client.Report(bridge.Report{Code: string(lsquare.CodeInternal), Message: message})
 			}()
 		}
 	}()
@@ -480,8 +522,11 @@ func (w *instrumented) description(toolName string) string {
 // puts it there; otherwise the one the connection's initialize negotiated, which can be older
 // than the one the client asked for.
 func (w *instrumented) protocolVersion(request *mcp.CallToolRequest) string {
-	version := request.ProtocolVersion()
-	session := request.Session
+	return w.versionOf(request.ProtocolVersion(), request.Session)
+}
+
+// versionOf is protocolVersion for any request, from the version the MCP SDK gives of it.
+func (w *instrumented) versionOf(version string, session *mcp.ServerSession) string {
 	if session == nil {
 		return version
 	}
@@ -507,7 +552,11 @@ func (w *instrumented) choose(choice Choice, option, toolName string) (recorded 
 	defer func() {
 		if recover() != nil {
 			recorded = false
-			w.client.WarnOnce(option+"-panicked", "[lsquare] The "+option+" function panicked: "+strings.ToLower(option)+" aren't recorded for the calls it answered that way.")
+			lost := strings.ToLower(option) + " aren't recorded for the calls it answered that way."
+			if option == "Discovery" {
+				lost = "what it was asked about isn't recorded."
+			}
+			w.client.WarnOnce(option+"-panicked", "[lsquare] The "+option+" function panicked: "+lost)
 		}
 	}()
 	return choice(toolName)
@@ -526,6 +575,10 @@ type running struct {
 	copied  bool
 	inputs  bool
 	results bool
+	// The names of the parameters it passed, when they are recorded and the tool's are known.
+	passed *passed
+	// Whether its result is empty is recorded.
+	finds bool
 	// The text of its failure is recorded: whole, or, without the inputs, less what it quotes of
 	// given, what the call was sent.
 	errors bool
@@ -1069,6 +1122,11 @@ func (w *instrumented) start(ctx context.Context, typed *mcp.CallToolRequest, no
 	if w.choose(w.options.Descriptions, "Descriptions", toolName) {
 		call.description = w.description(toolName)
 	}
+	if w.choose(w.options.Discovery, "Discovery", toolName) {
+		// Now: the tool may change the bytes it is given.
+		call.passed = w.passedNames(toolName, took.arguments)
+		call.finds = true
+	}
 	if w.choose(w.options.Instructions, "Instructions", toolName) {
 		call.instructions = w.serverInstructions(typed)
 	}
@@ -1096,7 +1154,12 @@ func (w *instrumented) start(ctx context.Context, typed *mcp.CallToolRequest, no
 // ClientInfo reads, without writing the metadata as JSON to read it back, as that does: a value
 // there that isn't plain data is left alone.
 func clientOf(request *mcp.CallToolRequest) *jsonv.Object {
-	if meta := request.Params.GetMeta(); meta != nil {
+	return clientFrom(request.Params.GetMeta(), request.Session)
+}
+
+// clientFrom is clientOf for any request, from its metadata and its connection.
+func clientFrom(meta mcp.Meta, session *mcp.ServerSession) *jsonv.Object {
+	if meta != nil {
 		switch info := meta[mcp.MetaKeyClientInfo].(type) {
 		case nil:
 		case *mcp.Implementation:
@@ -1123,8 +1186,8 @@ func clientOf(request *mcp.CallToolRequest) *jsonv.Object {
 			return nil
 		}
 	}
-	if request.Session != nil {
-		if params := request.Session.InitializeParams(); params != nil {
+	if session != nil {
+		if params := session.InitializeParams(); params != nil {
 			return named(params.ClientInfo)
 		}
 	}
@@ -1143,19 +1206,24 @@ func userAgentOf(request *mcp.CallToolRequest) string {
 
 // identify starts Identify, alongside the tool, with a copy of the call: nothing the tool holds.
 func (w *instrumented) identify(ctx context.Context, call *running, request *mcp.CallToolRequest, arguments []byte) {
-	hook := w.options.Identify
-	if hook == nil {
+	if w.options.Identify == nil {
 		return
 	}
-	answers := make(chan identified, 1)
-	gate := call.gate
-	call.identified = answers
-	release, ok := w.client.AcquireHook()
+	call.identified = make(chan identified, 1)
+	release, ok := w.client.AcquireHook(false)
 	if !ok {
-		at, _ := gate.returned(true, nil)
-		answers <- identified{why: "was skipped at the hook limit", at: at}
+		at, _ := call.gate.returned(true, nil)
+		call.identified <- identified{why: "was skipped at the hook limit", at: at}
 		return
 	}
+	w.ask(ctx, call, release, Call{Request: "tools/call", ToolName: call.toolName, Arguments: arguments}, request.Session, request.Extra)
+}
+
+// ask runs Identify in a goroutine of its own, with input and copies of what the request says of
+// who is calling. Its answer goes to call's channel, judged by call's gate; release gives back the
+// slot it was given of the hook limit, as Identify ends.
+func (w *instrumented) ask(ctx context.Context, call *running, release func(), input Call, session *mcp.ServerSession, extra *mcp.RequestExtra) {
+	hook, answers, gate := w.options.Identify, call.identified, call.gate
 	// The slot comes back whatever fails before Identify's goroutine has it.
 	started := false
 	defer func() {
@@ -1163,11 +1231,11 @@ func (w *instrumented) identify(ctx context.Context, call *running, request *mcp
 			release()
 		}
 	}()
-	input := Call{ToolName: call.toolName, Arguments: bytes.Clone(arguments)}
-	if request.Session != nil {
-		input.SessionID = request.Session.ID()
+	input.Arguments = bytes.Clone(input.Arguments)
+	if session != nil {
+		input.SessionID = session.ID()
 	}
-	if extra := request.Extra; extra != nil {
+	if extra != nil {
 		input.Header = extra.Header.Clone()
 		if token := extra.TokenInfo; token != nil {
 			copied := *token
@@ -1257,6 +1325,8 @@ type outcome struct {
 	// Whether the result is recorded.
 	recorded bool
 	result   *snapshot
+	// Whether a completed call's result held nothing; nil where that isn't recorded, or can't be told.
+	empty *bool
 }
 
 // finish reads how the call ended, and hands the rest to a goroutine of its own: nothing below
@@ -1425,6 +1495,8 @@ func (w *instrumented) outcomeOf(call *running, result *mcp.CallToolResult, err 
 				}
 			}
 		}
+	} else if call.finds && how.round != "input_required" {
+		how.empty = emptyResult(result)
 	}
 	return how
 }
@@ -2133,6 +2205,14 @@ func (w *instrumented) build(call *running, how outcome, took time.Duration) {
 	// The wrapper's own tool has the wrapper's description, which says nothing of the server.
 	if call.description != "" && !call.answered {
 		record.Set("toolDescription", jsonv.ValidString(call.description))
+	}
+	// Nor are the parameters of the wrapper's own tool the server's.
+	if call.passed != nil && !call.answered {
+		record.Set("inputNames", call.passed.names)
+		record.Set("undeclaredInputs", jsonv.Int(int64(call.passed.undeclared)))
+	}
+	if how.empty != nil && !call.answered {
+		record.Set("emptyResult", *how.empty)
 	}
 	if call.instructions != "" {
 		// Valid UTF-8 already: made so once, as they were noted.

@@ -33,6 +33,92 @@ func namedOf(object *jsonv.Object, key string) *Named {
 	return &Named{Name: textOf(named, "name"), Version: textOf(named, "version")}
 }
 
+// countOf is the count under a key: 0 without one.
+func countOf(object *jsonv.Object, key string) int {
+	value, _ := object.Get(key)
+	if number, ok := value.(jsonv.Num); ok {
+		return int(number.Float64())
+	}
+	return 0
+}
+
+// publicTools are an event's tools.
+func publicTools(list []any) []ToolDefinition {
+	out := make([]ToolDefinition, len(list))
+	for i, item := range list {
+		tool, _ := item.(*jsonv.Object)
+		out[i] = ToolDefinition{Name: textOf(tool, "name"), Title: textOf(tool, "title"), Description: textOf(tool, "description")}
+		if value, _ := tool.Get("parameters"); value != nil {
+			parameters, _ := value.([]any)
+			out[i].Parameters = make([]ToolParameter, len(parameters))
+			for j, item := range parameters {
+				parameter, _ := item.(*jsonv.Object)
+				required, _ := parameter.Get("required")
+				out[i].Parameters[j] = ToolParameter{
+					Name: textOf(parameter, "name"), Type: textOf(parameter, "type"), Items: textOf(parameter, "items"), Required: required == true,
+					Format: textOf(parameter, "format"), EnumCount: countOf(parameter, "enumCount"), Description: textOf(parameter, "description"),
+				}
+			}
+		}
+		value, _ := tool.Get("annotations")
+		hints, _ := value.(*jsonv.Object)
+		for key, hint := range out[i].Annotations.byName() {
+			value, _ := hints.Get(key)
+			if given, ok := value.(bool); ok {
+				*hint = &given
+			}
+		}
+	}
+	return out
+}
+
+// byName is where each hint is, by MCP's name of it.
+func (a *ToolAnnotations) byName() map[string]**bool {
+	return map[string]**bool{"readOnlyHint": &a.ReadOnlyHint, "destructiveHint": &a.DestructiveHint, "idempotentHint": &a.IdempotentHint, "openWorldHint": &a.OpenWorldHint}
+}
+
+// toolsList is the tools BeforeSend returned, for the SDK to check and shape as it did the
+// server's.
+func toolsList(tools []ToolDefinition) []any {
+	list := make([]any, len(tools))
+	texts := func(into *jsonv.Object, fields ...[2]string) {
+		for _, field := range fields {
+			if field[1] != "" {
+				into.Set(field[0], jsonv.ValidString(field[1]))
+			}
+		}
+	}
+	for i := range tools {
+		given := &tools[i]
+		tool := jsonv.NewObject()
+		texts(tool, [2]string{"name", given.Name}, [2]string{"title", given.Title}, [2]string{"description", given.Description})
+		if given.Parameters != nil {
+			parameters := make([]any, len(given.Parameters))
+			for j, item := range given.Parameters {
+				parameter := jsonv.NewObject()
+				texts(parameter, [2]string{"name", item.Name}, [2]string{"type", item.Type}, [2]string{"items", item.Items}, [2]string{"format", item.Format}, [2]string{"description", item.Description})
+				if item.Required {
+					parameter.Set("required", true)
+				}
+				if item.EnumCount > 0 {
+					parameter.Set("enumCount", jsonv.Int(int64(item.EnumCount)))
+				}
+				parameters[j] = parameter
+			}
+			tool.Set("parameters", parameters)
+		}
+		annotations := jsonv.NewObject()
+		for key, hint := range given.Annotations.byName() {
+			if *hint != nil {
+				annotations.Set(key, **hint)
+			}
+		}
+		tool.Set("annotations", annotations)
+		list[i] = tool
+	}
+	return list
+}
+
 // goValue is a JSON value as encoding/json would decode it: for metadata, whose values are plain.
 func goValue(value jsonv.Value) any {
 	switch v := value.(type) {
@@ -86,6 +172,25 @@ func publicEvent(event *jsonv.Object, limited bool) *Event {
 	}
 	if input, ok := event.Get("input"); ok {
 		out.Input = json.RawMessage(jsonv.Marshal(input))
+	}
+	if value, _ := event.Get("inputNames"); value != nil {
+		if names, ok := value.([]any); ok {
+			out.InputNames = make([]string, len(names))
+			for i, name := range names {
+				out.InputNames[i], _ = name.(string)
+			}
+		}
+	}
+	out.UndeclaredInputs = countOf(event, "undeclaredInputs")
+	if value, _ := event.Get("emptyResult"); value != nil {
+		if empty, ok := value.(bool); ok {
+			out.EmptyResult = &empty
+		}
+	}
+	if value, _ := event.Get("tools"); value != nil {
+		if tools, ok := value.([]any); ok {
+			out.Tools = publicTools(tools)
+		}
 	}
 	if value, _ := event.Get("result"); value != nil {
 		if result, ok := value.(*jsonv.Object); ok {
@@ -212,6 +317,21 @@ func hookOutput(event *Event) *jsonv.Object {
 	if event.Input != nil {
 		out.Set("input", rawValue(event.Input))
 	}
+	if event.InputNames != nil {
+		names := make([]any, len(event.InputNames))
+		for i, name := range event.InputNames {
+			names[i] = jsonv.ValidString(name)
+		}
+		out.Set("inputNames", names)
+	}
+	if event.UndeclaredInputs > 0 {
+		out.Set("undeclaredInputs", jsonv.Int(int64(event.UndeclaredInputs)))
+	}
+	if event.EmptyResult != nil {
+		out.Set("emptyResult", *event.EmptyResult)
+	}
+	// Read back only for a list of tools: none is a list of none.
+	out.Set("tools", toolsList(event.Tools))
 	if event.Result != nil {
 		result := jsonv.NewObject()
 		if event.Result.Content != nil {

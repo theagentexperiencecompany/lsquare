@@ -10,10 +10,11 @@ import (
 
 // Parts left out, in order, until an event fits: biggest and least needed first. A call's server
 // instructions and tool description go first of all: they are the same on every call of the
-// server or the tool, so nothing that only this call has is left out to make room for them.
+// server or the tool, so nothing that only this call has is left out to make room for them. The
+// names of its parameters go last: they say what a call was given when its input isn't recorded.
 var (
 	turnOrder = [][]string{{"toolCalls"}, {"answer"}, {"question"}, {"verification"}, {"latency"}}
-	callOrder = [][]string{{"serverInstructions"}, {"toolDescription"}, {"result"}, {"input"}, {"agent", "toolCalls"}, {"agent"}}
+	callOrder = [][]string{{"serverInstructions"}, {"toolDescription"}, {"result"}, {"input"}, {"agent", "toolCalls"}, {"agent"}, {"inputNames"}}
 )
 
 // Context is what every event needs, besides its content.
@@ -39,7 +40,7 @@ var agentFields = turnFields
 
 // Draft is an event on its way: built, maybe waiting for BeforeSend, then finished.
 type Draft struct {
-	// "turn" or "tool_call".
+	// "turn", "tool_call", "connection" or "tools".
 	Kind string
 	// The event as BeforeSend sees it, or as sent when there is none.
 	Event *jsonv.Object
@@ -131,8 +132,9 @@ func pending(draft *Draft, hook bool, ctx *Context) (*Draft, *Failure) {
 
 // BuildCall builds a call from its record: an object with callId, capturedAt, toolName,
 // toolDescription, serverInstructions, status, durationMs, ids, turnRef, server, client,
-// userAgent, protocolVersion, sessionId, sessionSource, input and result (each { value }), error, round, task, intent, extra, agent,
-// metadata and diagnostics. Values from the app or the client are checked and shaped here.
+// userAgent, protocolVersion, sessionId, sessionSource, input and result (each { value }), inputNames,
+// undeclaredInputs, emptyResult, error, round, task, intent, extra, agent, metadata and diagnostics.
+// Values from the app or the client are checked and shaped here.
 func BuildCall(record *jsonv.Object, ctx *Context, hook bool) (*Draft, *Failure) {
 	if !outlined(record) {
 		return nil, &Failure{Code: "invalid_input"}
@@ -245,7 +247,8 @@ func AfterHook(out *jsonv.Object, draft *Draft, ctx *Context) (*Draft, *Failure)
 	st.cuts = redactor.cuts
 	hookNotes := newNotes()
 	var event *jsonv.Object
-	if draft.Kind == "turn" {
+	switch draft.Kind {
+	case "turn":
 		head := jsonv.NewObject()
 		ids := jsonv.NewObject()
 		var turnID *string
@@ -273,7 +276,9 @@ func AfterHook(out *jsonv.Object, draft *Draft, ctx *Context) (*Draft, *Failure)
 		redactor.reserve(draft.identity)
 		mergeNotes(hookNotes, shaped.notes)
 		event = turnEvent(head, ids, shaped.fields, shaped.metadata, redactor, true)
-	} else {
+	case "connection", "tools":
+		event = reshapeListing(out, draft, st, hookNotes)
+	default:
 		shaped, tooLarge := reshapeCall(out, draft, st, hookNotes)
 		if tooLarge {
 			return nil, &Failure{Code: "too_large", Paths: []string{"metadata"}}
@@ -323,11 +328,17 @@ func finish(draft *Draft, final bool, ctx *Context) (*Draft, *Failure) {
 	if len(n.truncated) > 0 {
 		event.Set("truncated", n.truncatedList())
 	}
-	order := callOrder
-	if draft.Kind == "turn" {
-		order = turnOrder
+	var fits bool
+	switch draft.Kind {
+	case "turn":
+		fits = fit(event, ctx.MaxEventBytes, turnOrder, n)
+	case "connection":
+		fits = fit(event, ctx.MaxEventBytes, nil, n)
+	case "tools":
+		fits = fitTools(event, ctx.MaxEventBytes, n)
+	default:
+		fits = fit(event, ctx.MaxEventBytes, callOrder, n)
 	}
-	fits := fit(event, ctx.MaxEventBytes, order, n)
 	// A diagnostics event waiting for its hook is reduced after it, so its size doesn't count yet.
 	if !fits && !draft.diagnostics {
 		return nil, &Failure{Code: "too_large"}
@@ -526,10 +537,12 @@ func errorFields(fields *jsonv.Object, st *state, n *notes) *jsonv.Object {
 // intent and error first, as the smallest and most telling, then the input, the agent's turn and
 // the result. The tool's description and the server's instructions come last, in that order: they
 // are the same on every call, so they never take budget from what only this call has. Oversized
-// metadata drops the event, as for a turn, unless it's diagnostics, which leave it out.
+// metadata drops the event, as for a turn, unless it's diagnostics, which leave it out. The names
+// of its parameters, which are few and short, take none of the budget.
 func shapeCall(record, failure *jsonv.Object, category string, st *state, n *notes, diagnostic bool) (*jsonv.Object, bool) {
 	shaped := jsonv.NewObject()
 	shaped.Set("fixed", jsonv.NewObject())
+	shapeInputNames(record, shaped)
 	if task := taskValue(field(record, "task"), n, "task"); task != nil {
 		shaped.Set("task", task)
 	}
@@ -664,6 +677,7 @@ func reshapeCall(out *jsonv.Object, draft *Draft, st *state, n *notes) (*jsonv.O
 	fixed := jsonv.NewObject()
 	shaped.Set("fixed", fixed)
 	namedFields(out, fixed, n)
+	shapeInputNames(out, shaped)
 	if task := taskValue(field(out, "task"), n, "task"); task != nil {
 		shaped.Set("task", task)
 	}
@@ -911,6 +925,23 @@ func shapeBlock(value jsonv.Value, st *state, sized bool) *jsonv.Object {
 func callEvent(identity, shaped *jsonv.Object, r *Redactor, all bool) *jsonv.Object {
 	text := func(value any) jsonv.Value { return r.finalize(value, textField(all)) }
 	event := jsonv.Clone(identity).(*jsonv.Object)
+	if names, ok := field(shaped, "inputNames").([]any); ok {
+		out := make([]any, len(names))
+		for i, name := range names {
+			if text := name.(string); all {
+				out[i] = r.text(text, false)
+			} else {
+				out[i] = text
+			}
+		}
+		event.Set("inputNames", out)
+	}
+	if count, ok := shaped.Get("undeclaredInputs"); ok {
+		event.Set("undeclaredInputs", count)
+	}
+	if empty, ok := shaped.Get("emptyResult"); ok {
+		event.Set("emptyResult", empty)
+	}
 	if input, ok := shaped.Get("input"); ok {
 		event.Set("input", r.finalize(input, jsonField(all)))
 	}

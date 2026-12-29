@@ -201,7 +201,7 @@ def _noted(lsquare: Any, how: str, identify: Callable[..., Any]) -> tuple[Any, l
 
     tool(app, noted)
     handed: list[Any] = []
-    options: dict[str, Any] = {"extras": OFF, "identify": identify}
+    options: dict[str, Any] = {"extras": OFF, "identify": identify, "discovery": False}
     if how == "with wait_until":
         options["wait_until"] = handed.append
     if how == "with flush_before_reply":

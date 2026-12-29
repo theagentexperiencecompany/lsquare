@@ -54,7 +54,8 @@ async def test_on_trio_a_call_is_recorded_with_the_extras_and_identify() -> None
     await lsquare.aflush(timeout_ms=5_000)
     assert "intent" in (schema(listed["search"]).get("properties") or {})
     assert first.texts[0] == "found a" and second.texts == ["found b"]
-    one, two = events.calls()
+    # By what each asked for: the first one's event may still wait for identify's thread as the second's is built.
+    one, two = sorted(events.calls(), key=lambda event: event["input"]["query"])
     assert one["orgId"] == "org-trio" and one["userId"] == "user-trio" and one["intent"] == "on trio"
     assert one["input"] == {"query": "a"} and one["sessionSource"] == "issued"
     # The two calls' one ID, tied to the organization and the user identify gave.

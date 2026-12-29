@@ -23,6 +23,7 @@ from ._normalize import (
     Valid,
     app_ids,
     apply,
+    connection_id,
     finish_metadata,
     finish_turn_fields,
     id_value,
@@ -38,8 +39,10 @@ from ._normalize import (
     shape_turn,
     shape_turn_fields,
     short,
+    tools_id,
     turn_event_id,
 )
+from ._parameters import MAX_PARAMETERS, parameter_name
 from ._redact import JSON_FIELD, TEXT_FIELD, Redactor
 from ._shape import (
     LIMITS,
@@ -55,7 +58,8 @@ from ._shape import (
     shape_string,
     spend,
 )
-from ._types import ErrorCategory, Json, PatternName, Round, SdkInfo, SessionSource, Status
+from ._tools import finish_tools, shape_tools
+from ._types import ErrorCategory, EventKind, Json, PatternName, Round, SdkInfo, SessionSource, Status
 from ._values import MISSING, Missing, as_object, is_finite, is_safe_integer, join, js_number, pydantic_url, stand_in, text, utf16_length
 
 T = TypeVar("T")
@@ -64,7 +68,9 @@ T = TypeVar("T")
 TURN_ORDER: Final = (("toolCalls",), ("answer",), ("question",), ("verification",), ("latency",))
 #: A call's server instructions and its tool's description go first: they're the same on every call
 #: of the server or the tool, so nothing that only this call has is left out to make room for them.
-CALL_ORDER: Final = (("serverInstructions",), ("toolDescription",), ("result",), ("input",), ("agent", "toolCalls"), ("agent",))
+CALL_ORDER: Final = (("serverInstructions",), ("toolDescription",), ("result",), ("input",), ("agent", "toolCalls"), ("agent",), ("inputNames",))
+
+_ORDERS: Final[Mapping[EventKind, tuple[tuple[str, ...], ...]]] = {"turn": TURN_ORDER, "tool_call": CALL_ORDER}
 
 
 @dataclass
@@ -142,14 +148,47 @@ class CallRecord(_CallRecordRequired, total=False):
     #: The server's instructions, as it gives them to clients, read when the call came, when
     #: instructions are recorded.
     serverInstructions: Any
+    #: The parameters it passed, of those its tool declares, and how many others, when the tool's
+    #: are known.
+    inputNames: Sequence[str]
+    undeclaredInputs: int
+    #: Whether its result held nothing, when it completed.
+    emptyResult: bool
     extra: Literal["missing_tools"]
     #: What `capture()` sent from inside the call: from the client, a `Captured`, read and shaped then.
     agent: Mapping[str, Any]
     metadata: Any
 
 
+class _ConnectionRecordRequired(TypedDict):
+    capturedAt: str
+    #: `identify`'s, checked.
+    orgId: str
+
+
+class ConnectionRecord(_ConnectionRecordRequired, total=False):
+    """An organization its app listed the tools for, as the wrapper saw it."""
+
+    server: Any
+    client: Any
+    protocolVersion: Any
+
+
+class _ToolsRecordRequired(TypedDict):
+    capturedAt: str
+    tools: Sequence[Mapping[str, Any]]
+    #: Each tool's digest, in the same order, for the event's ID.
+    digests: Sequence[str]
+
+
+class ToolsRecord(_ToolsRecordRequired, total=False):
+    """Tools a server listed, as mcp/_catalog.py read them: not shaped or redacted yet."""
+
+    server: Any
+
+
 RECORD_FIELDS: Final = (
-    "callId", "capturedAt", "toolName", "toolDescription", "serverInstructions", "status", "durationMs", "ids", "turnRef", "server", "client", "userAgent", "protocolVersion",
+    "callId", "capturedAt", "toolName", "toolDescription", "serverInstructions", "inputNames", "undeclaredInputs", "emptyResult", "status", "durationMs", "ids", "turnRef", "server", "client", "userAgent", "protocolVersion",
     "sessionId", "sessionSource", "input", "result", "error", "round", "task", "intent", "extra", "agent", "metadata", "diagnostics",
 )  # fmt: skip
 _TURN_REF: Final = re.compile(r"k/[0-9a-f]{64}", re.ASCII)
@@ -160,7 +199,7 @@ CATEGORIES: Final = frozenset(["thrown", "tool_error", "protocol", "timeout"])
 class Draft:
     """An event on its way: built, maybe waiting for `before_send`, then finished."""
 
-    kind: Literal["turn", "tool_call"]
+    kind: EventKind
     #: The event as `before_send` sees it, or as sent when there is none.
     event: dict[str, Any]
     #: Keeps numbering across `before_send`.
@@ -274,6 +313,74 @@ def build_call(record: CallRecord | Mapping[str, Any], context: Context, hook: b
         ignored_fields={},
     )
     return _pending(_finish(draft, not hook, context), hook)
+
+
+def build_connection(record: ConnectionRecord, context: Context, hook: bool) -> Built:
+    """A connection, from the wrapper."""
+    notes = new_notes()
+    event = _listing_head("connection", record["capturedAt"], context)
+    event["orgId"] = record["orgId"]
+    _named_fields(record, event, notes)
+    event["eventId"] = connection_id(record["orgId"], event.get("server", {}).get("name"), record["capturedAt"][:10])
+    return _listing(event, Redactor(context.patterns, context.redact_keys), notes, context, hook)
+
+
+def build_tools(record: ToolsRecord, context: Context, hook: bool) -> Built:
+    """A list of tools, from the wrapper."""
+    notes = new_notes()
+    redactor = Redactor(context.patterns, context.redact_keys)
+    event = _listing_head("tools", record["capturedAt"], context)
+    _named_fields({"server": record.get("server")}, event, notes)
+    event["eventId"] = tools_id(event.get("server"), record["capturedAt"][:10], record["digests"])
+    tools = shape_tools(record["tools"], new_state(secret_keys=redactor.secret_key_matcher()), notes)
+    # The server's names too, which are never redacted: a placeholder in one is skipped.
+    redactor.reserve(event.get("server"))
+    redactor.reserve(tools)
+    event["tools"] = finish_tools(tools, redactor, not hook)
+    return _listing(event, redactor, notes, context, hook)
+
+
+def _listing_head(kind: EventKind, captured_at: str, context: Context) -> dict[str, Any]:
+    """What a connection and a list of tools start from."""
+    return {"eventId": "", "schemaVersion": 2, "kind": kind, "capturedAt": captured_at, "source": "live", "sdk": context.sdk}
+
+
+#: The fields of a connection and a list of tools that `before_send` may change.
+_LISTING_FIELDS: Final = ("server", "client", "protocolVersion", "tools")
+
+
+def _listing(event: dict[str, Any], redactor: Redactor, notes: Notes, context: Context, hook: bool) -> Built:
+    identity = {key: value for key, value in event.items() if key not in _LISTING_FIELDS}
+    # The organization's too, which is never redacted: a placeholder anywhere in the event is skipped.
+    redactor.reserve(identity)
+    draft = Draft(
+        kind=event["kind"],
+        event=event,
+        redactor=redactor,
+        identity=identity,
+        category=None,
+        agent_turn_id=None,
+        diagnostics=False,
+        notes=notes,
+        ignored_fields={},
+    )
+    return _pending(_finish(draft, not hook, context), hook)
+
+
+def _reshape_listing(out: Mapping[str, Any], draft: Draft, state: ShapeState, notes: Notes) -> dict[str, Any]:
+    """`before_send`'s output for a connection or a list of tools: its identity restored, the rest
+    checked and shaped again."""
+    event = dict(draft.identity)
+    given = read_fields(out, _LISTING_FIELDS, strict=True)
+    if draft.kind == "connection":
+        _named_fields(given, event, notes)
+        return event
+    _named_fields({"server": given.get("server")}, event, notes)
+    tools = shape_tools(given.get("tools"), state, notes)
+    draft.redactor.reserve(event.get("server"))
+    draft.redactor.reserve(tools)
+    event["tools"] = finish_tools(tools, draft.redactor, True)
+    return event
 
 
 @dataclass(frozen=True)
@@ -406,6 +513,8 @@ def after_hook(out: Mapping[str, Any], draft: Draft, context: Context) -> Built:
         _merge_notes(hook_notes, shaped.notes)
         head = {key: identity.get(key) for key in head_keys}
         event = _turn_event(head, ids, shaped.fields, shaped.metadata, redactor, True)
+    elif draft.kind != "tool_call":
+        event = _reshape_listing(out, draft, state, hook_notes)
     else:
         reshaped = _reshape_call(out, draft, state, hook_notes)
         if reshaped == "too_large":
@@ -441,7 +550,10 @@ def _finish(draft: Draft, final: bool, context: Context) -> Built:
         event["dropped"] = dict(notes.dropped)
     if notes.truncated:
         event["truncated"] = list(notes.truncated)
-    fits = _fit(event, context.max_event_bytes, TURN_ORDER if draft.kind == "turn" else CALL_ORDER, notes.truncated)
+    if draft.kind == "tools":
+        fits = _fit_tools(event, context.max_event_bytes, notes.truncated)
+    else:
+        fits = _fit(event, context.max_event_bytes, _ORDERS.get(draft.kind, ()), notes.truncated)
     # A diagnostics event waiting for its hook is reduced after it, so its size doesn't count yet.
     if not fits and not draft.diagnostics:
         return BuiltError("too_large", [])
@@ -464,6 +576,22 @@ def _fit(event: dict[str, Any], max_bytes: int, order: tuple[tuple[str, ...], ..
         event["truncated"] = list(truncated)
         fits = size_within(event, max_bytes) is not None
     return fits
+
+
+def _fit_tools(event: dict[str, Any], max_bytes: int, truncated: dict[str, None]) -> bool:
+    """Leaves out the parameters' descriptions, then the parameters, until a list of tools fits.
+    False if it never does."""
+    for path in ("tools.parameters.description", "tools.parameters"):
+        if size_within(event, max_bytes) is not None:
+            return True
+        for tool in event["tools"]:
+            if path == "tools.parameters":
+                tool.pop("parameters", None)
+            for parameter in tool.get("parameters", ()):
+                parameter.pop("description", None)
+        truncated[path] = None
+        event["truncated"] = list(truncated)
+    return size_within(event, max_bytes) is not None
 
 
 def _diagnostics(draft: Draft) -> dict[str, Any]:
@@ -552,6 +680,10 @@ class ShapedCall(_ShapedCallRequired, total=False):
     intent: Shaped
     toolDescription: Shaped
     serverInstructions: Shaped
+    #: Checked, not redacted yet.
+    inputNames: list[str]
+    undeclaredInputs: Union[int, float]
+    emptyResult: bool
     userAgent: Shaped
     agent: ShapedTurn
     metadata: Metadata
@@ -618,6 +750,20 @@ def _task_value(value: object, notes: Notes, path: str) -> dict[str, str] | None
     return None
 
 
+def _shape_input_names(source: Mapping[str, Any], shaped: ShapedCall) -> None:
+    """The names of a call's parameters, how many more it passed, and whether its result was empty, as
+    the wrapper or `before_send` gave them."""
+    names = source.get("inputNames")
+    if isinstance(names, (list, tuple)):
+        shaped["inputNames"] = [name for name in map(parameter_name, names) if name is not None][:MAX_PARAMETERS]
+    undeclared = js_number(source.get("undeclaredInputs"))
+    if undeclared is not None and is_safe_integer(undeclared) and undeclared > 0:
+        shaped["undeclaredInputs"] = undeclared
+    empty = source.get("emptyResult")
+    if isinstance(empty, bool):
+        shaped["emptyResult"] = empty
+
+
 def _error_fields(fields: Mapping[str, Any], state: ShapeState, notes: Notes, field: Callable[[str, Callable[[], Any]], Any]) -> ShapedCallError:
     """An error's message, type and code, as the app or the client gave them."""
     error: ShapedCallError = {}
@@ -656,6 +802,7 @@ def _shape_call(
     def field(name: str, run: Callable[[], T]) -> T:
         return shape_field(state, notes, name, run)
 
+    _shape_input_names(rec, shaped)
     task = _task_value(rec.get("task", MISSING), notes, "task")
     if task is not None:
         shaped["task"] = task
@@ -769,7 +916,7 @@ def _reshape_call(out: Mapping[str, Any], draft: Draft, state: ShapeState, notes
     # A field whose read raises drops the event, as for capture()'s fields.
     source = read_fields(
         out,
-        ("input", "result", "error", "intent", "toolDescription", "serverInstructions", "agent", "metadata", "task", "client", "server", "userAgent", "protocolVersion"),
+        ("input", "result", "error", "intent", "toolDescription", "serverInstructions", "inputNames", "undeclaredInputs", "emptyResult", "agent", "metadata", "task", "client", "server", "userAgent", "protocolVersion"),
         strict=True,
     )
     shaped: ShapedCall = {"fixed": {}}
@@ -777,6 +924,7 @@ def _reshape_call(out: Mapping[str, Any], draft: Draft, state: ShapeState, notes
     def field(name: str, run: Callable[[], T]) -> T:
         return shape_field(state, notes, name, run)
 
+    _shape_input_names(source, shaped)
     _named_fields(source, shaped["fixed"], notes)
     task = _task_value(source.get("task", MISSING), notes, "task")
     if task is not None:
@@ -1000,6 +1148,12 @@ def _call_event(identity: Mapping[str, Any], shaped: ShapedCall, redactor: Redac
         return redactor.finalize(value, text_scope)
 
     event: dict[str, Any] = dict(identity)
+    if "inputNames" in shaped:
+        event["inputNames"] = [redactor.text(name) for name in shaped["inputNames"]] if all_ else shaped["inputNames"]
+    if "undeclaredInputs" in shaped:
+        event["undeclaredInputs"] = shaped["undeclaredInputs"]
+    if "emptyResult" in shaped:
+        event["emptyResult"] = shaped["emptyResult"]
     if "input" in shaped:
         event["input"] = redactor.finalize(shaped["input"], replace(JSON_FIELD, all=all_))
     if "result" in shaped:
@@ -1062,11 +1216,15 @@ __all__ = [
     "CallRecord",
     "Captured",
     "CaptureUnread",
+    "ConnectionRecord",
     "Context",
     "Draft",
     "ShapedAgent",
+    "ToolsRecord",
     "after_hook",
     "build_call",
+    "build_connection",
+    "build_tools",
     "build_turn",
     "byte_size",
     "retained_bytes",

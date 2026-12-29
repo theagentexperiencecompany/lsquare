@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/theagentexperiencecompany/lsquare/packages/go/internal/bridge"
 )
 
 // Extras turns off, each by itself, what the wrapper adds to a server's tools. The zero value
@@ -228,7 +230,8 @@ func (w *instrumented) note(tools []*mcp.Tool, whole bool, since int) {
 
 // onList is one tools/list. The server's answer goes back as it came, but for the inputs the
 // wrapper adds to the schemas of the tools that take them, and get_more_tools at the end of its
-// last page, in a copy: nothing of the server's is changed.
+// last page, in a copy: nothing of the server's is changed. What it says is recorded as the server
+// gave it (see recordList), which the reply waits for only with Options.FlushBeforeReply.
 func (w *instrumented) onList(ctx context.Context, next mcp.MethodHandler, method string, request mcp.Request) (mcp.Result, error) {
 	result, err := next(ctx, method, request)
 	if err != nil {
@@ -238,13 +241,16 @@ func (w *instrumented) onList(ctx context.Context, next mcp.MethodHandler, metho
 	if !ok || page == nil {
 		return result, err
 	}
+	listed := time.Now()
+	asked, _ := request.(*mcp.ListToolsRequest)
+	var tracked bridge.Tracked
+	w.quietlyList(func() { tracked = w.recordList(ctx, asked, page, listed) })
 	reply := result
 	w.quietly(func() {
 		w.describe(page.Tools)
 		if !w.extras.any() {
 			return
 		}
-		asked, _ := request.(*mcp.ListToolsRequest)
 		first := asked == nil || asked.Params == nil || asked.Params.Cursor == ""
 		last := page.NextCursor == ""
 		if first && !last {
@@ -298,6 +304,9 @@ func (w *instrumented) onList(ctx context.Context, next mcp.MethodHandler, metho
 		copied.Meta = maps.Clone(page.Meta)
 		reply = &copied
 	})
+	if tracked != nil && w.options.FlushBeforeReply {
+		w.quietlyList(func() { w.client.Settle(ctx, tracked, nil, listed) })
+	}
 	return reply, err
 }
 

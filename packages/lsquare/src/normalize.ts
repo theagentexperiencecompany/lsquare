@@ -174,6 +174,23 @@ export function turnKey(orgId: string | undefined, conversationId: string, turnI
   return `k/${createHash('sha256').update(json, 'utf8').digest('hex')}`
 }
 
+/**
+ * A connection's event ID: `c/` and the SHA-256 of `[orgId, server name, day]` as compact JSON, a
+ * server without a name as null. The same from every process an organization connects to that day
+ * (UTC, `YYYY-MM-DD`), so they count once.
+ */
+export function connectionId(orgId: string, server: string | undefined, day: string): string {
+  const json = `[${JSON.stringify(orgId)},${JSON.stringify(server ?? null)},${JSON.stringify(day)}]`
+  return `c/${createHash('sha256').update(json, 'utf8').digest('hex')}`
+}
+
+/** A list of tools' event ID, from the server that listed them, the day and each tool's digest: the same from every process that lists the same tools that day. */
+export function toolsId(server: { name: string; version?: string } | undefined, day: string, digests: readonly string[]): string {
+  const hash = createHash('sha256')
+  for (const part of [server?.name ?? '', server?.version ?? '', day, ...digests]) hash.update(`${JSON.stringify(part)}\n`, 'utf8')
+  return `t/${hash.digest('hex')}`
+}
+
 /** A turn's event ID: its `k/` key with a conversation and a turnId, or else random. */
 export function turnEventId(ids: Ids, turnId: string | undefined): string {
   return ids.conversationId !== undefined && turnId !== undefined ? turnKey(ids.orgId, ids.conversationId, turnId) : randomUUID()

@@ -203,6 +203,13 @@ impl Ingestion {
             .flat_map(|request| request.events)
             .collect()
     }
+
+    /// The tool calls among them: what lists of tools give to record is left out.
+    pub fn calls(&self) -> Vec<Value> {
+        let mut events = self.events();
+        events.retain(|event| event["kind"] == "tool_call");
+        events
+    }
 }
 
 /// An error a client reported, with the event it was about.

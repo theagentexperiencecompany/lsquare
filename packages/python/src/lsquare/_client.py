@@ -32,6 +32,7 @@ from . import _event, _jsjson, _normalize, _redact, _url
 from ._runtime import StderrLogger, is_pyodide, logger_method, runtime_name
 from ._sending import Abort, Exchange, NetworkError, Reply, Resolver
 from ._threads import Interrupted, Pool, PrivateLoop, Scheduler, acknowledging, exiting, interrupts, schedule_on, start_thread
+from ._types import EventKind
 from ._version import __version__
 
 SDK_NAME = "lsquare"
@@ -268,10 +269,12 @@ def _enter_callback(depth: int, calls: contextvars.ContextVar[CallScope | None])
     calls.set(None)
 
 
-def _enqueue_from(client: LSquare, call: Mapping[str, Any], origin: Origin, diagnostic: LSquareError | None = None) -> None:
+def _enqueue_from(
+    client: LSquare, record: Mapping[str, Any], origin: Origin, diagnostic: LSquareError | None = None, kind: EventKind = "tool_call"
+) -> _Entry | None:
     """Run in a copy of the origin's context: queued as if from the call's own thread."""
     _depth.set(origin.depth)
-    client._enqueue("tool_call", call, origin.loop, origin.other_loop, diagnostic=diagnostic)
+    return client._enqueue(kind, record, origin.loop, origin.other_loop, diagnostic=diagnostic)
 
 
 @dataclass(eq=False)
@@ -365,7 +368,7 @@ class _Entry:
     #: Monotonic seconds at capture, for deadlines.
     created_at: float
     event_id: str
-    kind: str
+    kind: EventKind
     event: dict[str, Any] | None
     draft: Any
     bytes: int
@@ -451,20 +454,44 @@ class _Wait:
 
 @dataclass(eq=False)
 class _FinishingCall:
-    """A call that has replied, whose event the wrapper is still building."""
+    """A call that has replied, whose event the wrapper is still building, or a tool list whose
+    events may still come."""
 
     done: concurrent.futures.Future[None]
-    #: Its event's ID, which a flush reports it by while it is unbuilt.
+    #: Its event's ID, which a flush reports it by while it is unbuilt. A tool list's is only its own.
     call_id: str
     #: Where the call ran: a flush reports it from there while it is unbuilt, its context, depth
     #: and loop, as it reports a queued event from where that was captured.
     origin: Origin
+    #: A tool list's: it may give no event, so one that hasn't isn't counted or reported.
+    listing: bool = False
     finished: bool = False
-    #: Its event, once queued: kept so a flush counts it even after it leaves the queue.
-    entry: _Entry | None = None
+    #: Its events, once queued, a call's only one: kept so a flush counts them even after they
+    #: leave the queue.
+    entries: list[_Entry] = field(default_factory=list)
     #: Takes the call's deferred build and lets go of it, unbuilt: shutdown() ends it this way (see
     #: _shutdown_finish). None for a wrapper that gives none.
     discard: Callable[[], None] | None = None
+
+
+@dataclass(eq=False)
+class Discovery:
+    """What a client's servers have listed, and to whom: kept here since a stateless server's
+    instances each last one request. Each process has its own, so the events say the same thing with
+    the same ID, and LSquare counts them once."""
+
+    #: The day (UTC, `YYYY-MM-DD`) that `connections` and `tools` are of: both start again with the next.
+    day: str = ""
+    #: The organizations whose connection was queued today, each with its server.
+    connections: set[str] = field(default_factory=set)
+    #: The digests of the tools queued today, each with the name of the server that lists it.
+    tools: set[tuple[str | None, str]] = field(default_factory=set)
+    #: Held from looking one of these up until it is queued and added, so two lists at once, on
+    #: loops of their own, don't both send it. No other lock's holder takes it.
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    #: The names of the parameters each listed tool declares, by its server and name. Without the
+    #: lock: each step on it is one of a dict's.
+    parameters: dict[tuple[str | None, str], frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -571,6 +598,11 @@ class Internal:
         return self._client._identified
 
     @property
+    def discovery(self) -> Discovery:
+        """What the client's servers have listed, and to whom. The client's, so a fork resets it."""
+        return self._client._discovery
+
+    @property
     def closed(self) -> bool:
         """`shutdown()` has run: identify isn't called from here, and every event is dropped,
         which is reported once."""
@@ -612,6 +644,23 @@ class Internal:
             client._enqueue("tool_call", call, loop, diagnostic=diagnostic)
         except Exception:
             client._report(LSquareError("internal_error", "Recording a tool call failed unexpectedly; its event was dropped."))
+
+    def announce(self, kind: EventKind, record: Mapping[str, Any], listing: str, origin: Origin) -> _Entry | None:
+        """Queues what a tool list says, as if from `origin`: an organization that connected, or the
+        tools listed. `listing` is what it is tracked as. Returns the event's entry, for settled(),
+        or None when it isn't queued."""
+        client = self._client
+        try:
+            entry = origin.context.copy().run(_enqueue_from, client, record, origin, None, kind)
+            if entry is not None:
+                with client._lock:
+                    call = client._finishing_calls.get(listing)
+                    if call is not None:
+                        call.entries.append(entry)
+            return entry
+        except Exception:
+            client._report(LSquareError("internal_error", "Recording a tool list failed unexpectedly; its event was dropped."))
+            return None
 
     def identify(self, hook: Callable[..., Any], make_input: Callable[[Signal], Any], origin: Origin) -> HookRun | None:
         """Starts `identify` as a hook: a sync one on its own threads, an async one as a task on the
@@ -843,13 +892,16 @@ class Internal:
         finishing: concurrent.futures.Future[None],
         origin: Origin | None = None,
         discard: Callable[[], None] | None = None,
+        listing: bool = False,
     ) -> None:
         """A call whose event is still being built: flush() and shutdown() wait for it and count it.
         `origin`: where the call ran, by default the calling thread (see `origin()`). `discard`
         takes its deferred build and lets go of it unbuilt, `finishing` done: shutdown() calls it
         for one still unbuilt as it ends, before it stops the client's threads (py-mcp-19), and
-        this calls it at once, the shutdown reported, for one tracked once the client is closed."""
-        self._client._track(call_id, finishing, origin, discard)
+        this calls it at once, the shutdown reported, for one tracked once the client is closed.
+        `listing`: a tool list whose events may still come (see announce()), waited for too, but
+        most give none, so only those queued are counted."""
+        self._client._track(call_id, finishing, origin, discard, listing)
 
     def flush(self, timeout_ms: float) -> FlushResult:
         return self._client.flush(timeout_ms=timeout_ms)
@@ -1102,6 +1154,7 @@ class LSquare:
         #: `identify` hooks running now, and the ID fields the last successful one returned.
         self._identifying: dict[str, int] = {"active": 0}
         self._identified: dict[str, tuple[str, ...] | None] = {"keys": None}
+        self._discovery = Discovery()
         #: The `identify` hooks still running, for shutdown() to abort.
         self._identify_runs: set[HookRun] = set()
         self._generation = getattr(self, "_generation", 0) + 1
@@ -1625,8 +1678,10 @@ class LSquare:
             # them stop, rather than left armed on a loop or a timer, holding the call and its
             # result, to build an event that would only be dropped (py-mcp-19). Reported as
             # shutdown, once, as such a build would be: never as identify_failed (parity-25).
-            discards = [call.discard for call in self._finishing_calls.values() if call.entry is None and not call.finished and call.discard is not None]
-            if discards:
+            unbuilt = [call for call in self._finishing_calls.values() if (call.listing or not call.entries) and not call.finished]
+            discards = [call.discard for call in unbuilt if call.discard is not None]
+            # A tool list still waiting for identify may have had nothing to say: nothing is reported.
+            if any(call.discard is not None and not call.listing for call in unbuilt):
                 self._refuse_closed()
         for discard in discards:
             _quietly(discard)
@@ -1644,15 +1699,14 @@ class LSquare:
 
     def _add_calls(self, targets: list[_Entry], calls: list[_FinishingCall]) -> tuple[list[_FinishingCall], int]:
         """Adds the events these calls queued to `targets`. Returns (the calls still unbuilt, how
-        many were dropped before queued)."""
+        many were dropped before queued): neither for a tool list, which may have nothing to say."""
         seen = set(targets)
         unbuilt: list[_FinishingCall] = []
         dropped = 0
         for call in calls:
-            if call.entry is not None:
-                if call.entry not in seen:
-                    targets.append(call.entry)
-                    seen.add(call.entry)
+            if call.entries or call.listing:
+                targets.extend(entry for entry in call.entries if entry not in seen)
+                seen.update(call.entries)
             elif call.finished:
                 dropped += 1
             else:
@@ -1782,9 +1836,10 @@ class LSquare:
         finishing: concurrent.futures.Future[None],
         origin: Origin | None = None,
         discard: Callable[[], None] | None = None,
+        listing: bool = False,
     ) -> None:
         here = origin if origin is not None else self._lsquare_internal().origin()
-        call = _FinishingCall(done=finishing, call_id=call_id, origin=here, discard=discard)
+        call = _FinishingCall(done=finishing, call_id=call_id, origin=here, listing=listing, discard=discard)
         # Registered first, then checked, under the lock shutdown() closes the client under and
         # reads these calls under: a shutdown() before the registration is found closed here, one
         # after it finds the call, so none escapes it. A call registered with a closed client (its
@@ -1794,7 +1849,7 @@ class LSquare:
         with self._lock:
             self._finishing_calls[call_id] = call
             closed = self._closed and discard is not None
-            if closed:
+            if closed and not listing:
                 self._refuse_closed()
 
         def finished(_: Any) -> None:
@@ -1815,7 +1870,7 @@ class LSquare:
 
     def _enqueue(
         self,
-        kind: str,
+        kind: EventKind,
         input: Any,
         loop: asyncio.AbstractEventLoop | None = None,
         other_loop: bool | None = None,
@@ -1858,8 +1913,12 @@ class LSquare:
         try:
             if kind == "turn":
                 built = _event.build_turn(input, _iso_now(self._now()), self._context, hook)
-            else:
+            elif kind == "tool_call":
                 built = _event.build_call(input, self._context, hook)
+            elif kind == "connection":
+                built = _event.build_connection(input, self._context, hook)
+            else:
+                built = _event.build_tools(input, self._context, hook)
         except Exception:
             self._unbuilt(probe, say, LSquareError("redaction_failed", "Building the event failed; it was dropped, never sent unredacted."))
             return None
@@ -1926,7 +1985,7 @@ class LSquare:
                 if kind == "tool_call":
                     call = self._finishing_calls.get(entry.event_id)
                     if call is not None:
-                        call.entry = entry
+                        call.entries.append(entry)
                 if probe is not None and self._holdback is probe[0] and probe[0].check is probe[1]:
                     probe[0].check = entry
                     probe[0].next_check = self._clock() + QUOTA_PROBE_MS / 1000
@@ -3547,6 +3606,14 @@ def _not_json(constant: str) -> Any:
     raise ValueError(f"{constant} isn't JSON")
 
 
+#: Where the event IDs that don't come from a turn do.
+_ID_SOURCES: dict[Any, str] = {
+    "tool_call": "the call",
+    "connection": "from the organization, the server and the day, hashed",
+    "tools": "from the tools, the server and the day, hashed",
+}
+
+
 def _dry_run_summary(entry: _Entry) -> str:
     """One line per event: shape only, never content."""
     event = entry.event or {}
@@ -3554,12 +3621,14 @@ def _dry_run_summary(entry: _Entry) -> str:
     event_id = str(event.get("eventId", ""))
     summary: dict[str, Any] = {
         "kind": kind,
-        "eventId": "the call" if kind == "tool_call" else ("from turnId, hashed" if event_id.startswith("k/") else "random: no turnId"),
+        "eventId": _ID_SOURCES.get(kind) or ("from turnId, hashed" if event_id.startswith("k/") else "random: no turnId"),
         "fields": sorted(key for key in event if key not in _normalize.SDK_FIELDS),
         "bytes": entry.bytes,
     }
     if kind == "turn" and isinstance(event.get("toolCalls"), list):
         summary["toolCalls"] = len(event["toolCalls"])
+    if kind == "tools" and isinstance(event.get("tools"), list):
+        summary["tools"] = len(event["tools"])
     agent = event.get("agent")
     if kind == "tool_call" and isinstance(agent, dict) and isinstance(agent.get("toolCalls"), list):
         summary["toolCalls"] = len(agent["toolCalls"])

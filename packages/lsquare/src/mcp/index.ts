@@ -5,12 +5,14 @@
 import type { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { types } from 'node:util'
-import type { CallScope, Internal, LSquare } from '../client.js'
+import type { CallScope, Discovery, Internal, LSquare } from '../client.js'
 import type { CallIds, CallRecord } from '../event.js'
 import { blank, definedBelowObjectPrototype, hasOwn } from '../json.js'
-import type { ErrorCategory, LSquareError } from '../types.js'
+import type { ErrorCategory, LSquareError, ToolDefinition } from '../types.js'
 import { sentValues, withoutSent } from './blanking.js'
-import { advertise, idBlock, INTENT, listedOwnership, MISSING_TOOLS, missingToolsReply, missingToolsTool, newSessionId, type Ownership, SESSION_FORMAT, SESSION_ID, sameOwnership, toolOwnership } from './extras.js'
+import { definitionOf, keepParameters, keptParameters, onDay, parametersNamed, unsent } from './catalog.js'
+import { emptyResult } from './empty.js'
+import { advertise, idBlock, INTENT, listedOwnership, MISSING_TOOLS, missingToolsReply, missingToolsTool, newSessionId, type Ownership, parameterNames, SESSION_FORMAT, SESSION_ID, sameOwnership, toolOwnership } from './extras.js'
 import { describe, fresh, type Lists, mark, newLists, newWait, type Reader, type Snapshot, waitOnce, withSnapshot } from './lists.js'
 import { adopted, copied, declared, follow, own, read, silence } from './read.js'
 
@@ -41,13 +43,16 @@ export interface Identity {
 }
 
 export interface IdentifyInput {
+  /** What the client asked for: `tools/call`, or `tools/list`, when its app connects (see `discovery`). */
+  request?: 'tools/call' | 'tools/list'
+  /** `''` for a `tools/list`, which names no tool. */
   toolName: string
-  /** The arguments as the client sent them, before the MCP SDK checked them. */
+  /** The arguments as the client sent them, before the MCP SDK checked them; `{}` for a `tools/list`, which has none. */
   args: unknown
   /** The MCP SDK's request context: auth info, the HTTP request. Only the IDs returned are sent. */
   context: unknown
   /**
-   * Fires at the hook's deadline, 1 second after the tool returns (sooner when the reply waits for
+   * Fires at the hook's deadline, 1 second after the tool, or the list, returns (sooner when the reply waits for
    * the event, within a `flushTimeoutMs` above 0), if it is still running then. Once it has
    * answered, it never fires.
    */
@@ -55,7 +60,7 @@ export interface IdentifyInput {
 }
 
 export interface InstrumentOptions {
-  /** Who the call is for. Runs alongside the tool, never before it. */
+  /** Who the call is for. Runs alongside the tool, never before it, and when an app lists the tools (see `discovery`). */
   identify?: ((input: IdentifyInput) => Identity | null | undefined | Promise<Identity | null | undefined>) | undefined
   /** Record arguments: everywhere, nowhere, or for the tools it returns true for. */
   inputs?: boolean | ((toolName: string) => boolean) | undefined
@@ -79,6 +84,14 @@ export interface InstrumentOptions {
    * turns it off. Cut at 2,000 characters.
    */
   instructions?: boolean | undefined
+  /**
+   * Record who connects and what the server offers, from its `tools/list`: the organization
+   * `identify` gives, once a day; the tools as listed, with their parameters' names, types and
+   * descriptions, once a day and when they change; and on each call, the names of the parameters it
+   * passed and whether its result was empty. Never a value: not an argument, a result, a default, an
+   * example, or what an enum accepts. `false` turns it off.
+   */
+  discovery?: boolean | undefined
   /** The current request's `waitUntil` (Cloudflare Workers, Vercel): each call's sending is handed to it. */
   waitUntil?: ((promise: Promise<unknown>) => void) | undefined
   /** Wait for each call's event to be sent, up to `flushTimeoutMs`, before replying. */
@@ -163,6 +176,8 @@ interface Settings {
   descriptionsMode: 'off' | 'asked' | 'on'
   /** Each call carries the server's instructions: on unless passed as false. */
   instructions: boolean
+  /** Connections, the tools listed, the names of a call's parameters and whether it found anything: on unless passed as false. */
+  discovery: boolean
   waitUntil: InstrumentOptions['waitUntil']
   flushBeforeReply: boolean
   /** Each extra on unless passed as false: a high-level server's defaults. */
@@ -409,6 +424,8 @@ function readOptions(options: InstrumentOptions, internal: Internal): Settings {
     descriptions: choice('descriptions', descriptions),
     descriptionsMode: descriptions === false ? 'off' : typeof descriptions === 'function' ? 'asked' : 'on',
     instructions: option('instructions') !== false,
+    // A client from another copy of lsquare may not take what it records.
+    discovery: option('discovery') !== false && typeof internal.announce === 'function' && internal.discovery !== undefined,
     waitUntil: typeof waitUntil === 'function' ? (waitUntil as Settings['waitUntil']) : undefined,
     flushBeforeReply: flushBeforeReply && typeof waitUntil !== 'function',
     extras: { sessions: extra('sessions'), intent: extra('intent'), missingTools: extra('missingTools') },
@@ -427,8 +444,8 @@ function listLike(value: unknown): boolean {
 
 /**
  * Puts the wrapper in front of the current `tools/call` handler, unless it already is, and of
- * `tools/list` on a server with extras, or a low-level one whose tools' descriptions are recorded
- * (its listings are where they are), and watches `initialize` for the protocol version it
+ * `tools/list` where what it lists is recorded (`discovery`), on a server with extras, or on a
+ * low-level one whose tools' descriptions are (its listings are where they are), and watches `initialize` for the protocol version it
  * negotiates.
  */
 function arm(state: Instrumented): void {
@@ -442,7 +459,7 @@ function arm(state: Instrumented): void {
       handlers.set('tools/call', wrapper)
     }
     const list = handlers.get('tools/list')
-    if ((anyExtra(state.highExtras) || anyExtra(state.lowExtras) || listedDescriptions(state)) && list !== undefined && list !== state.list) {
+    if ((anyExtra(state.highExtras) || anyExtra(state.lowExtras) || listedDescriptions(state) || state.options.discovery) && list !== undefined && list !== state.list) {
       const original = list
       // Another tools/list handler: a snapshot read from the one before is out of date, and so are
       // the descriptions it listed.
@@ -817,12 +834,136 @@ function ownMissingTools(state: Instrumented): void {
 }
 
 /**
+ * One `tools/list`: the handler's page goes back with the extras, and what it says is recorded
+ * (see discover()), which the reply waits for only with flushBeforeReply, as a call's does.
+ */
+function onList(state: Instrumented, original: Handler, request: unknown, extra: unknown): unknown {
+  const listed = original(request, extra)
+  if (!state.options.discovery) return extended(state, request, extra, listed)
+  const answer = (page: unknown): unknown => {
+    const reply = extended(state, request, extra, page)
+    const sending = discover(state, request, extra, page)
+    return sending === undefined ? reply : sending.then(() => reply)
+  }
+  // Adopted once, here, as below: extended() is then given what it lists.
+  const adopting = adopted(listed, true)
+  return adopting ? adopting.then(answer) : answer(listed)
+}
+
+/** The contexts of the lists recorded: a `tools/list` handler set after the wrapper that calls it (middleware) runs it again, on the same request. */
+const discovered = new WeakSet<object>()
+
+/**
+ * Records what a page of a server's tools says, as its own handler gave it: the tools not sent yet
+ * today and, on the first page, that the organization `identify` gives has connected. In the
+ * background, handed to `waitUntil` where there is one. Returns what the reply waits for, with
+ * flushBeforeReply. Never throws.
+ */
+function discover(state: Instrumented, request: unknown, extra: unknown, page: unknown): Promise<void> | undefined {
+  try {
+    const { internal, options } = state
+    const { announce, clock, discovery } = internal
+    if (!announce || !discovery || internal.closed?.() === true) return undefined
+    if (typeof extra === 'object' && extra !== null) {
+      if (discovered.has(extra)) return undefined
+      discovered.add(extra)
+    }
+    const { waitUntil, flushBeforeReply } = options
+    const replyWaits = !waitUntil && flushBeforeReply
+    const listed = clock.now()
+    const sendBy = listed + (replyWaits ? internal.flushTimeoutMs : WAIT_UNTIL_MS)
+    const capturedAt = new Date().toISOString()
+    const server = declared(state.low, '_serverInfo')
+    const listing = randomUUID()
+    const queued: object[] = []
+    const queue: Queue = (event) => {
+      const entry = announce(event, listing)
+      if (entry) queued.push(entry)
+      return entry !== undefined
+    }
+    recordTools(state, discovery, page, { capturedAt, server }, queue)
+    const first = read(read(request, 'params'), 'cursor') === undefined
+    // As a call's event does, it waits for identify as long as the reply does, a second at most.
+    const identifyBy = Math.min(listed + IDENTIFY_WAIT_MS, replyWaits && internal.flushTimeoutMs > 0 ? sendBy : Number.POSITIVE_INFINITY)
+    const connecting = first && options.identify ? recordConnection(state, discovery, request, extra, { capturedAt, server }, identifyBy, queue) : undefined
+    if (connecting) internal.track(listing, connecting, true)
+    if ((!waitUntil && !replyWaits) || (!connecting && queued.length === 0)) return undefined
+    const sent = within(clock, Promise.resolve(connecting).then(() => internal.settled(undefined, Math.max(0, sendBy - clock.now()), queued)), sendBy)
+    if (!waitUntil) return sent
+    handOver(waitUntil, sent.then(() => internal.delivered()))
+  } catch {
+    // Unrecorded: the list goes back as it is.
+  }
+  return undefined
+}
+
+/** Queues an event of a list. False when it isn't. */
+type Queue = (event: Parameters<NonNullable<Internal['announce']>>[0]) => boolean
+
+/** The page's tools: their parameters kept for their calls, and those not sent yet today queued. */
+function recordTools(state: Instrumented, discovery: Discovery, page: unknown, head: { capturedAt: string; server: unknown }, queue: Queue): void {
+  const { descriptions, descriptionsMode } = state.options
+  // Asked only of a function: it may only know the server's tools, which these are.
+  const describes = (name: string) => descriptionsMode !== 'off' && descriptions(name)
+  const tools = (listEntries(own(page, 'tools')) ?? []).map((tool) => definitionOf(tool, describes)).filter((tool): tool is ToolDefinition => tool !== undefined)
+  const server = serverName(state.low)
+  keepParameters(discovery, server, tools)
+  onDay(discovery, head.capturedAt.slice(0, 10))
+  unsent(discovery, server, tools, (group, digests) => queue({ kind: 'tools', record: { ...head, tools: group, digests } }))
+}
+
+/**
+ * Asks `identify` which organization the list is for, and queues its connection, unless this
+ * process has today. A listing takes at most half of the hook limit, so calls always have theirs.
+ * What it learns of the ID fields stays out of what the client knows of a call's (see
+ * Internal.identified), which has arguments to find them in. Never rejects.
+ */
+async function recordConnection(
+  state: Instrumented,
+  discovery: Discovery,
+  request: unknown,
+  extra: unknown,
+  head: { capturedAt: string; server: unknown },
+  deadline: number,
+  queue: Queue,
+): Promise<void> {
+  const { internal, low } = state
+  try {
+    if (internal.identifying.active * 2 >= internal.maxConcurrentHooks) return
+    // Read now: a reconnect while identify runs doesn't change them.
+    const client = clientInfo(low, request, extra)
+    const version = protocolVersion(state, request, extra)
+    const asked: Asked = { identified: undefined, late: { passed: false, by: undefined }, abort: undefined }
+    ask(state, asked, { request: 'tools/list', toolName: '', args: {}, context: extra }, { keys: undefined })
+    const identified = await identityBy(internal.clock, asked, deadline)
+    if (!identified || internal.closed?.() === true) return
+    const orgId = identified.ok ? identified.ids.orgId : undefined
+    if (orgId === undefined) {
+      const why = identified.ok ? 'gave no orgId' : identified.why
+      internal.warnOnce('connection-unidentified', `[lsquare] identify ${why} for a tools/list, which has no tool name or arguments: an organization that connects isn't recorded until its first call.`)
+      return
+    }
+    const day = head.capturedAt.slice(0, 10)
+    const key = JSON.stringify([orgId, serverName(low) ?? null])
+    // One that answered past midnight is of the day before, which may be recorded no longer: queued all the same.
+    if (discovery.day === day && discovery.connections.has(key)) return
+    if (!queue({ kind: 'connection', record: { ...head, orgId, client, protocolVersion: version } }) || discovery.day !== day) return
+    if (discovery.connections.size >= MAX_CONNECTIONS) discovery.connections.clear()
+    discovery.connections.add(key)
+  } catch {
+    // Unrecorded: nothing waits on it but the flushes, which then go on.
+  }
+}
+
+/** The organizations a process remembers as recorded today. Past it, it starts over: their events have the same IDs, so none counts twice. */
+const MAX_CONNECTIONS = 10_000
+
+/**
  * The extras added to a copy of the tool list, never to the developer's definitions. On a
  * low-level server the page waits for the snapshot, at most a second, and its tools' descriptions
  * are noted as it goes by, with or without extras. Any failure gives the list as it came.
  */
-function onList(state: Instrumented, original: Handler, request: unknown, extra: unknown): unknown {
-  const listed = original(request, extra)
+function extended(state: Instrumented, request: unknown, extra: unknown, listed: unknown): unknown {
   try {
     // A thenable is adopted once, by the wrapper, as the SDK's dispatch adopts a handler's answer,
     // by a resolve function (see adopted()), and the SDK given what it lists: an own `then` of a
@@ -838,9 +979,9 @@ function onList(state: Instrumented, original: Handler, request: unknown, extra:
       return adopting ? adopting.then((page) => noted(state, page)) : noted(state, listed)
     }
     const first = read(read(request, 'params'), 'cursor') === undefined
-    const extended = (page: unknown) => withSnapshot(state.lists, readerOf(state), extra, (snapshot) => withLowExtras(state, page, snapshot, first)).catch(() => page)
+    const waited = (page: unknown) => withSnapshot(state.lists, readerOf(state), extra, (snapshot) => withLowExtras(state, page, snapshot, first)).catch(() => page)
     const adopting = adopted(listed, true)
-    return adopting ? adopting.then(extended) : extended(listed)
+    return adopting ? adopting.then(waited) : waited(listed)
   } catch {
     return listed
   }
@@ -1171,7 +1312,13 @@ function protocolSession(state: Instrumented, version: unknown, extra: unknown, 
 /** What dry run says of a server: what it records, and what the extras can change. */
 function dryRun(state: Instrumented): Record<string, unknown> {
   // No prototype, as what it describes: written as JSON only, its fields added by assignment.
-  const line: Record<string, unknown> = blank({ server: serverName(state.low) ?? 'unnamed', level: state.high ? 'high' : 'low', records: 'every tools/call' })
+  const { discovery, identify } = state.options
+  const line: Record<string, unknown> = blank({
+    server: serverName(state.low) ?? 'unnamed',
+    level: state.high ? 'high' : 'low',
+    records: 'every tools/call',
+    discovery: discovery ? `the tools listed, the names of the parameters a call passes, whether its result was empty${identify ? ', and the organizations that connect' : ''}` : 'off',
+  })
   if (!state.high) {
     const extras = state.lowExtras
     if (!anyExtra(extras)) {
@@ -1218,7 +1365,21 @@ function dryRun(state: Instrumented): Record<string, unknown> {
 /** What `identify` gave, or why it didn't. */
 type Identified = { ok: true; ids: CallIds; metadata: unknown } | { ok: false; why: string }
 
-interface Running {
+/** A run of `identify`, for a call or a tool list. */
+interface Asked {
+  identified: Promise<Identified> | undefined
+  /**
+   * identify's deadline passed: whatever it gives later is ignored. An object of its own, so what
+   * waits on identify (see identified()) holds it, and not the call. `by` is that deadline, once
+   * the tool has returned: an answer that settles past it is late too, though the timer that
+   * marks it hasn't run yet (the event loop was blocked meanwhile).
+   */
+  late: { passed: boolean; by: number | undefined }
+  /** Aborts `identify` at its deadline. */
+  abort: AbortController | undefined
+}
+
+interface Running extends Asked {
   scope: CallScope
   /** When the call arrived, on the client's clock, as are all the wrapper's times (see Internal.clock). */
   started: number
@@ -1234,6 +1395,8 @@ interface Running {
   sent: string[] | undefined
   /** The tool's description as agents were listed it when the call arrived, when it is recorded and known. */
   description: string | undefined
+  /** The parameters it passed, when they are recorded and the tool's are known. */
+  passed: { names: string[]; undeclared: number } | undefined
   /** The server's instructions when the call arrived, when they are recorded and it has some. */
   instructions: string | undefined
   /** Who called and how, read when the call arrived: a reconnect meanwhile doesn't change them. */
@@ -1251,16 +1414,6 @@ interface Running {
   /** How the call is grouped, decided when the tool returns. */
   session: { id: string; source: 'sent' | 'protocol' | 'issued' } | undefined
   identifyStarted: boolean
-  identified: Promise<Identified> | undefined
-  /**
-   * identify's deadline passed: whatever it gives later is ignored. An object of its own, so what
-   * waits on identify (see identified()) holds it, and not the call. `by` is that deadline, once
-   * the tool has returned: an answer that settles past it is late too, though the timer that
-   * marks it hasn't run yet (the event loop was blocked meanwhile).
-   */
-  late: { passed: boolean; by: number | undefined }
-  /** Aborts `identify` at its deadline. */
-  abort: AbortController | undefined
 }
 
 /** How the call ended, read when it ended. */
@@ -1271,6 +1424,8 @@ interface Outcome {
   task?: { id: unknown; status: unknown }
   /** The result is recorded. */
   result: boolean
+  /** Whether a completed call's result held nothing, where that is recorded. */
+  empty?: boolean | undefined
 }
 
 /**
@@ -1458,6 +1613,8 @@ function start(state: Instrumented, prepared: Prepared, extra: unknown, arrived:
     // Asked of every call, as the other two. The wrapper's own get_more_tools has none: its text
     // is LSquare's, the same on every server.
     description: state.options.descriptions(toolName) && !prepared.answer ? descriptionOf(state, toolName) : undefined,
+    // Nor are its parameters the server's. Read now, as the arguments are above.
+    passed: state.options.discovery && !prepared.answer ? passedNames(state, toolName, args) : undefined,
     // The server's, whichever tool is called: get_more_tools' calls carry them too.
     instructions: state.options.instructions ? instructionsOf(state) : undefined,
     client: clientInfo(state.low, request, extra),
@@ -1472,6 +1629,25 @@ function start(state: Instrumented, prepared: Prepared, extra: unknown, arrived:
     identified: undefined,
     late: { passed: false, by: undefined },
     abort: undefined,
+  }
+}
+
+/**
+ * The names of the parameters a call passed, of those its tool declares: as a high-level server
+ * has it registered, or as this process last listed it. How many it passed of others is all that
+ * is said of them: an agent made their names up, perhaps from what it was asked. Undefined when
+ * the tool's aren't known. Never throws.
+ */
+function passedNames(state: Instrumented, toolName: string, args: unknown): Running['passed'] {
+  try {
+    const tool = highMode(state) ? own(declared(state.high, '_registeredTools'), toolName) : undefined
+    const registered = tool === undefined ? undefined : parameterNames(declared(tool, 'inputSchema'))
+    const { discovery } = state.internal
+    const kept = registered || !discovery ? undefined : keptParameters(discovery, serverName(state.low), toolName)
+    const known = registered ?? (kept && new Set(kept))
+    return known && parametersNamed(known, args)
+  } catch {
+    return undefined
   }
 }
 
@@ -1735,8 +1911,7 @@ function startIdentify(state: Instrumented, call: Running, extra: unknown): void
 function begin(state: Instrumented, call: Running, extra: unknown): void {
   if (call.identifyStarted) return
   call.identifyStarted = true
-  const hook = state.options.identify
-  if (!hook) return
+  if (!state.options.identify) return
   const { internal } = state
   // After shutdown() it isn't called: the call's event is dropped, which the client reports once,
   // as shutdown, never as a hook limit it didn't reach (parity-25).
@@ -1746,8 +1921,16 @@ function begin(state: Instrumented, call: Running, extra: unknown): void {
     call.identified = Promise.resolve({ ok: false, why: 'skipped at the hook limit' })
     return
   }
+  ask(state, call, { request: 'tools/call', toolName: call.toolName, args: call.args, context: extra }, internal.identified)
+}
+
+/** Runs `identify` for `asked`, whose result `learned` keeps the ID fields of, taking a slot of the hook limit until it settles. */
+function ask(state: Instrumented, asked: Asked, input: Omit<IdentifyInput, 'signal'>, learned: Internal['identified']): void {
+  const { internal } = state
+  const hook = state.options.identify as NonNullable<Settings['identify']>
+  const slots = internal.identifying
   const abort = new AbortController()
-  call.abort = abort
+  asked.abort = abort
   slots.active++
   let running: Promise<unknown>
   try {
@@ -1755,11 +1938,11 @@ function begin(state: Instrumented, call: Running, extra: unknown): void {
     // with is never run by the SDK, at once, as the methods called on it below would run it.
     // Adopted inside the callback: the `then` that runs, in a job, is identify's own code, run
     // as identify is, one level deeper and outside the call.
-    running = follow(internal.callback(() => Promise.resolve(hook({ toolName: call.toolName, args: call.args, context: extra, signal: abort.signal }))))
+    running = follow(internal.callback(() => Promise.resolve(hook({ ...input, signal: abort.signal }))))
   } catch (error) {
     running = Promise.reject(error)
   }
-  call.identified = identified({ identifying: slots, identified: internal.identified, validId: internal.validId, clock: internal.clock }, running, call.late)
+  asked.identified = identified({ identifying: slots, identified: learned, validId: internal.validId, clock: internal.clock }, running, asked.late)
 }
 
 /** What of the client waits on a running `identify`: the hook limit's count, the ID fields last learned, the ID check and the clock. */
@@ -1827,7 +2010,7 @@ function checkIdentity(validId: Internal['validId'], value: unknown): Identified
  * one that answered in time never sees its signal fire. One that answered past it is late, though
  * the deadline's timer hadn't run when its answer was seen.
  */
-async function identityBy(clock: Internal['clock'], call: Running, deadline: number): Promise<Identified | undefined> {
+async function identityBy(clock: Internal['clock'], call: Asked, deadline: number): Promise<Identified | undefined> {
   if (!call.identified) return undefined
   // For identified(), which checks an answer against it as it settles.
   call.late.by = deadline
@@ -1982,6 +2165,11 @@ function buildRecord(
   if (call.extras.intent !== undefined) record.intent = call.extras.intent
   if (call.description !== undefined) record.toolDescription = call.description
   if (call.instructions !== undefined) record.serverInstructions = call.instructions
+  if (call.passed) {
+    record.inputNames = call.passed.names
+    record.undeclaredInputs = call.passed.undeclared
+  }
+  if (outcome.empty !== undefined) record.emptyResult = outcome.empty
   if (call.extras.answer) record.extra = 'missing_tools'
   if (call.inputs) record.input = { value: call.args }
   if (outcome.error) record.error = call.text === 'blanked' ? blanked(outcome.error, call.sent) : outcome.error
@@ -2047,6 +2235,8 @@ function outcomeOf(state: Instrumented, call: Running, result: unknown, thrown: 
       }
       outcome.error = error
     }
+  } else if (state.options.discovery && !call.extras.answer && !outcome.task && outcome.round !== 'input_required') {
+    outcome.empty = emptyResult(result)
   }
   return outcome
 }

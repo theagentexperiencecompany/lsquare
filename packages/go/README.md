@@ -12,6 +12,8 @@ LSquare is an invite-only beta, so [request access](https://lsquare.io) to get a
 - Three [extras](#the-extras), on by default: calls grouped into tasks, why each call was made,
   and what agents looked for and didn't find. They are the one thing that changes what your
   server shows its callers ([what they change](#what-the-defaults-change-in-your-server)).
+- It also records who connects, and which tools your server lists, on by default: never a value
+  ([what that sends](#who-connects-and-what-theyre-offered)).
 - `Capture` records an agent's turn, outside MCP, and never waits on the network
   ([agent turns](#agent-turns)).
 - `Flush` waits up to 2 seconds by default: for events to be sent, then for `OnError` and the
@@ -90,10 +92,11 @@ A server with one tool, served over HTTP on your machine, and one call to it wit
    The reply is your tool's result, followed by one line that gives the caller a task ID to send
    on its later calls, since this one came without any: one of [the extras](#the-extras). The
    server's terminal shows one line for the call's event: its fields and size, never its content
-   or IDs.
+   or IDs. (An app that lists the tools gives a line for
+   [those](#who-connects-and-what-theyre-offered) too.)
 
    ```
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName","userAgent"],"bytes":672}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName","userAgent"],"bytes":714}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -131,14 +134,16 @@ inside it, so what it changes in a reply is recorded. Middleware you add after r
 it puts in the context reaches `Identify`, and a call it refuses is never recorded.
 
 Each `tools/call` that reaches the middleware becomes one `tool_call` event: the tool's name and
-description, the server's instructions, the call's arguments (`input`), its result, how it ended
+description, the server's instructions, the call's arguments (`input`) and which of the tool's
+parameters they are (`inputNames`), its result and whether it was empty (`emptyResult`), how it ended
 (`status`, and an `error` with its `category`), how long it took, the calling app and protocol
 version, over HTTP the request's `User-Agent`, the IDs `Identify` returns, and, with the extras, the task the call belongs to and why it
 was made. Results are
 sent by default, each string cut at 4,000 characters and files kept as their size only; turn inputs
 or results off everywhere, or for chosen tools, with `Inputs` and `Results`. An event that can't
 be kept is dropped and reported to `OnError`, as when the queue is full. After `Shutdown`, calls
-run unrecorded, which is reported once.
+run unrecorded, which is reported once. Each `tools/list` can give events of its own
+([below](#who-connects-and-what-theyre-offered)).
 
 The tool runs unchanged, and its reply or error goes back as it came, but for what
 [the extras](#what-the-defaults-change-in-your-server) do. Before the tool, the wrapper
@@ -146,10 +151,10 @@ reads the call (its tool, the calling app, its `User-Agent`, the protocol versio
 are recorded (up to 256 KB; larger ones are read as the tool returns), or when
 [`Errors`](#why-a-call-failed-with-inputs-or-results-off) may have to take them out of a failure's
 text (larger ones are read then), copies them all for `Identify` when you set one, and asks your
-`Inputs`, `Results`, `Errors`, `Descriptions` and `Instructions` functions, which must answer at
-once. As the tool returns, it reads how the call ended and notes what the result holds. The event
-is built from there, in a goroutine of its own, so the reply doesn't wait for `Identify`, redaction
-or the network, unless it is asked to ([inside a tool](#inside-a-tool)). A call the SDK refuses before the middleware, such as one whose JSON it can't
+`Inputs`, `Results`, `Errors`, `Descriptions`, `Instructions` and `Discovery` functions, which must
+answer at once. As the tool returns, it reads how the call ended and notes what the result holds.
+The event is built from there, in a goroutine of its own, so the reply doesn't wait for `Identify`,
+redaction or the network, unless it is asked to ([inside a tool](#inside-a-tool)). A call the SDK refuses before the middleware, such as one whose JSON it can't
 read, makes no event.
 
 The calling app (`client`) is the name the MCP client gives itself. A client on a protocol version
@@ -179,6 +184,53 @@ To read a call, the wrapper runs as little of your code as it can:
   `As` and `Unwrap` methods; the MCP SDK then does the same to write the reply. An error whose
   methods answer differently each time they are called gives the event one answer and the client
   the next.
+
+### Who connects, and what they're offered
+
+An app asks a server for its tools when it connects, before any call. From that list the wrapper
+records two events of their own, and the names of its parameters on each call's. It also says
+whether each call found anything:
+
+- **`connection`**: the organization [`Identify`](#who-the-call-is-for) gives, the calling app, the
+  server and the protocol version, once a day per organization and server. So you can tell an
+  organization that connected and never called a tool from one that never connected. It never has the
+  `UserID`, `ConversationID` or `Metadata` that `Identify` gives. Without an `Identify` there is none.
+- **`tools`**: each tool as your server lists it: its name, title, description, parameters (name,
+  type, whether it's required, description, format, and how many values it allows) and MCP's four
+  hints, once a day and when it changes. It says nothing of who asked.
+- **On each `tool_call`**: `inputNames`, which of its tool's parameters the call passed, and
+  `undeclaredInputs`, how many others it made up, whose names aren't sent. With `Inputs` off too:
+  they are names from your own schema.
+- **`emptyResult`, on each completed `tool_call`:** whether the tool found nothing, as with `[]` or
+  `{"orders": [], "total": 0}`. With `Results` off too: a yes or no, worked out on your server. A zero
+  on its own (`{"balance": 0}`) is an answer, and so is a sentence like "No orders found".
+
+Never a value: not an argument, a result, a default, an example, a constant or an allowed value from a
+schema. The list goes back as it did before, without waiting (with `FlushBeforeReply`, it waits for
+its events as a call's reply does). What is recorded is what your own server answered, before
+[the extras](#the-extras) are added to it.
+
+`Discovery: lsquaremcp.Off` turns all of it off: nothing is recorded from a tool list, `Identify`
+isn't asked about one, and calls don't name their parameters or say whether they found anything. A
+function of your own is asked with each tool's name, for its listing and its calls, and with `""`
+for the connection. Turn it off if
+your tools' names or parameters are private, or hold something of a customer's: `Descriptions`
+covers their texts alone (a tool's title and its parameters' descriptions with its own).
+
+- **Once a day** is per process, by UTC day, whichever of its server objects list the tools, as long
+  as they share a client. The connection another process records has the same ID, so LSquare counts it
+  once.
+- **Parameters** are the schema's top-level ones, at most 100 a tool, in the order they are listed. A
+  tool whose schema is a union or a reference has none, and one that takes nothing an empty list. A
+  process sends at most 2,000 tools a day, so a server that writes its tools anew for each user
+  doesn't fill your quota.
+- **A call's names** go by the tool as this process last listed it, or else as the wrapper learned it
+  ([below](#how-the-wrapper-knows-your-tools)) or as given in `Tools`. Where none of these has the
+  tool's parameters the call has neither field, nor does a call to `get_more_tools` or one sent as
+  limited diagnostics.
+- **Set `ServerInfo`.** Without it, the server's name isn't known until a client on a protocol before
+  2026-07-28 connects: what was recorded until then has no server name, and is recorded once more
+  with it.
 
 ### What the defaults change in your server
 
@@ -213,14 +265,15 @@ asks your server for its tools. [The extras](#the-extras) says exactly what each
 |---|---|---|
 | `Identify` | | `func(ctx, call) (*Identity, error)`: who the call is for ([below](#who-the-call-is-for)) |
 | `Inputs` | every tool | `lsquaremcp.Off` for none, or your own `func(toolName string) bool` |
-| `Results` | every tool | The same |
+| `Results` | every tool | The same. Off, [`emptyResult`](#who-connects-and-what-theyre-offered) is still sent |
 | `Errors` | the tools with both `Inputs` and `Results` on | A failed call's message: `lsquaremcp.On`, `lsquaremcp.Off`, or your own function ([below](#why-a-call-failed-with-inputs-or-results-off)) |
 | `Descriptions` | every tool | As `Inputs` |
 | `Instructions` | every tool | `lsquaremcp.Off` leaves the server's instructions out of its calls' events; a function of your own chooses per tool, as for the others ([below](#server-instructions)) |
-| `Tools` | | The tools you registered, for their descriptions ([below](#tool-descriptions)) |
+| `Discovery` | all of it | `lsquaremcp.Off`: nothing is recorded from tool lists, and calls don't name their parameters or say whether they found anything; or your own function ([above](#who-connects-and-what-theyre-offered)) |
+| `Tools` | | The tools you registered, for their descriptions ([below](#tool-descriptions)) and the names of their parameters |
 | `ServerInfo` | | What you gave `mcp.NewServer`, for the event's `server`. Without it, the server's name is learned from the first `initialize` it answers, which a client on protocol 2026-07-28 never sends |
 | `ServerInstructions` | | What you gave `mcp.NewServer` in `ServerOptions.Instructions`, for the event's `serverInstructions` ([below](#server-instructions)) |
-| `FlushBeforeReply` | `false` | Each reply waits for its call's event to be sent, up to the client's `FlushTimeout` ([below](#client-options)) |
+| `FlushBeforeReply` | `false` | Each reply waits for its call's event to be sent, and a tool list's for its own, up to the client's `FlushTimeout` ([below](#client-options)) |
 | `Extras` | all on | `lsquaremcp.Extras{DisableSessions, DisableIntent, DisableMissingTools}` turns each of [the extras](#the-extras) off; `OpenSchemas` gives the inputs to more tools ([below](#which-tools-get-the-inputs)) |
 
 ### How a call failed
@@ -318,6 +371,17 @@ could have asked for: each of those it had already noted at that very instant, a
 once more than 32 answers, the most it keeps, have come since. A call with no such capture is
 limited diagnostics, whatever `Identify` returned before.
 
+`Identify` is also asked which organization a `tools/list` is for, to record that it
+[connected](#who-connects-and-what-theyre-offered): `call.Request` is then `"tools/list"`, and
+`"tools/call"` for a call. It runs in the background once the first page of the list is ready, with
+the same context, header and token as a call's, an empty `call.ToolName` and `{}` as
+`call.Arguments`. One that finds the organization in the header or the token needs no change. One
+that needs the tool's arguments can't tell: whether it returns an error, panics, gives no `OrgID` or
+takes more than a second, no event is sent, `OnError` gets nothing, the list and later calls go on
+as ever, and the client logs one warning. To skip lists yourself:
+`if call.Request == "tools/list" { return nil, nil }`. Lists take at most half of
+`MaxConcurrentHooks`, so they never keep a call from being identified.
+
 ### Tool descriptions
 
 Each event carries the tool's description as agents were listed it (`toolDescription`, cut at
@@ -330,7 +394,9 @@ has no description unless you pass your tools as `Tools`.
 
 The last listing is the server's, not the caller's: a server that lists a tool under different
 descriptions to different callers records the one it listed last, to anyone. Turn `Descriptions`
-off for such a tool. Listed descriptions are kept for 10,000 tools at most.
+off for such a tool, which also leaves its texts out of the
+[`tools` event](#who-connects-and-what-theyre-offered). Listed descriptions are kept for 10,000
+tools at most.
 
 ### Server instructions
 
@@ -596,17 +662,20 @@ mcp.AddTool(server, ask, func(ctx context.Context, request *mcp.CallToolRequest,
 
 - Strings in a call's `input` are cut at 16,000 characters, in its result at 4,000, the server's
   instructions at 2,000, a tool's description at 1,000 and a call's `intent` at 500; a cut string ends with `…[+N chars]`, or `…[cut]` once an event's work
-  budget for reading strings is spent. Lists and objects keep their first 100 entries, and nesting
+  budget for reading strings is spent. In a `tools` event, a tool's title and a parameter's
+  description are cut at 300. Lists and objects keep their first 100 entries, and nesting
   stops at 10 levels. Images, audio and binary resources are kept as their size only, and so is a
   file sent as text: a `data:` URI in base64, or 1,000 characters or more of nothing but base64.
 - An event still over 256 KB loses parts, in this order: the server's instructions, its tool's
   description, then its result, then its input, then its agent part's tool calls, then the
-  agent part. The event's `truncated` field names what was shortened or left out. Metadata is
+  agent part. A `tools` event loses its parameters' descriptions, then the parameters; a long list
+  takes several events. The event's `truncated` field names what was shortened or left out. Metadata is
   never shortened: an event whose metadata is too large for it is dropped, and reported as
   `too_large`.
 - Common formats of emails, phone numbers, card numbers, API keys and tokens, credentials in URLs,
   and IP addresses become numbered placeholders such as `[EMAIL_1]`, in inputs, results, errors,
-  intents, tool descriptions and server instructions alike. Each pattern can be turned off: `SkipRedaction: []lsquare.Pattern{lsquare.IP}`,
+  intents, tool descriptions, the parameters' names of a tool and server instructions alike. Each
+  pattern can be turned off: `SkipRedaction: []lsquare.Pattern{lsquare.IP}`,
   or `lsquare.AllPatterns()` for all.
 - Values under secret key names (`password`, `token`, `apiKey` and the like) are replaced whole, in
   structured data and in JSON held in a string, such as a text block or an error message:
@@ -614,11 +683,13 @@ mcp.AddTool(server, ask, func(ctx context.Context, request *mcp.CallToolRequest,
   `RedactKeys: []string{"name", "address"}` adds your own: matched on their ASCII letters and digits
   only, ignoring case, by the end of the key, so `name` also covers `firstName` and `fileName`.
 - `BeforeSend` sees every event the client takes, before the patterns above are applied, and can
-  change it or drop it by returning `nil`. (An event dropped while it waits for the hook, at the
-  hook's deadline or for room in the queue, is never shown to it.) Values under secret key names are already replaced, and
-  a string cut for length has had its kept part redacted. What it returns is shortened and
-  redacted again, and is what is sent: an input, result, description or instructions it adds are
-  sent even where `Inputs`, `Results`, `Descriptions` or `Instructions` left them out.
+  change it or drop it by returning `nil`. `Event.Kind` tells a `turn`, a `tool_call`, a `connection`
+  and a `tools` apart: of a connection, it can change the `Server`, `Client` and `ProtocolVersion`;
+  of a list of tools, the `Server` and `Tools`. (An event dropped while it waits for the hook, at the
+  hook's deadline or for room in the queue, is never shown to it.) Values under secret key names are
+  already replaced, and a string cut for length has had its kept part redacted. What it returns is
+  shortened and redacted again, and is what is sent: an input, result, description or instructions
+  it adds are sent even where `Inputs`, `Results`, `Descriptions` or `Instructions` left them out.
 - The wrapper never records HTTP headers, tokens, environment variables or anything else of the
   request by itself, except the calling app, the `User-Agent` header, the protocol version and, as
   `sessionId`, a SHA-256 hash of the conversation ID Codex sends in a request's `_meta`, or, for another client, of a
@@ -627,6 +698,8 @@ mcp.AddTool(server, ask, func(ctx context.Context, request *mcp.CallToolRequest,
   a live handle to the session, so its hash also replaces it in a call's `input` and `intent`,
   wherever a text there repeats it. Codex's ID isn't one: the wrapper doesn't record it itself, but
   what an agent writes can hold it. What a tool returns is the tool's.
+- The tools your server lists are sent, even ones no agent calls, and never a value their schemas
+  hold: `Discovery` is what stops it ([above](#who-connects-and-what-theyre-offered)).
 - An `intent` is recorded whether or not the call's inputs are: `DisableIntent` is what stops it.
   What an agent writes as `need` to `get_more_tools` is that tool's input, recorded like any
   other: with `Inputs` off for it, the server doesn't get the tool.
@@ -648,7 +721,7 @@ SDKs, and compare its events with the TypeScript SDK's on generated inputs.
 | `FlushTimeout` | 2 s | How long `Flush` waits when its context has no deadline. Negative: it doesn't. `Shutdown` waits up to 5 s, or this when it is longer. Also how long a reply waits for its event, with `FlushBeforeReply` or a `Flush` inside the tool |
 | `BeforeSend` | | `func(ctx, *Event) (*Event, error)`: redact more, or drop an event |
 | `BeforeSendTimeout` | `FlushTimeout`, or 2 s when that is negative | Hook deadline |
-| `MaxConcurrentHooks` | 16 | `BeforeSend` calls running at once, and `Identify` calls, each |
+| `MaxConcurrentHooks` | 16 | `BeforeSend` calls running at once, and `Identify` calls, each. Tool lists take at most half of the latter |
 | `MaxConcurrentRequests` | 4 | Requests in flight at once; other events wait, and go together. One unanswered after 10 seconds (`RequestTimeout`) is given up, and no longer counts |
 | `MaxQueueEvents` | 10,000 | Events held at once, waiting to be sent or in a request, with the calls whose events are still being built. Past it, the oldest are dropped and reported as `queue_full`: those not yet in a request first, and never one inside `BeforeSend` |
 | `MaxQueueBytes` | 10 MB | Their size together: an event's JSON, and the arguments, result and captured turn (as already shortened) of a call still being built. Past it, the same. A call that holds more than this by itself isn't recorded |
@@ -708,6 +781,13 @@ and its MCP SDK:
   `intent` inputs. The Go MCP SDK doesn't show it, so this one goes by the schema the server
   lists, only where that schema refuses the inputs it doesn't name, and learns the tools from the
   server's listings ([above](#which-tools-get-the-inputs)).
+- The names a call passed (`inputNames`) are told by the tool as last listed too, where the other
+  SDKs can read its registration.
+- A nil slice is `null` in a result's JSON, which doesn't say it was a list, so
+  `{"orders": null, "total": 0}` isn't taken for empty (`emptyResult`): the zero may be the answer.
+  An empty slice (`[]Order{}`) is.
+- `Discovery` can be chosen per tool, as `Inputs` can. A `ReadOnlyHint` or `IdempotentHint` that is
+  false is left out of a `tools` event: the Go MCP SDK has it and one that isn't given as the same.
 - An error returned by a handler added with `server.AddTool`, and a result that the tool's own
   output schema refuses, get no task ID: the Go MCP SDK sends both as JSON-RPC errors, where
   TypeScript's makes results of them, which get one. A result with no content gets none either.

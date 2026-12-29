@@ -1,6 +1,7 @@
 import { blank, isPlainObject, put, readFields, silence } from './json.js'
 import {
   apply,
+  connectionId,
   finishMetadata,
   finishTurnFields,
   idValue,
@@ -17,12 +18,16 @@ import {
   shapeTurn,
   shapeTurnFields,
   short,
+  toolsId,
   turnEventId,
   valid,
 } from './normalize.js'
 import { JSON_FIELD, Redactor, TEXT_FIELD } from './redact.js'
+import { isParameterName, MAX_PARAMETERS } from './parameters.js'
 import { decodedSize, LIMITS, MAX_ENTRIES, newState, SCAN_BUDGET, type Shaped, type ShapeState, secretString, shapeString, spend } from './shape.js'
+import { finishTools, shapeTools } from './tools.js'
 import type {
+  ConnectionEvent,
   DroppedReason,
   ErrorCategory,
   Json,
@@ -30,6 +35,8 @@ import type {
   PatternName,
   SdkInfo,
   ToolCallEvent,
+  ToolDefinition,
+  ToolsEvent,
   TurnEvent,
 } from './types.js'
 
@@ -39,7 +46,7 @@ import type {
  * or the tool, so nothing that only this call has is left out to make room for them.
  */
 const TURN_ORDER: string[][] = [['toolCalls'], ['answer'], ['question'], ['verification'], ['latency']]
-const CALL_ORDER: string[][] = [['serverInstructions'], ['toolDescription'], ['result'], ['input'], ['agent', 'toolCalls'], ['agent']]
+const CALL_ORDER: string[][] = [['serverInstructions'], ['toolDescription'], ['result'], ['input'], ['agent', 'toolCalls'], ['agent'], ['inputNames']]
 
 /** What every event needs, besides its content. */
 export interface Context {
@@ -64,6 +71,11 @@ export interface CallRecord {
   toolDescription?: unknown
   /** The server's instructions as it gives them to clients, read when the call came, when instructions are recorded. */
   serverInstructions?: unknown
+  /** The parameters it passed, of those its tool declares, and how many others, when the tool's are known. */
+  inputNames?: readonly string[]
+  undeclaredInputs?: number
+  /** Whether its result held nothing, when it completed. */
+  emptyResult?: boolean
   status: 'completed' | 'error'
   durationMs: number
   ids: CallIds
@@ -92,15 +104,33 @@ export interface CallRecord {
   diagnostics: boolean
 }
 
+/** An organization its app listed the tools for, as the wrapper saw it: the ID is `identify`'s, checked. */
+export interface ConnectionRecord {
+  capturedAt: string
+  orgId: string
+  server?: unknown
+  client?: unknown
+  protocolVersion?: unknown
+}
+
+/** Tools a server listed, as mcp/catalog.ts read them: not shaped or redacted yet. */
+export interface ToolsRecord {
+  capturedAt: string
+  server?: unknown
+  tools: readonly ToolDefinition[]
+  /** Each tool's digest, in the same order, for the event's ID. */
+  digests: readonly string[]
+}
+
 const RECORD_FIELDS = [
-  'callId', 'capturedAt', 'toolName', 'toolDescription', 'serverInstructions', 'status', 'durationMs', 'ids', 'turnRef', 'server', 'client', 'userAgent', 'protocolVersion',
+  'callId', 'capturedAt', 'toolName', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'emptyResult', 'status', 'durationMs', 'ids', 'turnRef', 'server', 'client', 'userAgent', 'protocolVersion',
   'sessionId', 'sessionSource', 'input', 'result', 'error', 'round', 'task', 'intent', 'extra', 'agent', 'metadata', 'diagnostics',
 ] as const
 const TURN_REF = /^k\/[0-9a-f]{64}$/
 
 /** An event on its way: built, maybe waiting for `beforeSend`, then finished. */
 export interface Draft {
-  kind: 'turn' | 'tool_call'
+  kind: LSquareEvent['kind']
   /** The event as `beforeSend` sees it, or as sent when there is none. */
   event: LSquareEvent
   /** Keeps numbering across `beforeSend`. */
@@ -190,6 +220,67 @@ export function buildCall(input: CallRecord, context: Context, hook: boolean): B
     ignoredFields: blank(),
   }
   return pending(finish(draft, !hook, context), hook)
+}
+
+/** A connection, from the wrapper. */
+export function buildConnection(record: ConnectionRecord, context: Context, hook: boolean): Built {
+  const notes = newNotes()
+  const event = listingHead('connection', record.capturedAt, context)
+  event.orgId = record.orgId
+  namedFields(record as unknown as Record<string, unknown>, event, notes)
+  event.eventId = connectionId(record.orgId, (event.server as ConnectionEvent['server'])?.name, record.capturedAt.slice(0, 10))
+  return listing(event, new Redactor(context.patterns, context.redactKeys), notes, context, hook)
+}
+
+/** A list of tools, from the wrapper. */
+export function buildTools(record: ToolsRecord, context: Context, hook: boolean): Built {
+  const notes = newNotes()
+  const redactor = new Redactor(context.patterns, context.redactKeys)
+  const event = listingHead('tools', record.capturedAt, context)
+  namedFields(blank({ server: record.server }), event, notes)
+  event.eventId = toolsId(event.server as ToolsEvent['server'], record.capturedAt.slice(0, 10), record.digests)
+  const tools = shapeTools(record.tools, newState({ secretKeys: redactor.secretKeyMatcher() }), notes)
+  // The server's names too, which are never redacted: a placeholder in one is skipped.
+  redactor.reserve(event.server as Json | undefined)
+  redactor.reserve(tools as unknown as Json)
+  event.tools = finishTools(tools, redactor, !hook) as unknown as Json
+  return listing(event, redactor, notes, context, hook)
+}
+
+/** What a connection and a list of tools start from. No prototype, as a call's identity (see callIdentity()). */
+function listingHead(kind: 'connection' | 'tools', capturedAt: string, context: Context): Record<string, unknown> {
+  return blank({ eventId: '', schemaVersion: 2, kind, capturedAt, source: 'live', sdk: context.sdk })
+}
+
+/** The fields of a connection and a list of tools that `beforeSend` may change. */
+const LISTING_FIELDS = ['server', 'client', 'protocolVersion', 'tools'] as const
+
+function listing(fields: Record<string, unknown>, redactor: Redactor, notes: Notes, context: Context, hook: boolean): Built {
+  const identity = blank({ ...fields })
+  for (const key of LISTING_FIELDS) delete identity[key]
+  // The organization's too, which is never redacted: a placeholder anywhere in the event is skipped.
+  redactor.reserve(identity as unknown as Json)
+  // An ordinary object, as `beforeSend` gets it.
+  const event = { ...fields } as unknown as ConnectionEvent | ToolsEvent
+  const draft: Draft = { kind: event.kind, event, redactor, identity, category: undefined, agentTurnId: undefined, diagnostics: false, notes, ignoredFields: blank() }
+  return pending(finish(draft, !hook, context), hook)
+}
+
+/** `beforeSend`'s output for a connection or a list of tools: its identity restored, the rest checked and shaped again. */
+function reshapeListing(out: Record<string, unknown>, draft: Draft, state: ShapeState, notes: Notes): ConnectionEvent | ToolsEvent {
+  const { redactor } = draft
+  const event = blank({ ...draft.identity })
+  const { tools: given, ...names } = readFields(out, LISTING_FIELDS, true)
+  if (draft.kind === 'connection') {
+    namedFields(names, event, notes)
+  } else {
+    namedFields(blank({ server: names.server }), event, notes)
+    const tools = shapeTools(given, state, notes)
+    redactor.reserve(event.server as Json | undefined)
+    redactor.reserve(tools as unknown as Json)
+    event.tools = finishTools(tools, redactor, true)
+  }
+  return { ...event } as unknown as ConnectionEvent | ToolsEvent
 }
 
 const CATEGORIES = new Set(['thrown', 'tool_error', 'protocol', 'timeout'])
@@ -311,6 +402,8 @@ export function afterHook(out: Record<string, unknown>, draft: Draft, context: C
     mergeNotes(hookNotes, shaped.value.notes)
     const head = { eventId, schemaVersion, kind, capturedAt, source, sdk } as unknown as Pick<TurnEvent, 'eventId' | 'schemaVersion' | 'kind' | 'capturedAt' | 'source' | 'sdk'>
     event = turnEvent(head, ids as Ids, shaped.value.fields, shaped.value.metadata, redactor, true)
+  } else if (draft.kind !== 'tool_call') {
+    event = reshapeListing(out, draft, state, hookNotes)
   } else {
     const shaped = reshapeCall(out, draft, state, hookNotes)
     if (shaped === 'too_large') return { ok: false, code: 'too_large', paths: ['metadata'] }
@@ -343,7 +436,10 @@ function finish(draft: Draft, final: boolean, context: Context): Built {
   if (final && Object.keys(redactor.counts).length > 0) put(event, 'redactions', { ...redactor.counts })
   if (Object.keys(notes.dropped).length > 0) put(event, 'dropped', { ...notes.dropped })
   if (notes.truncated.size > 0) put(event, 'truncated', [...notes.truncated])
-  const fits = fit(event, context.maxEventBytes, draft.kind === 'turn' ? TURN_ORDER : CALL_ORDER, notes.truncated)
+  const fits =
+    draft.kind === 'tools'
+      ? fitTools(draft.event as ToolsEvent, context.maxEventBytes, notes.truncated)
+      : fit(event, context.maxEventBytes, draft.kind === 'turn' ? TURN_ORDER : draft.kind === 'tool_call' ? CALL_ORDER : [], notes.truncated)
   // A diagnostics event waiting for its hook is reduced after it, so its size doesn't count yet.
   if (!fits && !draft.diagnostics) return { ok: false, code: 'too_large', paths: [] }
   return { ok: true, draft }
@@ -363,6 +459,21 @@ function fit(event: Record<string, unknown>, maxBytes: number, order: string[][]
     bytes = byteSize(event)
   }
   return bytes <= maxBytes
+}
+
+/** Leaves out the parameters' descriptions, then the parameters, until a list of tools fits. False if it never does. */
+function fitTools(event: ToolsEvent, maxBytes: number, truncated: Set<string>): boolean {
+  const steps = [
+    ['tools.parameters.description', (tool: ToolDefinition) => tool.parameters?.forEach((parameter) => delete parameter.description)],
+    ['tools.parameters', (tool: ToolDefinition) => delete tool.parameters],
+  ] as const
+  for (const [path, leaveOut] of steps) {
+    if (byteSize(event) <= maxBytes) return true
+    event.tools.forEach(leaveOut)
+    truncated.add(path)
+    put(event, 'truncated', [...truncated])
+  }
+  return byteSize(event) <= maxBytes
 }
 
 /** What a limited-diagnostics event keeps: what every event needs, and the call's outline. */
@@ -432,6 +543,10 @@ interface ShapedCall {
   intent?: Shaped
   toolDescription?: Shaped
   serverInstructions?: Shaped
+  /** Checked, not redacted yet. */
+  inputNames?: string[]
+  undeclaredInputs?: number
+  emptyResult?: boolean
   userAgent?: Shaped
   agent?: ShapedTurn
   metadata?: Record<string, string | number | boolean | null>
@@ -494,6 +609,12 @@ function taskValue(value: unknown, notes: Notes, path: string): ShapedCall['task
   return undefined
 }
 
+/** The names of a call's parameters and how many more it passed, as the wrapper or `beforeSend` gave them. */
+function shapeInputNames(names: unknown, undeclared: unknown, shaped: ShapedCall): void {
+  if (Array.isArray(names)) shaped.inputNames = names.filter(isParameterName).slice(0, MAX_PARAMETERS)
+  if (Number.isSafeInteger(undeclared) && (undeclared as number) > 0) shaped.undeclaredInputs = undeclared as number
+}
+
 /** An error's message, type and code, as the app or the client gave them. */
 function errorFields(fields: Record<string, unknown>, state: ShapeState, notes: Notes, field: <T>(name: string, run: () => T) => T): NonNullable<ShapedCall['error']> {
   const error: NonNullable<ShapedCall['error']> = blank()
@@ -522,6 +643,8 @@ function shapeCall(
 ): ShapedCall | 'too_large' {
   const shaped: ShapedCall = blank({ fixed: blank() })
   const field = <T>(name: string, run: () => T) => shapeField(state, notes, name, run)
+  shapeInputNames(record.inputNames, record.undeclaredInputs, shaped)
+  if (typeof record.emptyResult === 'boolean') shaped.emptyResult = record.emptyResult
   const task = taskValue(record.task, notes, 'task')
   if (task) shaped.task = task
   if (record.intent !== undefined) {
@@ -606,9 +729,11 @@ function metadataSize(metadata: Metadata): number {
  * when the message is left out; the agent part keeps its turnId, which the call's turnRef is from.
  */
 function reshapeCall(out: Record<string, unknown>, draft: Draft, state: ShapeState, notes: Notes): ShapedCall | 'too_large' {
-  const input = readFields(out, ['input', 'result', 'error', 'intent', 'toolDescription', 'serverInstructions', 'agent', 'metadata', 'task', 'client', 'server', 'userAgent', 'protocolVersion'], true)
+  const input = readFields(out, ['input', 'result', 'error', 'intent', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'emptyResult', 'agent', 'metadata', 'task', 'client', 'server', 'userAgent', 'protocolVersion'], true)
   const shaped: ShapedCall = blank({ fixed: blank() })
   const field = <T>(name: string, run: () => T) => shapeField(state, notes, name, run)
+  shapeInputNames(input.inputNames, input.undeclaredInputs, shaped)
+  if (typeof input.emptyResult === 'boolean') shaped.emptyResult = input.emptyResult
   namedFields(input, shaped.fixed, notes)
   const task = taskValue(input.task, notes, 'task')
   if (task) shaped.task = task
@@ -791,6 +916,9 @@ function callEvent(identity: Record<string, unknown>, shaped: ShapedCall, redact
   const text = (value: Shaped) => redactor.finalize(value, { ...TEXT_FIELD, all }) as string
   // Ordinary objects, as `beforeSend` gets them, each field added as a literal adds it (see put()).
   const event = { ...identity } as unknown as ToolCallEvent
+  if (shaped.inputNames !== undefined) put(event, 'inputNames', all ? shaped.inputNames.map((name) => redactor.text(name)) : shaped.inputNames)
+  if (shaped.undeclaredInputs !== undefined) put(event, 'undeclaredInputs', shaped.undeclaredInputs)
+  if (shaped.emptyResult !== undefined) put(event, 'emptyResult', shaped.emptyResult)
   if (shaped.input !== undefined) put(event, 'input', redactor.finalize(shaped.input, { ...JSON_FIELD, all }))
   if (shaped.result !== undefined) {
     const result: Record<string, Json> = {}

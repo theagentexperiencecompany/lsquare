@@ -13,9 +13,10 @@ use crate::event::{after_hook, finish_call, shape_call, CallData, CallHead, Cont
 use crate::normalize::MAX_ID_BYTES;
 use crate::redact::{ORDER, SECRET_KEYS};
 use crate::shape::{
-    LIMIT_AGENT, LIMIT_DESCRIPTION, LIMIT_INPUT, LIMIT_INSTRUCTIONS, LIMIT_INTENT, LIMIT_RESULT,
-    LIMIT_USER_AGENT, LOOKAHEAD, MAX_ENTRIES, MAX_LEVELS, SCAN_BUDGET,
+    LIMIT_AGENT, LIMIT_DESCRIPTION, LIMIT_INPUT, LIMIT_INSTRUCTIONS, LIMIT_INTENT, LIMIT_PARAMETER,
+    LIMIT_RESULT, LIMIT_USER_AGENT, LOOKAHEAD, MAX_ENTRIES, MAX_LEVELS, SCAN_BUDGET,
 };
+use crate::{catalog, tools};
 
 fn read(path: &str) -> String {
     let path = contract_dir().join(path);
@@ -114,13 +115,18 @@ fn the_names_the_ingestion_accepts_are_the_ones_this_sdk_writes() {
     );
     // Every reason this SDK gives for removing a value is one the ingestion knows.
     let reasons = names(&validator, "export type DroppedReason =", "\n");
-    let source: String = ["src/normalize.rs", "src/event.rs", "src/shape.rs"]
-        .iter()
-        .map(|file| {
-            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
-                .unwrap()
-        })
-        .collect();
+    let source: String = [
+        "src/normalize.rs",
+        "src/event.rs",
+        "src/shape.rs",
+        "src/tools.rs",
+    ]
+    .iter()
+    .map(|file| {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+            .unwrap()
+    })
+    .collect();
     let given: BTreeSet<String> = Regex::new(r#"(?:drop\([^;]*?,\s*|Dropped\()"([a-z_]+)"\)"#)
         .unwrap()
         .captures_iter(&source)
@@ -348,8 +354,8 @@ fn the_limits_and_defaults_are_typescripts() {
     assert_eq!(shape_constants["MAX_ENTRIES"], MAX_ENTRIES as u64);
     assert_eq!(shape_constants["MAX_LEVELS"], MAX_LEVELS as u64);
     assert_eq!(shape_constants["LOOKAHEAD"], LOOKAHEAD as u64);
-    let limits = Regex::new(r"LIMITS = \{ input: ([0-9_]+), agent: ([0-9_]+), result: ([0-9_]+), intent: ([0-9_]+), description: ([0-9_]+), instructions: ([0-9_]+), userAgent: ([0-9_]+) \}").unwrap().captures(&shape).expect("shape.ts's LIMITS");
-    let limits: Vec<u64> = (1..=7).map(|index| product(&limits[index])).collect();
+    let limits = Regex::new(r"LIMITS = \{ input: ([0-9_]+), agent: ([0-9_]+), result: ([0-9_]+), intent: ([0-9_]+), description: ([0-9_]+), instructions: ([0-9_]+), parameter: ([0-9_]+), userAgent: ([0-9_]+) \}").unwrap().captures(&shape).expect("shape.ts's LIMITS");
+    let limits: Vec<u64> = (1..=8).map(|index| product(&limits[index])).collect();
     assert_eq!(
         limits,
         [
@@ -359,9 +365,19 @@ fn the_limits_and_defaults_are_typescripts() {
             LIMIT_INTENT as u64,
             LIMIT_DESCRIPTION as u64,
             LIMIT_INSTRUCTIONS as u64,
+            LIMIT_PARAMETER as u64,
             LIMIT_USER_AGENT as u64
         ]
     );
+
+    let parameters = constants(&read("parameters.ts"));
+    assert_eq!(parameters["MAX_PARAMETERS"], tools::MAX_PARAMETERS as u64);
+    assert_eq!(parameters["MAX_NAME"], tools::MAX_NAME as u64);
+    let lists = constants(&read("mcp/catalog.ts"));
+    assert_eq!(lists["MAX_EVENT_CHARS"], catalog::MAX_EVENT_CHARS as u64);
+    assert_eq!(lists["MAX_TOOLS_A_DAY"], catalog::MAX_TOOLS_A_DAY as u64);
+    assert_eq!(lists["MAX_KEPT"], catalog::MAX_KEPT as u64);
+    assert_eq!(lists["MAX_BRANCHES"], catalog::MAX_BRANCHES as u64);
 
     let defaults = constants(&read("client.ts"));
     assert_eq!(

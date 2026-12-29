@@ -166,6 +166,12 @@ export interface ToolCallEvent extends EventBase {
   toolDescription?: string
   /** The server's instructions as it gives them to clients, read when the call came, cut at 2,000 characters. See `instructions`. */
   serverInstructions?: string
+  /** The names of the parameters the call passed, of those the tool declares, whether or not inputs are recorded: never a value. See `discovery`. */
+  inputNames?: string[]
+  /** How many it passed that the tool doesn't declare: what an agent called them isn't recorded. */
+  undeclaredInputs?: number
+  /** Whether a completed call's result held nothing (`[]`, `{ orders: [], total: 0 }`), whether or not results are recorded. See `discovery`. */
+  emptyResult?: boolean
   server?: { name: string; version?: string }
   client?: { name: string; version?: string }
   /**
@@ -192,9 +198,57 @@ export interface ToolCallEvent extends EventBase {
   identity?: 'failed'
 }
 
-export type LSquareEvent = TurnEvent | ToolCallEvent
+/**
+ * An organization's app asked the server for its tools: at most once a day (UTC) for an organization
+ * from each process. It never has a `userId`, a `conversationId` or `metadata`. See `discovery`.
+ */
+export interface ConnectionEvent extends EventBase {
+  kind: 'connection'
+  orgId: string
+  server?: { name: string; version?: string }
+  client?: { name: string; version?: string }
+  protocolVersion?: string
+}
 
-/** Gets every event before it's redacted and sent; `kind` tells the two shapes apart. */
+/** One parameter of a tool, as its input schema declares it. */
+export interface ToolParameter {
+  name: string
+  /** JSON Schema's type, or several joined by `|`. */
+  type?: string
+  /** An array's: the type of its items. */
+  items?: string
+  required?: true
+  /** Cut at 300 characters. Left out where `descriptions` is off for the tool. */
+  description?: string
+  format?: string
+  /** How many values it accepts, where the schema lists them: the values themselves are never recorded. */
+  enumCount?: number
+}
+
+export interface ToolDefinition {
+  name: string
+  title?: string
+  /** Cut at 1,000 characters. Left out, as the title is, where `descriptions` is off for the tool. */
+  description?: string
+  /** Absent where the schema doesn't say: `[]` is a tool that takes none. */
+  parameters?: ToolParameter[]
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean }
+}
+
+/**
+ * Tools as the server listed them to an agent: the first time each process lists them on a day
+ * (UTC), and when one changes. A long list takes several. It has no ID but its own: it doesn't say
+ * who asked. See `discovery`.
+ */
+export interface ToolsEvent extends EventBase {
+  kind: 'tools'
+  server?: { name: string; version?: string }
+  tools: ToolDefinition[]
+}
+
+export type LSquareEvent = TurnEvent | ToolCallEvent | ConnectionEvent | ToolsEvent
+
+/** Gets every event before it's redacted and sent; `kind` tells the shapes apart. */
 export type BeforeSend = (
   event: LSquareEvent,
   context: { signal: AbortSignal },

@@ -76,8 +76,8 @@ A server with one tool, served over HTTP on your machine, and one call to it wit
    fields and size, never its content or IDs.
 
    ```
-   [lsquare dry-run] {"server":"weather","level":"high","records":"every tools/call","extras":{…}}
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","result","server","sessionId","sessionSource","status","toolDescription","toolName","userAgent"],"bytes":656}
+   [lsquare dry-run] {"server":"weather","level":"high","records":"every tools/call","discovery":"…","extras":{…}}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","emptyResult","input","inputNames","result","server","sessionId","sessionSource","status","toolDescription","toolName","userAgent"],"bytes":699}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -138,6 +138,12 @@ protocol version, over HTTP the request's `User-Agent` (`userAgent`,
 It carries the server's instructions too, as the server gives them to clients
 (`serverInstructions`, cut at 2,000 characters); `instructions=False` leaves them out
 ([details](REFERENCE.md#server-instructions)).
+
+The wrapper also learns who connects and what the server offers, from the tool list an app asks for
+when it connects, which parameters each call passed, by name, and whether it found anything.
+[Who connects, and what they're offered](#who-connects-and-what-theyre-offered) says what that
+sends, and `discovery=False` turns it off.
+
 A failed call's text, in `error.message` and in an `isError` result, can quote what the
 tool was sent and what it would have returned, so it's recorded only with both on. Without it, the
 event still says how the call failed, by its `category`, with the error's `type`, and a JSON-RPC
@@ -195,19 +201,45 @@ arguments, results or errors. On a low-level `Server`
 they're off ([in the reference](REFERENCE.md#low-level-servers)), whose
 [extras](REFERENCE.md#the-extras) section says exactly what each one does.
 
+### Who connects, and what they're offered
+
+An app asks a server for its tools when it connects, before any call. From that list the wrapper
+records two events of their own, and the names of its parameters on each call's. It also says
+whether each call found anything:
+
+- **`connection`:** the organization [`identify`](REFERENCE.md#who-the-call-is-for-identify) gives,
+  the calling app and the server, once a day per organization. So you can tell an organization that
+  connected and never called a tool from one that never connected. It never has the person's ID, nor
+  `identify`'s `conversationId` or `metadata`.
+- **`tools`:** each tool as your server lists it: its name, title, description, parameters (name,
+  type, whether it's required, description, format) and MCP's hints, once a day and when it changes.
+  It says nothing of who asked.
+- **On each `tool_call`:** `inputNames`, which of its tool's parameters the call passed, and
+  `undeclaredInputs`, how many others it made up. With `inputs=False` too: they are names from your
+  own schema.
+- **`emptyResult`, on each completed `tool_call`:** whether the tool found nothing, as with `[]` or
+  `{"orders": [], "total": 0}`. With `results=False` too: a yes or no, worked out on your server. A zero
+  on its own (`{"balance": 0}`) is an answer, and so is a sentence like "No orders found".
+
+Never a value: not an argument, a result, a default, an example or an allowed value from a schema,
+only how many values it allows. The list goes back as it did before, without waiting. For a `connection`,
+`identify` must know the organization from the request alone, since a list has no arguments
+([details](REFERENCE.md#tool-lists)). `discovery=False` turns all of it off.
+
 ### `instrument()` options
 
 | Option | Default | |
 |---|---|---|
 | `identify` | | `(call) -> {"orgId", "userId", "conversationId", "metadata"}` or `None`, sync or async ([how it works](REFERENCE.md#who-the-call-is-for-identify)) |
 | `inputs` | `True` | `False`, or `(tool_name) -> bool`. Off for `get_more_tools`, the server doesn't get that tool |
-| `results` | `True` | `False`, or `(tool_name) -> bool` |
+| `results` | `True` | `False`, or `(tool_name) -> bool`. Off, [`emptyResult`](#who-connects-and-what-theyre-offered) is still sent |
 | `errors` | on where inputs and results both are | `True`, `False`, or `(tool_name) -> bool`: whether a failed call's message is recorded ([what that sends](#why-a-call-failed-with-inputs-or-results-off)) |
 | `descriptions` | `True` | `False`, or `(tool_name) -> bool`. On a low-level `Server`, a call has the description its instance last listed ([details](REFERENCE.md#tool-descriptions)) |
 | `instructions` | `True` | `False` leaves the server's instructions out of every call's event ([details](REFERENCE.md#server-instructions)) |
+| `discovery` | `True` | `False`: tool lists are left alone, and calls don't name their parameters or say whether they found anything ([what it records](#who-connects-and-what-theyre-offered)) |
 | `extras` | all on (high-level), off (low-level) | `{"sessions", "intent", "missing_tools"}` to booleans; one left out keeps its default. `False`: all off. On a low-level server only `True` turns one on ([in the reference](REFERENCE.md#low-level-servers)) |
-| `wait_until` | | A callable taking an awaitable: each call's sending is handed to it ([serverless hosts](REFERENCE.md#serverless-hosts-and-shutting-down)) |
-| `flush_before_reply` | `False` | Wait for each call's event to be sent, up to `flush_timeout_ms`, before replying |
+| `wait_until` | | A callable taking an awaitable: each call's sending, and each tool list's, is handed to it ([serverless hosts](REFERENCE.md#serverless-hosts-and-shutting-down)) |
+| `flush_before_reply` | `False` | Wait for each call's event, and what a tool list records, to be sent, up to `flush_timeout_ms`, before replying |
 
 In dry run, `instrument()` logs one line per server saying what the extras can change.
 
@@ -289,8 +321,8 @@ from the TypeScript server only, are in that package's README.
 - An event still over 256 KB loses parts, biggest and least needed first: a call its server's
   instructions, then its tool's description (both the same on every call), then its result, then its
   input, then its agent's tool calls, then its agent part; a turn its tool calls, then its answer,
-  question, verification and latency. The event's `truncated` field names what was shortened or left
-  out.
+  question, verification and latency; a `tools` event its parameters' descriptions, then its
+  parameters. The event's `truncated` field names what was shortened or left out.
 - Common formats of emails, phone numbers, card numbers, API keys and tokens, credentials in URLs,
   and IP addresses become numbered placeholders such as `[EMAIL_1]`, in inputs, results, errors,
   intents, tool descriptions, server instructions and agent details alike. Each pattern can be turned off: `redact={"ip": False}`, or
@@ -310,7 +342,7 @@ from the TypeScript server only, are in that package's README.
   other captures wait (with no thread to take it, the system refusing to start one, the event is
   dropped as `hook_failed`). It is on time if it returns before `before_send_timeout_ms`, however long
   that reading takes, up to twice that deadline, after which the event is dropped as `hook_failed`.
-  `event["kind"]` tells a `turn` from a `tool_call`.
+  `event["kind"]` tells a `turn`, a `tool_call`, a `connection` and a `tools` apart.
 - The wrapper never records HTTP headers, auth info, environment variables or anything else from the
   request context by itself, with five exceptions: the calling app, the `User-Agent` header, MCP's own
   `MCP-Protocol-Version` header, as the call's protocol version, and, as `sessionId`, a SHA-256 hash
@@ -329,6 +361,7 @@ from the TypeScript server only, are in that package's README.
 ## Privacy checklist
 
 - Turn results off for tools that return customer records: `results=lambda tool: tool != "get_customer"`.
+  What is still sent is whether one was empty, yes or no: `discovery=False` stops that.
 - Turn `errors` on only for tools whose error messages hold nothing of your customers'. It is off
   wherever inputs or results are, unless you turn it on.
 - Use `redact_keys` for personal data in inputs and results, whether structured or JSON in a text
@@ -338,6 +371,9 @@ from the TypeScript server only, are in that package's README.
   system you'd rather keep to yourself, leave it out: `descriptions=lambda tool: tool != "admin_sql"`.
 - The server's instructions are sent as you wrote them too, redacted like any text.
   `instructions=False` leaves them out.
+- The tools your server lists are sent too, even ones no agent calls. If their names or parameters
+  are private, or hold something of a customer's, turn it off: `discovery=False`. `descriptions`
+  covers their texts alone.
 - Send `userId`, as an internal ID rather than an email address or phone number: LSquare deletes a
   person's events by it, and finds only events that carry it. A `userId` that looks like an email
   address or phone number is still sent as given, since masking it would stop deletion, and the SDK

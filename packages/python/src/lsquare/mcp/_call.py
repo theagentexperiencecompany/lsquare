@@ -25,13 +25,14 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
 
 from .._client import DELIVERED_GRACE_S, CallScope, HookRun, Internal, LSquareError, Origin, Signal
 from .._normalize import app_ids
+from .._parameters import MAX_PARAMETERS
 from .._threads import interrupts
 from .._values import as_object
 from ._extras import (
@@ -50,10 +51,11 @@ from ._extras import (
 )
 from ._blanking import sent_values, without_sent
 from ._boundary import tap, watches
+from ._empty import empty_result
 from ._lists import Lists, Reader, Snapshot, Wait, describe, described, fresh, mark, wait_once, with_snapshot
 from ._read import attr, cancelled, close, field, item, plain_text, scope_cancelled, wire
 from ._registry import Read, Registry
-from ._weak import ByIdentity
+from ._weak import ByIdentity, IdentitySet
 
 #: How long a call's event waits for `identify` after the tool returns.
 IDENTIFY_WAIT_S = 1.0
@@ -86,12 +88,15 @@ NO_EXTRAS = Extras()
 @dataclass(frozen=True)
 class IdentifyInput:
     """What `identify` gets: the tool's name, its arguments as the client sent them (without the
-    extras' inputs), the SDK's request context, and a signal aborted at the hook's deadline."""
+    extras' inputs), the SDK's request context, a signal aborted at the hook's deadline, and what
+    the client asked for. A `tools/list`, when its app connects (see `discovery`), names no tool and
+    has no arguments: `tool_name` is `""` and `args` `{}`."""
 
     tool_name: str
     args: Any
     context: Any
     signal: Signal
+    request: Literal["tools/call", "tools/list"] = "tools/call"
 
 
 @dataclass
@@ -113,6 +118,9 @@ class Settings:
     descriptions_mode: str
     #: Whether a call carries the server's instructions: off (passed False), they are never read.
     instructions: bool
+    #: Connections, the tools listed and the names of a call's parameters are recorded: on unless
+    #: passed False.
+    discovery: bool
     wait_until: Callable[[Any], Any] | None
     flush_before_reply: bool
     #: Each extra on unless passed as False: a high-level server's defaults.
@@ -159,6 +167,8 @@ class State:
     #: later that calls the wrapped one (middleware) enters the wrapper again for the same request,
     #: and that call is the outer one's, recorded once there (see _v1._nested()).
     dispatching: dict[int, Any] = dataclass_field(default_factory=dict)
+    #: The request contexts of the lists recorded, so each is once (see `_discover.discover`).
+    discovered: IdentitySet = dataclass_field(default_factory=IdentitySet)
     lock: threading.Lock = dataclass_field(default_factory=threading.Lock)
     #: Marks this server's stdio runs in the contexts inside them (`_run._STDIO`): an object of no
     #: use but its identity, so a context a run leaves behind (a task's) keeps nothing of the server.
@@ -229,6 +239,7 @@ def read_options(
     descriptions: Any = True,
     instructions: Any = True,
     errors: Any = None,
+    discovery: Any = True,
 ) -> Settings:
     # A function that raises, or answers with an awaitable (which can't be waited for), records
     # nothing for that call: the field stays out of its event, and one warning per option says so.
@@ -288,6 +299,8 @@ def read_options(
         descriptions_mode="off" if descriptions is False else "asked" if callable(descriptions) else "on",
         # Only False turns them off: no function is asked, as the instructions are the server's, not a tool's.
         instructions=instructions is not False,
+        # A client from another copy of the SDK may not take what it records.
+        discovery=discovery is not False and callable(attr(internal, "announce")),
         wait_until=wait_until if callable(wait_until) else None,
         flush_before_reply=flush and not callable(wait_until),
         extras=Extras(extra("sessions"), extra("intent"), extra("missing_tools")),
@@ -479,6 +492,9 @@ class Running:
     #: The server's instructions, as it gives them to clients, read when the call arrived; None
     #: when instructions aren't recorded, or the server has none.
     instructions: str | None = None
+    #: The names of the parameters it passed, of those its tool declares, and how many others; None
+    #: when they aren't recorded, or the tool's aren't known.
+    passed: tuple[list[str], int] | None = None
     #: The server the call came to: on fastmcp, its `call_tool()` records this call's steps.
     owner: State | None = None
     #: An `isError` result whose function wasn't entered is the SDK's (see `tap_tools`).
@@ -509,6 +525,8 @@ class Outcome:
     task: dict[str, Any] | None = None
     #: The result is recorded.
     result: bool = False
+    #: Whether a completed call's result held nothing, where that is recorded.
+    empty: bool | None = None
 
 
 # -- The extras' inputs -----------------------------------------------------------------------------
@@ -849,6 +867,10 @@ async def on_call(state: State, dispatch: Dispatch, tap: Callable[[State, str, R
             # The server's own, so a call of get_more_tools carries them too.
             if state.settings.instructions:
                 running.instructions = instructions_of(state)
+            # Nor are get_more_tools' parameters the server's. Read now: the tool may change its
+            # arguments while it runs.
+            if state.settings.discovery and not prepared.answer:
+                running.passed = passed_names(state, running.tool_name, running.args, read)
             if tap is not None and high_mode(state) and not prepared.answer:
                 running.watched = tap(state, running.tool_name, read) is not False
     except Exception:
@@ -970,6 +992,25 @@ def instructions_of(state: State) -> str | None:
     `server/discover` too), and where `FastMCP`, `MCPServer` and fastmcp keep theirs. Only a string
     that isn't empty. Never raises."""
     return plain_text(attr(state.low, "instructions"))
+
+
+def passed_names(state: State, tool_name: str, args: Any, read: Read | None = None) -> tuple[list[str], int] | None:
+    """The names of the parameters a call passed, of those its tool declares: as a high-level server
+    has it registered (`read`, as in `description_of`), or as this process last listed it. How many
+    it passed of others is all that is said of them: an agent made their names up, perhaps from
+    what it was asked. None when the tool's aren't known. Never raises."""
+    try:
+        registry = state.registry
+        known = (read if read is not None else registry).parameters(tool_name) if registry is not None and high_mode(state) else None
+        if known is None:
+            known = state.internal.discovery.parameters.get((server_name(state), tool_name))
+        if known is None or not (args is None or isinstance(args, Mapping)):
+            return None
+        given = list(args or ())
+        names = [name for name in given if name in known]
+        return names[:MAX_PARAMETERS], len(given) - len(names)
+    except Exception:
+        return None
 
 
 def note_listed(state: State, tools: Any, name_of: Callable[[Any], Any], description_of_: Callable[[Any], Any]) -> None:
@@ -1331,8 +1372,9 @@ class Waits:
     built: concurrent.futures.Future[None]
     #: The turns captured inside the call and still being sent when the tool returned (the client's
     #: handles, see `CallScope.turns`): waited for with its event. Nothing here holds the call
-    #: itself, so its result isn't kept for as long as the sending takes.
-    turns: frozenset[Any]
+    #: itself, so its result isn't kept for as long as the sending takes. For a tool list, the
+    #: events it queued, all in once `built` is done.
+    turns: Collection[Any]
     #: The reply waits for the sending, until `reply_by`: flush() inside the tool, or
     #: `flush_before_reply` without `wait_until`.
     reply_waits: bool
@@ -1660,6 +1702,10 @@ def build_record(
         record["toolDescription"] = call.description
     if call.instructions is not None:
         record["serverInstructions"] = call.instructions
+    if call.passed is not None:
+        record["inputNames"], record["undeclaredInputs"] = call.passed
+    if outcome.empty is not None:
+        record["emptyResult"] = outcome.empty
     if call.extras.answer:
         record["extra"] = "missing_tools"
     if call.inputs:
@@ -1687,6 +1733,10 @@ def server_info(state: State) -> Any:
         if isinstance(value, str):
             out[key] = value
     return out or None
+
+
+def server_name(state: State) -> str | None:
+    return plain_text(wire(server_info(state), "name"))
 
 
 def outcome_of(state: State, call: Running, dispatch: Dispatch, result: Any, thrown: BaseException | None) -> Outcome:
@@ -1748,6 +1798,8 @@ def outcome_of(state: State, call: Running, dispatch: Dispatch, result: Any, thr
                 if text is not None:
                     error["message"] = text
             outcome.error = error
+    elif state.settings.discovery and not call.extras.answer and outcome.task is None and outcome.round != "input_required":
+        outcome.empty = empty_result(dispatch.read(result, "content"), dispatch.read(result, "structuredContent"))
     return outcome
 
 
@@ -1888,7 +1940,7 @@ def unchanged(before: tuple[tuple[tuple[Any, Any], ...], int | None] | None, val
 
 
 async def sent_by(
-    internal: Internal, call_id: str, built: concurrent.futures.Future[None], deadline: float, turns: frozenset[Any] = frozenset()
+    internal: Internal, call_id: str, built: concurrent.futures.Future[None], deadline: float, turns: Collection[Any] = ()
 ) -> None:
     """Waits for the call's event to be built, then for it and `turns` (see `Waits`) to be sent or
     given up, until `deadline` (monotonic seconds). Cancelling it ends it at once."""

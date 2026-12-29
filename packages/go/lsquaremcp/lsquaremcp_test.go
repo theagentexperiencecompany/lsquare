@@ -236,6 +236,7 @@ func TestACallBecomesOneEvent(t *testing.T) {
 	h := newHarness(t, &Options{
 		Tools:      []*mcp.Tool{searchTool},
 		ServerInfo: &mcp.Implementation{Name: "orders", Version: "1.2.3"},
+		Discovery:  Off,
 		Identify: func(ctx context.Context, call Call) (*Identity, error) {
 			asked = call
 			return &Identity{OrgID: "org_1", UserID: "user_1", ConversationID: "conv_1", Metadata: map[string]any{"plan": "pro", "seats": 3}}, nil
@@ -446,7 +447,7 @@ func (quiet) Warn(string) {}
 func TestADescriptionIsTheOneLastListed(t *testing.T) {
 	// With the extras off the wrapper never lists the tools itself: before any listing, and
 	// without Options.Tools, a call has no description.
-	h := newHarness(t, &Options{Extras: Extras{DisableSessions: true, DisableIntent: true, DisableMissingTools: true}}, lsquare.Options{})
+	h := newHarness(t, &Options{Discovery: Off, Extras: Extras{DisableSessions: true, DisableIntent: true, DisableMissingTools: true}}, lsquare.Options{})
 	_, _ = h.call("search_orders", map[string]any{"query": "x"})
 	if _, err := h.session.ListTools(context.Background(), nil); err != nil {
 		t.Fatal(err)

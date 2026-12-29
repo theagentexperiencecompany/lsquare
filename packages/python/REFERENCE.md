@@ -81,7 +81,7 @@ lsquare.capture({"question": question, "answer": answer, "toolCalls": tool_calls
 
 ```python
 def identify(call):
-    # call.tool_name, call.args, call.context, call.signal
+    # call.tool_name, call.args, call.context, call.signal, call.request
     return {"orgId": ..., "userId": ..., "conversationId": ..., "metadata": {...}}
 
 instrument(mcp, lsquare, identify=identify)
@@ -121,6 +121,64 @@ as the client's one `shutdown`, since it isn't sent, nor is that event's build f
 On stateful HTTP, mcp 1.x and fastmcp 3.x run a session's handlers in the context of the request
 that opened the session, so context variables your ASGI middleware sets (auth, tenants) hold the
 first request's values there. Read the request from `call.context` (`call.context.request`) instead.
+
+It is also asked who a `tools/list` is for, to record the organization that connected
+([below](#tool-lists)): `call.request` is then `"tools/list"`, and `"tools/call"` for a call.
+
+### Tool lists
+
+From each `tools/list`, the wrapper records what your own server answered, before the extras are
+added to it, as events apart from the calls'. `discovery=False` turns all of this off.
+
+**Who connected.** On the first page of a list, `identify` runs in the background once the page is
+ready, with `call.request` `"tools/list"`, `call.tool_name` `""`, `call.args` `{}` and the same
+`call.context` as a call's. If it gives an `orgId`, a `connection` event is sent with it, the
+calling app, the server and the protocol version, once per organization and server a day (UTC) from
+each process; LSquare counts the ones other processes send once. The rest of what it gives isn't
+sent.
+
+An `identify` that finds the organization in the request (its auth info, a header) needs no change.
+One that needs the tool's arguments can't tell: whether it raises, gives no `orgId` or takes more
+than a second, no event is sent, `on_error` isn't called, the list and later calls go on as ever,
+and the client logs one warning. Lists take at most half of `max_concurrent_hooks`, so they never
+keep a call from being identified. To skip them yourself:
+`if call.request == "tools/list": return None`.
+
+**The tools.** Each tool on the page that this process hasn't sent that day goes in a `tools` event:
+`name`, `title`, `description`, `annotations` (MCP's four hints) and `parameters`, each with its
+`name`, `type`, `items`, `required`, `description`, `format` and `enumCount`, how many values it
+allows. A tool that changed is sent again. Parameters are the schema's top-level ones, at most 100 a
+tool; one whose schema is a union or a reference has none, and one that takes nothing an empty list.
+Descriptions are cut at 1,000 characters, titles and parameters' descriptions at 300, and all are
+redacted like any text, as are parameters' names. Defaults, examples, constants and the values an
+enum allows are never read into the event. Where `descriptions` is off for a tool, so are its title
+and its parameters' descriptions. A process sends at most 2,000 tools a day, so a server that writes
+its tools anew for each user doesn't fill your quota.
+
+**What a call passed.** `inputNames` has the names of the arguments that the tool declares, in the
+order sent, and `undeclaredInputs` counts the others, whose names aren't sent, since an agent made
+them up. They come from where the tool's description does ([below](#tool-descriptions)): its
+registration, or else what this process last listed under that server's name, by any of its
+instances. A call before any list then has neither. Nor do `get_more_tools` or a
+limited-diagnostics event.
+
+**Whether it found anything.** `emptyResult` is on every completed call, whether or not its result is
+recorded. It's `true` when everything in the result is `null`, blank, or a list or object of such
+values. Next to a list with no items, a zero or `false` counts as blank too (`{"orders": [],
+"total": 0}`); anywhere else it is the answer (`{"balance": 0}`). Text is read as JSON where it is
+JSON, and any other text, a page number or a file is something found. Structured content with an
+empty list decides, whatever the text beside it says. It is worked out from what the tool gave,
+before the extras add to it, and never from more than 10,000 characters of text or 1,000 values: a
+result past those holds something. A failed call, a task, a request for input and `get_more_tools`
+have none, nor does a limited-diagnostics event.
+
+An app may list the tools at other times than when it connects: the MCP Python SDK's own client
+does after calling a tool it hasn't listed. `identify` is asked then too. When a low-level server on
+mcp 1.x lists its own tools as it handles a call, only their parameters' names are kept, for the
+calls after it.
+
+`before_send` gets both kinds of event, and can change a `tools` event's `tools`, either's `server`,
+and a connection's `client` and `protocolVersion`, or drop them by returning `None`.
 
 ### Tool descriptions
 
@@ -356,14 +414,16 @@ your process or its CPU once the reply is sent, pass one of:
   sending (its event, and the turns captured inside it before the tool returned) is handed to it
   as a coroutine that ends once they're sent or given up, without delaying the reply, however the
   call ends, a cancelled one included. The client's threads send the event either way: the
-  coroutine only waits for that, so a host may start it after the reply.
+  coroutine only waits for that, so a host may start it after the reply. What a
+  [tool list](#tool-lists) records is handed to it too, when there is something to send.
 - `flush_before_reply=True`, for hosts that stop the CPU after the reply, such as AWS Lambda or
   Cloud Run without always-on CPU: each call waits for its event to be sent, up to
   `flush_timeout_ms` (2 seconds by default, `identify` included; with 0 the reply doesn't wait, and
   `identify` keeps its second), before replying or raising its
   handler's error again (a cancellation isn't held up), so each reply
   waits for one request to the ingestion, usually a short one. Past `flush_timeout_ms` the reply
-  goes anyway, and the event is sent only if the process keeps running.
+  goes anyway, and the event is sent only if the process keeps running. A `tools/list` waits the
+  same way for what it records.
 
 If both are set, `wait_until` is used, with one warning. Where neither is set, the wrapper warns once
 per client on hosts it recognises: AWS Lambda, Cloud Run and Vercel. Cloudflare Python Workers have
@@ -537,7 +597,8 @@ stuck (under a test that freezes the monotonic clock, each waits its half second
 call they don't wait for this. `wait_until`'s coroutine ends the same way. An async handler's
 own I/O isn't waited for.
 `shutdown()` counts a call whose event still waits for `identify` as failed, lets go of that call
-and its result as it ends, and reports it once, as `shutdown`. It drops an event still waiting for
+and its result as it ends, and reports it once, as `shutdown`. A tool list still waiting for it is
+waited for the same way, but isn't counted nor reported: it may have had nothing to send. It drops an event still waiting for
 `before_send` the same way, failed and reported as `shutdown`, unless a `flush()` first (`aflush()`
 on an event loop) outlasts the hook.
 After `os.fork()`, the child starts with an empty client, a disabled one included, and the parent

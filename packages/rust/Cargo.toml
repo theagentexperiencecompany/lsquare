@@ -64,6 +64,10 @@ name = "extras"
 required-features = ["rmcp"]
 
 [[test]]
+name = "discovery"
+required-features = ["rmcp"]
+
+[[test]]
 name = "capture_in_call"
 required-features = ["rmcp"]
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from ._catalog import declared_names
 from ._extras import INTENT, MISSING_TOOLS, SESSION_ID, Ownership
 from ._ownership import fastmcp_tool_ownership, mcp_tool_ownership
 from ._read import attr, in_mro, is_class, plain_text
@@ -226,6 +227,13 @@ class Read:
         except Exception:
             return None
 
+    def parameters(self, name: str) -> frozenset[str] | None:
+        """The names of the parameters the definitions of `name` declare to agents, the same on
+        every registration. None as for `description()`: the listing then says."""
+        tools = self.tools(name)
+        found = {declared_names(attr(tool, "parameters")) for tool in tools or ()}
+        return found.pop() if len(found) == 1 else None
+
     def _one(self, tool: Any) -> Ownership:
         try:
             if self.kind == "fastmcp":
@@ -279,6 +287,9 @@ class Registry:
 
     def description(self, name: str) -> str | None:
         return self.read().description(name)
+
+    def parameters(self, name: str) -> frozenset[str] | None:
+        return self.read().parameters(name)
 
     def offers_missing_tools(self) -> bool:
         return self.read().offers_missing_tools()

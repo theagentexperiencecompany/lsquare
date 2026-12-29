@@ -24,6 +24,7 @@ from typing import Any
 from . import _fastmcp
 from .._client import _enter_callback, current_depth
 from ._call import Running, State, high_mode, http_session, listed, low_listed, made_session, note_listed, on_call, sse_message, tap_tools
+from ._discover import discover, listing_sent, note_parameters
 from ._lists import Reader, forget, mark
 from ._read import attr, cancelled, in_mro, loaded, wire
 from ._run import in_stdio
@@ -183,21 +184,31 @@ def _list_handler(state: State, original: Callable[..., Any]) -> Callable[..., A
         listing = await original(request)
         # Each tool's description, as the handler listed it: the cache fill's listing too.
         _note_listed(state, listing)
+        tools = attr(_unroot(listing)[0], "tools")
         # The output-schema cache fill (a None request) keeps the developer's own tools.
         if request is None:
+            note_parameters(state, tools)
             return listing
-        try:
-            context = _request_context()
-            _watch(state, context)
-            if not high_mode(state) and state.low_extras.any():
-                return await _with_low_extras(state, listing, request, context)
-            return _with_extras(state, listing)
-        except Exception as error:
-            if cancelled(error):
-                raise
-            return listing
+        waits = discover(state, Call(state, original, request), tools, attr(attr(request, "params"), "cursor") is None)
+        reply = await _extended(state, listing, request)
+        await listing_sent(state, waits)
+        return reply
 
     return handler
+
+
+async def _extended(state: State, listing: Any, request: Any) -> Any:
+    """The listing with the extras, or as it came."""
+    try:
+        context = _request_context()
+        _watch(state, context)
+        if not high_mode(state) and state.low_extras.any():
+            return await _with_low_extras(state, listing, request, context)
+        return _with_extras(state, listing)
+    except Exception as error:
+        if cancelled(error):
+            raise
+        return listing
 
 
 def _note_listed(state: State, listing: Any) -> None:

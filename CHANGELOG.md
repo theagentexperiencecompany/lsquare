@@ -5,6 +5,27 @@ the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Ru
 
 ## Unreleased: npm, PyPI, Go and crates.io
 
+**Before you upgrade:** servers now also record who connects and which tools they list. To keep
+events as they were: `discovery: false` (`discovery=False`, `Discovery: lsquaremcp.Off`,
+`.discovery(false)`).
+
+### Who connects, and what they're offered
+
+- **A `connection` event, once a day per organization,** when an app lists your tools, before any
+  call: the organization, the app and the server, never the person. It comes from the `identify` you
+  already have, which now also runs for a `tools/list`, with an empty tool name and no arguments,
+  after the list is ready. One that needs the arguments gives no organization: nothing is sent, and
+  the client says so once.
+- **A `tools` event, once a day and when a tool changes:** each tool's name, title, description,
+  parameters and hints, as your server lists them. Never a default, an example or an allowed value.
+- **`inputNames` and `undeclaredInputs` on each `tool_call`:** which of the tool's parameters the
+  call passed, and how many others it made up. Names only, with inputs off too.
+- **`emptyResult` on each completed `tool_call`:** whether its result held nothing, as `[]` or
+  `{"orders": [], "total": 0}` do. Yes or no only, with results off too.
+- **A `descriptions` function is asked about every tool a list has,** not only the ones called.
+- **`beforeSend` gets the two new kinds.** One that expects only turns and tool calls should pass on
+  the events it doesn't know, or drop them.
+
 ### Calls of one task stay together
 
 - **The agent chooses its task's ID, and sends it from its first call.** Until now it left
@@ -29,6 +50,11 @@ the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Ru
 - **It never fills `client`.** It can be the name of an HTTP library, or, from an MCP client that
   runs in a browser, that browser and its system. `beforeSend` can change it or
   [take it out](packages/lsquare/REFERENCE.md#the-calling-app).
+
+### The contract
+
+- `@lsquare/contract` 0.1.13 has the two kinds and the three fields, and the cases every SDK passes, in
+  `tool-lists.json`. An ingestion on an earlier contract refuses the two kinds.
 
 ## `lsquare` 0.2.0-beta.8 on crates.io
 

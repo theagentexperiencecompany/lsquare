@@ -142,7 +142,7 @@ async def test_a_descriptions_function_is_asked_once_a_call_and_decides_for_each
         asked.append(name)
         return name != "search"
 
-    instrument(app, lsquare, extras=OFF, descriptions=descriptions)
+    instrument(app, lsquare, extras=OFF, descriptions=descriptions, discovery=False)
     async with connect(app) as connection:
         await connection.call("search", {"query": "shoes"})
         await connection.call("lookup", {"order_id": "7"})

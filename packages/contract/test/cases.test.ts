@@ -67,6 +67,47 @@ describe('the shared cases', () => {
   })
 })
 
+// tool-lists.json is apart from the cases: an SDK that records no tool lists passes all of those.
+describe('the shared tool lists', () => {
+  const lists = JSON.parse(readFileSync(fileURLToPath(new URL('../tool-lists.json', import.meta.url)), 'utf8')) as { connections: Case[]; tools: Case[]; calls: Case[]; results: Case[] }
+  const check = (event: unknown) => {
+    const sent = { eventId: 't/1', capturedAt: '2026-10-28T00:00:00.000Z', sdk: { name: 'lsquare', version: '0.2.0', language: 'js' }, ...(expand(event) as object) }
+    const result = validateEvent(JSON.parse(JSON.stringify(sent)))
+    return result.ok ? 'valid' : result.reason
+  }
+
+  it('hold named cases, whose events pass the checks', () => {
+    for (const cases of [lists.connections, lists.tools, lists.calls, lists.results]) {
+      expect(cases.length).toBeGreaterThan(0)
+      expect(new Set(cases.map((test) => test.name)).size).toBe(cases.length)
+    }
+    for (const test of [...lists.connections, ...lists.tools]) expect(check(test.event), test.name).toBe('valid')
+  })
+
+  it("are refused with who the person is, or a value from a tool's schema", () => {
+    const connection = lists.connections[0]?.event as object
+    for (const extra of [
+      { userId: 'jane' },
+      { conversationId: 'c' },
+      { metadata: {} },
+      { sessionId: 's' },
+      { client: { name: 'claude', userId: 'jane' } },
+      { server: { name: 'srv', orgId: 'acme' } },
+      { sdk: { name: 'lsquare', version: '0.2.0', language: 'js', userId: 'jane' } },
+    ]) expect(check({ ...connection, ...extra }), JSON.stringify(extra)).toBe('invalid_field')
+    const { orgId, ...anonymous } = connection as { orgId?: string }
+    expect(check(anonymous)).toBe('missing_field')
+    const tools = lists.tools[0]?.event as object
+    expect(check({ ...tools, orgId: 'acme' })).toBe('invalid_field')
+    expect(check({ ...tools, server: { name: 'srv', orgId: 'acme' } })).toBe('invalid_field')
+    expect(check({ ...tools, sdk: { name: 'lsquare', version: '0.2.0', language: 'js', orgId: 'acme' } })).toBe('invalid_field')
+    for (const value of [{ default: 'a' }, { enum: ['a'] }, { examples: ['a'] }, { const: 'a' }]) {
+      expect(check({ ...tools, tools: [{ name: 'a', ...value }] }), JSON.stringify(value)).toBe('invalid_field')
+      expect(check({ ...tools, tools: [{ name: 'a', parameters: [{ name: 'b', ...value }] }] }), JSON.stringify(value)).toBe('invalid_field')
+    }
+  })
+})
+
 describe("an event's SDK", () => {
   const event = (sdk: unknown) => ({
     eventId: '6f1c2a3b-4d5e-4f60-8a71-829304a5b6c7',

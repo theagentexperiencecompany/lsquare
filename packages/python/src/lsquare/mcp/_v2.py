@@ -35,6 +35,7 @@ from ._call import (
     tap_tools,
     unchanged,
 )
+from ._discover import discover, listing_sent
 from ._lists import Reader, forget, mark
 from ._extras import missing_tools_reply
 from ._read import attr, cancelled, in_mro, item, loaded, wire
@@ -250,6 +251,14 @@ class Outer:
         # Each tool's description, as the page lists it, whatever the extras then add.
         if state.lists.describes:
             note_listed(state, item(listing, "tools"), lambda tool: item(tool, "name"), lambda tool: item(tool, "description"))
+        waits = discover(state, Call(state, ctx, call_next, misplaced=False), wire(listing, "tools"), item(attr(ctx, "params"), "cursor") is None)
+        reply = await self._extended(listing, ctx, call_next)
+        await listing_sent(state, waits)
+        return reply
+
+    async def _extended(self, listing: Any, ctx: Any, call_next: Callable[[Any], Any]) -> Any:
+        """The listing with the extras, or as it came."""
+        state = self.state
         try:
             # Checked after the await too: the handler may have been replaced meanwhile.
             _check_replaced(state)
