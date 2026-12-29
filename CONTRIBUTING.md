@@ -79,7 +79,9 @@ the same `Cargo.lock`. `.cargo/config.toml` has `cargo update` keep to versions 
 it; to check here, `rustup toolchain install 1.88` and `cargo +1.88 check --locked`.
 
 `Cargo.lock` has the newest `rmcp` the crate accepts, and CI runs the tests with the oldest too.
-To check here, keeping a copy of the lockfile and putting it back after:
+Each week a job (`mcp-sdk-releases.yml`) runs them with the newest there is, and fails if the crate
+doesn't accept it yet; and it builds a new project made as the crate's README says. To check the
+oldest here, keeping a copy of the lockfile and putting it back after:
 
 ```sh
 cp Cargo.lock Cargo.lock.saved

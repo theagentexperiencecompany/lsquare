@@ -1,6 +1,6 @@
 [package]
 name = "lsquare"
-version = "0.2.0-beta.7"
+version = "0.2.0-beta.8"
 edition = "2021"
 rust-version = "1.88"
 description = "Record every tool call of your MCP server in LSquare"
@@ -32,11 +32,11 @@ tokio = { version = "1.44", features = ["rt", "sync", "time", "macros"] }
 uuid = { version = "1.16", features = ["v4"] }
 # Each version the wrapper forwards every `ServerHandler` method of, and no later one: a method a
 # later rmcp adds would answer with rmcp's default in place of the handler's own.
-rmcp = { version = ">=3.11, <3.13", default-features = false, features = ["server"], optional = true }
+rmcp = { version = ">=3.11, <3.18", default-features = false, features = ["server"], optional = true }
 
 [dev-dependencies]
 axum = "0.8"
-rmcp = { version = ">=3.11, <3.13", features = ["server", "client", "macros", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = ">=3.11, <3.18", features = ["server", "client", "macros", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
 schemars = "1"
 tokio = { version = "1.44", features = ["full"] }

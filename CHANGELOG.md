@@ -3,6 +3,18 @@
 What each release changes, newest first: `lsquare` on npm, `lsquare` on PyPI, and `@lsquare/node`,
 the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Rust's 0.2.0-beta.7.
 
+## `lsquare` 0.2.0-beta.8 on crates.io
+
+**Upgrade to use `rmcp` 3.13 or later.** Events are the same as before.
+
+- **`rmcp` 3.11 to 3.17 are accepted.** Until now only 3.11 and 3.12 were. A server can stay on the
+  version it has.
+- **A new project builds again.** The README had it add `rmcp@~3.12`, which since 2026-12-09 comes
+  with macros too new for it, so `#[tool_handler]` failed (``cannot find function
+  `reject_cursor` ``), with `lsquare` or without it. It now adds `rmcp@~3.17`, whose macros are
+  always its own version. A server that stays on an `rmcp` before 3.15 should keep its `Cargo.lock`:
+  the README says [why, and what to do without it](packages/rust/README.md#on-rmcp-before-315).
+
 ## `lsquare` 0.2.0b12 on PyPI
 
 **Upgrade if your server uses `MCPServer` from `mcp` 2.4.0 or later** (out 2026-12-18). Servers on
