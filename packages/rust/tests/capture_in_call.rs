@@ -1045,3 +1045,64 @@ async fn a_captured_conversation_groups_the_call_in_place_of_a_session() {
     assert_eq!(events[2]["conversationId"], "conv_42");
     assert_eq!(events[3]["sessionId"], sent);
 }
+
+#[tokio::test]
+async fn a_user_a_capture_names_moves_no_call_out_of_its_session_unless_identify_failed() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let inside = lsquare.clone();
+    let mut server = agent(move |tool, _| {
+        let lsquare = inside.clone();
+        async move {
+            if tool == "ask" {
+                lsquare.capture(Turn::new().org_id("acme").user_id("u9"));
+            }
+            done()
+        }
+    });
+    server.defined = true;
+    let sent = || json!({ "session_id": "ses_AbCdEfGhIjKlMnOpQrStUv" });
+    let (acme, acme_and_u9) = (
+        "835b29052fd58599f790dc3dc724b05490f0683dcbaa9ccbb00337a627751e7b",
+        "e9129bfe8f29259440e66086500c2b72edfb1c807fb76670de235de6873ed651",
+    );
+
+    // identify answers: the capture names the call's user, and its session is the others'.
+    let fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing = fails.clone();
+    let options = InstrumentOptions::new().identify(move |_| {
+        let fails = failing.load(Ordering::SeqCst);
+        async move {
+            if fails {
+                return Err(IdentifyError::new());
+            }
+            Ok(Identity::new().org_id("acme"))
+        }
+    });
+    let mcp = modern(instrument(server.clone(), &lsquare, options)).await;
+    call(&mcp, "search", sent()).await.unwrap();
+    call(&mcp, "ask", sent()).await.unwrap();
+    settled(&lsquare).await;
+    // It fails: whose call it is, only the capture says.
+    fails.store(true, Ordering::SeqCst);
+    call(&mcp, "ask", sent()).await.unwrap();
+    settled(&lsquare).await;
+    // There is none: what one call captures ties nothing.
+    let mcp = modern(instrument(server, &lsquare, InstrumentOptions::new())).await;
+    call(&mcp, "ask", sent()).await.unwrap();
+    settled(&lsquare).await;
+
+    let events = ingestion.events();
+    valid(&events);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["sessionId"], acme);
+    assert!(events[0].get("userId").is_none());
+    for event in &events[1..] {
+        assert_eq!(event["orgId"], "acme");
+        assert_eq!(event["userId"], "u9");
+        assert_eq!(event["sessionSource"], "sent");
+    }
+    assert_eq!(events[1]["sessionId"], acme);
+    assert_eq!(events[2]["sessionId"], acme_and_u9);
+    assert_eq!(events[3]["sessionId"], "ses_AbCdEfGhIjKlMnOpQrStUv");
+}

@@ -5,6 +5,7 @@ asyncio only; these say trio works end to end."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any
 
@@ -56,7 +57,9 @@ async def test_on_trio_a_call_is_recorded_with_the_extras_and_identify() -> None
     one, two = events.calls()
     assert one["orgId"] == "org-trio" and one["userId"] == "user-trio" and one["intent"] == "on trio"
     assert one["input"] == {"query": "a"} and one["sessionSource"] == "issued"
-    assert two["sessionId"] == match.group(1) and two["sessionSource"] == "sent"
+    # The two calls' one ID, tied to the organization and the user identify gave.
+    tied = hashlib.sha256(f"{match.group(1)}\0org-trio\0user-trio".encode()).hexdigest()
+    assert one["sessionId"] == two["sessionId"] == tied and two["sessionSource"] == "sent"
 
 
 async def test_on_trio_a_low_level_servers_snapshot_is_read_and_used() -> None:

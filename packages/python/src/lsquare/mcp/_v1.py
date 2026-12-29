@@ -350,6 +350,9 @@ class Call:
         types = loaded(TYPES)
         return types.ServerResult(types.CallToolResult.model_validate(reply))  # type: ignore[union-attr]
 
+    def meta(self) -> Any:
+        return attr(attr(self.request, "params"), "meta")
+
     def client(self) -> Any:
         params = attr(attr(self.context, "session"), "client_params")
         return attr(params, "clientInfo")

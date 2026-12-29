@@ -23,7 +23,7 @@ import (
 // leaves all three on.
 type Extras struct {
 	// DisableSessions: tools get no session_id input and no result gets a task ID line, and calls
-	// aren't grouped by their connection either.
+	// aren't grouped by Codex's conversation or their connection either.
 	DisableSessions bool
 	// DisableIntent: tools get no intent input.
 	DisableIntent bool

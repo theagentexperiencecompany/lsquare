@@ -413,7 +413,7 @@ func TestAnyOtherValueOfAnInputIsTakenOutAndIgnored(t *testing.T) {
 		}
 	}
 	// An input of the tool's own of the wrong type is the SDK's to refuse, as ever.
-	if result, err := h.call("weather", raw(`{"city":"Rome","days":"three","intent":"why"}`)); err != nil || !result.IsError || issued(result) != "" {
+	if result, err := h.call("weather", raw(`{"city":"Rome","days":"three","intent":"why"}`)); err != nil || !result.IsError || issued(result) == "" {
 		t.Errorf("%v %v", err, texts(result))
 	}
 	if event := h.latest(); event["intent"] != "why" || asJSON(event["input"]) != `{"city":"Rome","days":"three"}` || at(event, "error", "category") != "tool_error" {
@@ -517,14 +517,19 @@ func TestAToolThatIsLeftAloneGetsItsCallsAsTheyCame(t *testing.T) {
 
 func TestOnlyAResultThatSaysSomethingGetsASession(t *testing.T) {
 	h, _, _ := shop(t, modern, nil)
-	// An error result: the tool's own, or the SDK's for arguments it refused.
+	// An error result does: the tool's own, or the SDK's for arguments it refused.
 	for _, arguments := range []string{`{"city":"nowhere"}`, `{"town":"Rome"}`} {
 		failed, err := h.call("weather", raw(arguments))
-		if err != nil || !failed.IsError || issued(failed) != "" || len(texts(failed)) != 1 {
-			t.Errorf("%s: %v %v", arguments, err, texts(failed))
+		if err != nil || !failed.IsError || issued(failed) == "" || len(texts(failed)) != 2 {
+			t.Fatalf("%s: %v %v", arguments, err, texts(failed))
 		}
-		if event := h.latest(); event["sessionId"] != nil || at(event, "error", "category") != "tool_error" {
-			t.Errorf("%s: session %v, error %v", arguments, event["sessionId"], event["error"])
+		event := h.latest()
+		if event["sessionId"] != issued(failed) || event["sessionSource"] != "issued" || at(event, "error", "category") != "tool_error" {
+			t.Errorf("%s: session %v (%v), error %v", arguments, event["sessionId"], event["sessionSource"], event["error"])
+		}
+		// What is recorded is the failure's own text, without the line.
+		if at(event, "error", "message") != texts(failed)[0] || !strings.Contains(asJSON(event["result"]), "text") || strings.Contains(asJSON(event), "Task ID") {
+			t.Errorf("%s: recorded %s", arguments, asJSON(event))
 		}
 	}
 	// An error of the protocol's is no result.
@@ -573,12 +578,12 @@ func TestGetMoreTools(t *testing.T) {
 		t.Errorf("the request: %s, %v", got, event["sessionSource"])
 	}
 	refused, err := h.call("get_more_tools", raw(`{"need":7}`))
-	if err != nil || !refused.IsError || texts(refused)[0] != missingToolsNoNeed || issued(refused) != "" {
+	if err != nil || !refused.IsError || texts(refused)[0] != missingToolsNoNeed || issued(refused) == "" {
 		t.Fatalf("%v %v", err, texts(refused))
 	}
 	event = h.latest()
 	check(event)
-	if event["status"] != "error" || at(event, "error", "category") != "protocol" || event["sessionId"] != nil {
+	if event["status"] != "error" || at(event, "error", "category") != "protocol" || event["sessionId"] != issued(refused) || strings.Contains(asJSON(event), "Task ID") {
 		t.Errorf("the refusal: %v %v %v", event["status"], event["error"], event["sessionId"])
 	}
 	sent := "ses_" + strings.Repeat("m", 22)
@@ -1017,29 +1022,32 @@ func TestAListingInSeveralPages(t *testing.T) {
 // A call cancelled before the tool returned is a timeout, whatever the tool then returned.
 func TestACancelledCallGetsNoSession(t *testing.T) {
 	h := newHarness(t, nil, lsquare.Options{})
-	answer := func(cancel func()) mcp.MethodHandler {
+	answer := func(cancel func(), failed bool) mcp.MethodHandler {
 		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			if method == "tools/list" {
 				return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "search_orders", InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false}`)}}}, nil
 			}
 			cancel()
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}, IsError: failed}, nil
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	result, err := newInstrumented(bridgeOf(h.client), nil).middleware(answer(cancel))(ctx, "tools/call", callRequest(`{}`))
-	if got, _ := result.(*mcp.CallToolResult); err != nil || got == nil || issued(got) != "" {
-		t.Fatalf("%v %v", err, result)
+	// Failed: what the SDK makes of the error a tool returns once its context ends.
+	for _, failed := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		result, err := newInstrumented(bridgeOf(h.client), nil).middleware(answer(cancel, failed))(ctx, "tools/call", callRequest(`{}`))
+		if got, _ := result.(*mcp.CallToolResult); err != nil || got == nil || issued(got) != "" {
+			t.Fatalf("%v %v", err, result)
+		}
+		if event := h.latest(); event["sessionId"] != nil || at(event, "error", "category") != "timeout" {
+			t.Errorf("session %v, error %v", event["sessionId"], event["error"])
+		}
+		// The same call, not cancelled, is given one.
+		result, _ = newInstrumented(bridgeOf(h.client), nil).middleware(answer(func() {}, failed))(context.Background(), "tools/call", callRequest(`{}`))
+		if got, _ := result.(*mcp.CallToolResult); got == nil || issued(got) == "" {
+			t.Errorf("a call that wasn't cancelled: %v", result)
+		}
+		h.latest()
 	}
-	if event := h.latest(); event["sessionId"] != nil || at(event, "error", "category") != "timeout" {
-		t.Errorf("session %v, error %v", event["sessionId"], event["error"])
-	}
-	// The same call, not cancelled, is given one.
-	result, _ = newInstrumented(bridgeOf(h.client), nil).middleware(answer(func() {}))(context.Background(), "tools/call", callRequest(`{}`))
-	if got, _ := result.(*mcp.CallToolResult); got == nil || issued(got) == "" {
-		t.Errorf("a call that wasn't cancelled: %v", result)
-	}
-	h.latest()
 }
 
 // What the tool's code does with the request it was given changes nothing in the event, and

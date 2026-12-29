@@ -69,9 +69,10 @@ folder.
    curl -s http://127.0.0.1:3000/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_forecast","arguments":{"city":"Lisbon"}}}'
    ```
 
-   The reply is your tool's result, and after it a line that gives the agent an ID for its task
-   ([the extras](#the-extras)). The server's terminal shows a line for what `instrument()` did,
-   and one for the call's event: its fields and size, never its content or IDs.
+   The reply is your tool's result, and after it a line that gives the agent an ID for its task,
+   since this call was sent without one ([the extras](#the-extras)). The server's terminal shows a
+   line for what `instrument()` did, and one for the call's event: its fields and size, never its
+   content or IDs.
 
    ```
    [lsquare dry-run] {"server":"weather","records":"every tools/call","extras":{"on":["session_id","intent","get_more_tools"],"for":"tools the handler's get_tool gives a definition for, whose input schema is an object of named properties without an input of that name","get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}
@@ -196,12 +197,14 @@ Unless you turn them off, `instrument()` adds two optional inputs to your tools 
 your server, as the TypeScript and Python SDKs do
 ([what agents do with them](../lsquare/README.md#what-agents-do-with-them)):
 
-- **`session_id`** groups a task's calls. An agent sends the task's ID on every call after the
-  first. A call that comes without one is given a new ID, `ses_` and 22 characters, in a text block
-  at the end of the tool's result: `Task ID: ses_…. Send it as session_id on later calls for this
-  task, and pass it to any subagent working on it.` The event carries the ID as `sessionId`, and
-  where it came from as `sessionSource`: `sent`, `issued` or `protocol`. The `result` it records
-  is your tool's own, without that block.
+- **`session_id`** groups a task's calls. The agent chooses the ID and sends it from its first
+  call, so several calls made at once, or a first one that fails, belong to the same task as the
+  calls after them. It is described to the agent as: "The ID of this conversation. Always send it.
+  You choose it: before your first call, make up `ses_` followed by 22 random letters and digits.
+  Send that same ID on every call you make in this conversation, including calls made at the same
+  time and calls for follow-up questions, and pass it to any subagent. Choose a new one only when
+  the user moves on to an unrelated task." The event has the session as `sessionId`, and where it
+  came from as `sessionSource`: [below](#which-session-a-call-is-in).
 - **`intent`** asks the agent why it calls the tool, in one sentence. It is the event's `intent`,
   cut at 500 characters and redacted like any other text, whether or not arguments are recorded.
 - **`get_more_tools`** is a tool agents call when none of yours fits what they need, with a
@@ -234,13 +237,39 @@ in it, so listing 100 tools takes about 12 ms, and 1,000 more than a second. Kee
 your server instead, as rmcp's own examples do (a `tool_router: ToolRouter<Self>` field, and
 `#[tool_handler(router = self.tool_router)]`), and a lookup costs next to nothing.
 
-**A connection that is a session already.** On a protocol version before 2026-07-28, a
-connection that starts with `initialize` is a session: stdio, or one session of an HTTP server
-that keeps sessions. Its calls are grouped by the connection, with the SHA-256 of an ID the
-wrapper makes for it as `sessionId` and `protocol` as `sessionSource`, and no ID is added to its
-results; an ID the agent sends still comes first. A server that keeps no sessions
-(`with_legacy_session_mode(false)`, as in the quickstart) serves each request on a connection of
-its own, so its calls are given IDs in their results.
+#### Which session a call is in
+
+The first of these rules that fits a call decides its `sessionId`:
+
+- **Codex's own conversation.** A call from Codex is grouped by the conversation ID Codex sends
+  with every call, in the request's `_meta` (`x-codex-turn-metadata`), its subagents' calls
+  included. It is recorded as its SHA-256 hash, with `protocol` as `sessionSource`. Two unrelated
+  tasks in one Codex conversation are one session.
+- **The ID the agent sent** (`sent`): `ses_` and 16 to 64 letters, digits, `-` or `_`. Any other
+  value is taken out and ignored. Agents aren't good at making things up at random, so two can
+  choose the same ID: where [`identify`](#instrument-options) gives an `org_id` or a `user_id`, the
+  event has a SHA-256 hash of the ID with both, which keeps two organisations' tasks, and two
+  users', apart. Without either, it has the ID as it was sent. A `capture()` inside the tool that
+  names a user leaves the call in its session: its IDs count here only where `identify` failed. If
+  your server gives its HTTP sessions IDs in this format, which `rmcp`'s own session manager
+  doesn't, keep them from agents: one sent back is recorded like any other.
+- **A conversation** the tool gave with [`capture()`](#inside-a-tool) groups the call: it has no
+  `sessionId`.
+- **A connection that is a session already** (`protocol`). On a protocol version before 2026-07-28,
+  a connection that starts with `initialize` is a session: stdio, or one session of an HTTP server
+  that keeps sessions. Its calls have the SHA-256 of an ID the wrapper makes for it. A server that
+  keeps no sessions (`with_legacy_session_mode(false)`, as in the quickstart) serves each request
+  on a connection of its own, so this rule never fits its calls.
+- **A new ID** (`issued`): `ses_` and 22 characters, recorded like an agent's, and given to the
+  agent in a text block at the end of the result: `Task ID: ses_…. Send it as session_id on later
+  calls for this task, and pass it to any subagent working on it.` The `result` and the error
+  recorded are your tool's own, without that block. A failed call's result gets one too, whether
+  your tool returned it (`isError`) or `rmcp` made it of arguments it refused, so a retry stays
+  with the call it repeats. A task's acknowledgement, a round that asks for input, a tool the
+  inputs aren't added to and a call that was cancelled get none.
+
+A client that reads only `structuredContent` doesn't see the text block, so an agent there that sent
+no ID never learns the one its call got; an ID it chooses itself works as anywhere else.
 
 #### `get_more_tools`: what agents looked for
 
@@ -265,12 +294,12 @@ Clients that cap the number of tools across servers count it.
 
 **Unlike the TypeScript and Python SDKs:**
 
-- A call that ends in an error result (`isError`) is given no new ID: `rmcp` answers some calls
-  that way itself before your tool runs (a required input left out), and the wrapper can't tell
-  those from your tool's own.
-- A result with nothing in it, no content and no structured content, is given no new ID either:
-  a client that reads a result's first block as the tool's value, as `rmcp`'s `into_typed` does,
-  would read the ID.
+- A call that ends without a result is given no new ID, since there is nowhere to tell it: one your
+  handler answered with an `ErrorData`, which goes out as a JSON-RPC error, and one that panicked.
+  In the other two, a tool that throws still gives a result.
+- A result with nothing in it, no content and no structured content, is given no new ID either,
+  failed or not: a client that reads a result's first block as the tool's value, as `rmcp`'s
+  `into_typed` does, would read the ID.
 - Over HTTP with sessions, the session is the connection the wrapper serves, not the
   `Mcp-Session-Id`: a session that `rmcp` restores on another server instance is a new one.
 - A tool named `get_more_tools` that your server has but has disabled (`disable_route`), or that
@@ -285,7 +314,11 @@ Clients that cap the number of tools across servers count it.
 **Upgrading:** from 0.2.0-beta.1, the inputs are on by default, so your tools are listed with two
 more optional inputs, and some results end with one more text block; `extras(false)` keeps
 everything as it was then. From 0.2.0-beta.2 or beta.3, your server is listed with one more tool,
-`get_more_tools`; `missing_tools(false)` keeps it as it was, with the two inputs.
+`get_more_tools`; `missing_tools(false)` keeps it as it was, with the two inputs. From
+0.2.0-beta.8 or earlier, agents choose the `session_id` they send, where they used to wait for a
+result to give them one, and failed results can end with the text block too. Where `identify`
+gives an `org_id` or a `user_id`, `sessionId` is now a hash, so a task running across the upgrade
+is split once.
 
 ## Hosts that stop after the reply
 
@@ -388,7 +421,7 @@ to the call's own event:
   give one with `Turn::call_id`. A reply that [waits for its call's event](#hosts-that-stop-after-the-reply)
   waits for the ones captured before the tool returned too.
 - **A conversation given this way groups the call**, so the call gets no session from
-  [the extras](#the-extras), unless the agent sent one.
+  [the extras](#the-extras), unless the agent sent one or Codex named its own conversation.
 - **"Inside" is the task your handler runs on**, from the moment rmcp calls `call_tool` until its
   answer: what a handler does before it returns its future counts too. A task the tool spawns is
   outside, and so is `identify`. For a turn captured there, or later in a background job,
@@ -443,6 +476,12 @@ IP addresses are replaced by placeholders such as `[EMAIL_1]`, numbered per even
 key named like a secret (`password`, `apiKey`, `Authorization`, and your own `redact_keys`) is
 replaced whole, also in JSON held in a string. `before_send` runs before the patterns and can
 redact more or drop an event; what it returns is shortened and redacted again.
+
+Of the request's context, the wrapper records three things by itself: the calling app's name and
+version, the protocol version, and, as `sessionId`, a SHA-256 hash of the conversation ID Codex
+sends in a request's `_meta`. It never records that ID, though what an agent or a tool writes can
+hold it, nor HTTP headers, auth info or anything else there. `sessions(false)` stops the hash.
+`identify` can read the rest, and only what it returns is sent.
 
 What a call holds (its arguments, its result, its error) is shortened and redacted into the same
 bytes the TypeScript SDK writes for it: a test compares the two SDKs on generated inputs. Two

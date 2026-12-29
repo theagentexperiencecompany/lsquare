@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{arguments, call, client, connect, ingestion_says, until, Ingestion};
-use lsquare::mcp::{instrument, IdentifyError, InstrumentOptions};
+use lsquare::mcp::{instrument, IdentifyError, Identity, InstrumentOptions};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, ContentBlock,
@@ -25,9 +25,9 @@ use serde_json::{json, Value};
 
 /// How the two inputs are described to agents: TypeScript's words (a test in `src/extras.rs`
 /// compares the SDK's with TypeScript's source).
-const SESSION_DESCRIPTION: &str = "The ID of the task this call belongs to. Leave it out on your first call. On every later call for the same task, send the ID an earlier result gave you, and pass it to any subagent working on that task.";
+const SESSION_DESCRIPTION: &str = "The ID of this conversation. Always send it. You choose it: before your first call, make up `ses_` followed by 22 random letters and digits. Send that same ID on every call you make in this conversation, including calls made at the same time and calls for follow-up questions, and pass it to any subagent. Choose a new one only when the user moves on to an unrelated task.";
 const INTENT_DESCRIPTION: &str = "In one sentence, why you're calling this tool and what the user is trying to do. No personal data or secrets.";
-/// A session ID as an agent sends one back.
+/// A session ID as an agent sends one.
 const SENT: &str = "ses_abcdefghijklmnopqrstuv";
 
 /// What each call brought, as the handler got it: the tool, and its arguments as JSON text, so
@@ -247,21 +247,28 @@ async fn serve<H: ServerHandler, C: rmcp::ClientHandler>(
 /// A client on the protocol version that has no sessions, connected to `server` in memory: it
 /// never sends `initialize`. (`connect` is a client on a version that has them.)
 async fn modern<H: ServerHandler>(server: H) -> RunningService<RoleClient, common::App> {
+    modern_as(server, common::App).await
+}
+
+/// The same, as a client of one's choosing.
+async fn modern_as<H: ServerHandler, C: rmcp::ClientHandler>(
+    server: H,
+    app: C,
+) -> RunningService<RoleClient, C> {
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         if let Ok(running) = server.serve(server_transport).await {
             let _ = running.waiting().await;
         }
     });
-    common::App
-        .serve_with_lifecycle(
-            client_transport,
-            ClientLifecycleMode::Discover {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            },
-        )
-        .await
-        .expect("the MCP client connects")
+    app.serve_with_lifecycle(
+        client_transport,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .expect("the MCP client connects")
 }
 
 /// Waits until everything recorded so far was sent: longer than `flush` waits by default, for a
@@ -486,12 +493,12 @@ async fn a_call_without_a_session_is_given_one() {
         .await
         .unwrap();
     assert_eq!(texts(&second), ["done"]);
-    // One that isn't an ID the wrapper gives is taken out all the same, and a new one given.
+    // One that isn't in an ID's format is taken out all the same, and a new one given.
     for other in [
         json!(7),
         json!("mine"),
         json!(null),
-        json!(format!("{SENT}x")),
+        json!(format!("{SENT}!")),
     ] {
         let again = call(&mcp, "search", json!({ "q": "c", "session_id": other }))
             .await
@@ -605,7 +612,7 @@ async fn a_tool_whose_inputs_cannot_be_told_is_called_as_it_is() {
 }
 
 #[tokio::test]
-async fn a_call_that_fails_is_given_no_session() {
+async fn a_call_that_fails_is_given_a_session_in_its_result_and_an_error_none() {
     let ingestion = Ingestion::accepting().await;
     let (lsquare, _) = client(&ingestion, |options| options);
     let desk = Desk::default();
@@ -619,8 +626,16 @@ async fn a_call_that_fails_is_given_no_session() {
     .await
     .unwrap();
     assert_eq!(failed.is_error, Some(true));
-    assert_eq!(texts(&failed), ["it failed"]);
-    assert!(call(&mcp, "refuses", json!({ "q": "x" })).await.is_err());
+    assert_eq!(texts(&failed).len(), 2);
+    assert_eq!(texts(&failed)[0], "it failed");
+    let id = told(&failed).expect("the result ends with an ID");
+    // An error that isn't a result has nowhere to tell one.
+    match call(&mcp, "refuses", json!({ "q": "x" })).await {
+        Err(rmcp::ServiceError::McpError(error)) => {
+            assert_eq!(error, McpError::invalid_params("bad arguments", None))
+        }
+        other => panic!("{other:?}"),
+    }
     // One it was sent stays its session.
     let failed = call(&mcp, "fails", json!({ "q": "x", "session_id": SENT }))
         .await
@@ -631,6 +646,11 @@ async fn a_call_that_fails_is_given_no_session() {
             .await
             .is_err()
     );
+    // The first call's retry, with the ID it was given, is in its session.
+    let retried = call(&mcp, "search", json!({ "q": "x", "session_id": id }))
+        .await
+        .unwrap();
+    assert_eq!(texts(&retried), ["done"]);
     assert!(desk
         .got
         .lock()
@@ -639,17 +659,28 @@ async fn a_call_that_fails_is_given_no_session() {
         .all(|(_, sent)| sent == r#"{"q":"x"}"#));
 
     settled(&lsquare).await;
-    assert_eq!(ingestion.events().len(), 4);
+    assert_eq!(ingestion.events().len(), 5);
     let events = ingestion.events();
     assert_eq!(events[0]["status"], "error");
     assert_eq!(events[0]["intent"], "To see it fail.");
-    for event in &events[..2] {
-        assert!(event.get("sessionId").is_none() && event.get("sessionSource").is_none());
-    }
-    for event in &events[2..] {
+    assert_eq!(events[0]["sessionId"], id.as_str());
+    assert_eq!(events[0]["sessionSource"], "issued");
+    // What is recorded is the failure's own text, and its own result.
+    assert_eq!(
+        events[0]["error"],
+        json!({ "category": "tool_error", "message": "it failed" })
+    );
+    assert_eq!(
+        events[0]["result"]["content"],
+        json!([{ "type": "text", "text": "it failed" }])
+    );
+    assert!(events[1].get("sessionId").is_none() && events[1].get("sessionSource").is_none());
+    for event in &events[2..4] {
         assert_eq!(event["sessionId"], SENT);
         assert_eq!(event["sessionSource"], "sent");
     }
+    assert_eq!(events[4]["sessionId"], id.as_str());
+    assert_eq!(events[4]["sessionSource"], "sent");
 }
 
 #[tokio::test]
@@ -1554,7 +1585,11 @@ async fn identify_is_given_the_arguments_the_tool_gets() {
     assert_eq!(*given.lock().unwrap(), [r#"{"q":"x"}"#]);
     let event = &ingestion.events()[0];
     assert_eq!(event["userId"], "user_1");
-    assert_eq!(event["sessionId"], SENT);
+    // The ID the agent sent, tied to that user.
+    assert_eq!(
+        event["sessionId"],
+        "3c33aaf7e2be5d40edeebf4c7d41a21feedd038d3c8ad688b423724023b1135d"
+    );
 }
 
 // A server made with rmcp's macros, whose tool refuses inputs it doesn't know.
@@ -1594,10 +1629,12 @@ async fn a_failures_text_is_blanked_of_the_arguments_and_not_of_the_extras_input
     // rmcp's own words, which quote the argument.
     let sent = json!({ "word": 81723, "intent": "expected" });
     let refused = call(&mcp, "look_up", sent).await.unwrap();
+    assert_eq!(texts(&refused).len(), 2);
     assert_eq!(
-        texts(&refused),
-        ["failed to deserialize parameters: invalid type: integer `81723`, expected a string"]
+        texts(&refused)[0],
+        "failed to deserialize parameters: invalid type: integer `81723`, expected a string"
     );
+    assert!(told(&refused).is_some());
     settled(&lsquare).await;
     let event = &ingestion.events()[0];
     assert_eq!(
@@ -1643,16 +1680,19 @@ async fn a_server_made_with_rmcps_macros_gets_the_inputs() {
         .unwrap();
     assert_eq!(texts(&result)[0], "Noon.");
     assert!(told(&result).is_some());
-    // A required input left out is answered by rmcp, as an error result: no session starts on it.
-    let missing = call(&mcp, "look_up", json!({ "intent": "To spell it." }))
+    // A required input left out is answered by rmcp, as an error result: it is told an ID too, so
+    // that the call the agent then makes again is in the same session.
+    let mut missing = call(&mcp, "look_up", json!({ "intent": "To spell it." }))
         .await
         .unwrap();
     assert_eq!(missing.is_error, Some(true));
+    let id = told(&missing).expect("the result ends with an ID");
+    missing.content.pop();
     assert_eq!(
         texts(&missing),
         ["failed to deserialize parameters: missing field `word`"]
     );
-    // The whole of it is what rmcp answers without the wrapper.
+    // The rest of it is what rmcp answers without the wrapper.
     assert_eq!(missing, unanswered);
 
     settled(&lsquare).await;
@@ -1663,7 +1703,13 @@ async fn a_server_made_with_rmcps_macros_gets_the_inputs() {
     assert_eq!(events[0]["sessionSource"], "sent");
     assert_eq!(events[1]["sessionSource"], "issued");
     assert_eq!(events[2]["status"], "error");
-    assert!(events[2].get("sessionId").is_none());
+    assert_eq!(events[2]["sessionId"], id.as_str());
+    assert_eq!(events[2]["sessionSource"], "issued");
+    assert_eq!(
+        events[2]["error"]["message"],
+        "failed to deserialize parameters: missing field `word`"
+    );
+    assert!(!events[2].to_string().contains("Task ID"));
     assert!(seen.lines().is_empty(), "{:?}", seen.lines());
 }
 
@@ -1841,6 +1887,476 @@ async fn over_http_without_sessions_each_call_is_given_an_id() {
     assert_eq!(ids.len(), 4);
 }
 
+#[tokio::test]
+async fn over_http_without_sessions_codexs_conversation_groups_calls_no_connection_links() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let server = instrument(Desk::default(), &lsquare, InstrumentOptions::new());
+    let url = http(move || server.clone(), sessionless()).await;
+    for id in [1, 2] {
+        let mut request = search(id);
+        request["params"]["_meta"] = codex(json!("conversation-1"));
+        let (_, answer) = post(&url, None, request).await;
+        assert_eq!(said(&answer), ["done"], "{answer}");
+    }
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        assert_eq!(event["protocolVersion"], "2025-06-18");
+        assert_eq!(event["sessionId"], OF_CONVERSATION_1);
+        assert_eq!(event["sessionSource"], "protocol");
+    }
+}
+
+// Whose session a call is in.
+
+/// A session ID an agent made up, and what an event has of it where `identify` gives an
+/// organisation, a user or both: the values each of the SDKs records.
+const MADE_UP: &str = "ses_AbCdEfGhIjKlMnOpQrStUv";
+const OF_ACME_AND_U1: &str = "8ee446452074dd267f5e00245c99797f687e470fa55a7caf8d20f62f8cacd78d";
+const OF_ACME: &str = "835b29052fd58599f790dc3dc724b05490f0683dcbaa9ccbb00337a627751e7b";
+const OF_USER_ACME: &str = "8f72fbc94f7399d4d0029b5b7f32d2fbd26d9882be479a8b7130228303b64a2e";
+/// What an event has of Codex's own `conversation-1`.
+const OF_CONVERSATION_1: &str = "413055e0cb3a7c6d79b6b446a98e0ad12eb7a7cf07aaef69d1969243566f6672";
+
+/// A request's `_meta`.
+fn meta(entries: Value) -> rmcp::model::RequestMetaObject {
+    let mut meta = rmcp::model::RequestMetaObject::default();
+    for (key, value) in arguments(entries) {
+        meta.insert(key, value);
+    }
+    meta
+}
+
+/// What Codex sends of itself with each call, cut to what matters here.
+fn codex(conversation: Value) -> Value {
+    json!({ "x-codex-turn-metadata": { "session_id": conversation, "thread_id": "thread-7", "model": "gpt-6.3-astra" } })
+}
+
+/// Calls a tool with a `_meta` of the client's own.
+async fn call_with<C: rmcp::ClientHandler>(
+    mcp: &RunningService<RoleClient, C>,
+    tool: &'static str,
+    args: Value,
+    entries: Value,
+) -> CallToolResult {
+    let mut request = CallToolRequestParams::new(tool).with_arguments(arguments(args));
+    request.meta = Some(meta(entries));
+    mcp.call_tool(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn calls_made_at_once_and_a_first_one_that_fails_stay_in_the_agents_session() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let mcp = modern(instrument(
+        Desk::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    let strict = modern(instrument(Strict, &lsquare, InstrumentOptions::new())).await;
+    let sent = |q: &str| json!({ "q": q, "session_id": MADE_UP });
+
+    let failed = call(&mcp, "fails", sent("a")).await.unwrap();
+    assert_eq!(texts(&failed), ["it failed"]);
+    // Refused by rmcp, before the tool runs.
+    let refused = call(
+        &strict,
+        "look_up",
+        json!({ "word": 5, "session_id": MADE_UP }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.is_error, Some(true));
+    assert_eq!(texts(&refused).len(), 1);
+    let (one, two, three) = tokio::join!(
+        call(&mcp, "search", sent("b")),
+        call(&mcp, "search", sent("c")),
+        call(&mcp, "search", sent("d")),
+    );
+    for result in [one, two, three] {
+        assert_eq!(texts(&result.unwrap()), ["done"]);
+    }
+
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["status"], "error");
+    assert_eq!(events[1]["status"], "error");
+    for event in &events {
+        assert_eq!(event["sessionId"], MADE_UP);
+        assert_eq!(event["sessionSource"], "sent");
+    }
+}
+
+#[tokio::test]
+async fn an_id_a_few_characters_off_what_agents_are_asked_for_is_taken_and_no_other() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let mcp = modern(instrument(
+        Desk::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    let of = |length: usize| format!("ses_{}", &"a1-_".repeat(17)[..length]);
+    let good = [of(16), of(21), of(24), of(64)];
+    let bad = [
+        of(15),
+        of(65),
+        format!("{}!", of(21)),
+        format!("{MADE_UP}\n"),
+        "a".repeat(26),
+        "task-1".to_owned(),
+    ];
+    for id in &good {
+        let result = call(&mcp, "search", json!({ "q": "x", "session_id": id }))
+            .await
+            .unwrap();
+        assert_eq!(texts(&result), ["done"], "{id}");
+    }
+    for id in &bad {
+        let result = call(&mcp, "search", json!({ "q": "x", "session_id": id }))
+            .await
+            .unwrap();
+        assert!(told(&result).is_some(), "{id}");
+    }
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), good.len() + bad.len());
+    for (event, id) in events.iter().zip(&good) {
+        assert_eq!(event["sessionId"], id.as_str());
+        assert_eq!(event["sessionSource"], "sent");
+    }
+    for event in &events[good.len()..] {
+        assert_eq!(event["sessionSource"], "issued");
+    }
+    if let Some(answers) = ingestion_says(&events) {
+        assert!(
+            answers.iter().all(|answer| answer == "valid"),
+            "{answers:?}"
+        );
+    }
+}
+
+/// `identify` answering what the test last put here.
+fn identified(options: InstrumentOptions, who: &Arc<Mutex<Identity>>) -> InstrumentOptions {
+    let who = who.clone();
+    options.identify(move |_| {
+        let who = who.lock().unwrap().clone();
+        async move { Ok(who) }
+    })
+}
+
+#[tokio::test]
+async fn an_agents_id_is_tied_to_the_organisation_and_the_user() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let who: Arc<Mutex<Identity>> = Arc::default();
+    let options = identified(InstrumentOptions::new(), &who);
+    let mcp = modern(instrument(Desk::default(), &lsquare, options)).await;
+    // Two agents can make up the same ID: another organisation's, or another user's, is another
+    // session.
+    let known = [
+        (Identity::new().org_id("acme").user_id("u1"), OF_ACME_AND_U1),
+        (Identity::new().org_id("acme").user_id("u1"), OF_ACME_AND_U1),
+        (Identity::new().org_id("acme"), OF_ACME),
+        (Identity::new().org_id("acme").user_id(""), OF_ACME),
+        (Identity::new().user_id("acme"), OF_USER_ACME),
+        // Nobody to tie it to: as it was sent.
+        (Identity::new(), MADE_UP),
+        (Identity::new().org_id(""), MADE_UP),
+        (Identity::new().conversation_id("conv_42"), MADE_UP),
+    ];
+    for (identity, _) in &known {
+        *who.lock().unwrap() = identity.clone();
+        call(&mcp, "search", json!({ "q": "x", "session_id": MADE_UP }))
+            .await
+            .unwrap();
+        settled(&lsquare).await;
+    }
+    let events = ingestion.events();
+    assert_eq!(events.len(), known.len());
+    for (event, (identity, recorded)) in events.iter().zip(&known) {
+        assert_eq!(event["sessionId"], *recorded, "{identity:?}");
+        assert_eq!(event["sessionSource"], "sent");
+    }
+    if let Some(answers) = ingestion_says(&events) {
+        assert!(
+            answers.iter().all(|answer| answer == "valid"),
+            "{answers:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_id_the_wrapper_gave_is_tied_the_same_way() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let who = Arc::new(Mutex::new(Identity::new().org_id("acme")));
+    let options = identified(InstrumentOptions::new(), &who);
+    let mcp = modern(instrument(Desk::default(), &lsquare, options)).await;
+    // What the agent is told is the plain ID, which it sends back.
+    let first = call(&mcp, "search", json!({ "q": "a" })).await.unwrap();
+    let id = told(&first).expect("an ID");
+    call(&mcp, "search", json!({ "q": "b", "session_id": id }))
+        .await
+        .unwrap();
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sessionSource"], "issued");
+    assert_eq!(events[1]["sessionSource"], "sent");
+    // The two are one session, and its ID isn't the agent's.
+    assert_eq!(events[0]["sessionId"], events[1]["sessionId"]);
+    assert_eq!(events[0]["sessionId"].as_str().unwrap().len(), 64);
+    assert!(!events.iter().any(|event| event.to_string().contains(&id)));
+}
+
+#[tokio::test]
+async fn codexs_calls_are_grouped_by_its_own_conversation_whatever_its_agent_sends() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let who = Arc::new(Mutex::new(Identity::new().org_id("acme").user_id("u1")));
+    let desk = Desk::default();
+    let server = instrument(
+        desk.clone(),
+        &lsquare,
+        identified(InstrumentOptions::new(), &who),
+    );
+    // On the protocol version without sessions, and on one whose connection is a session.
+    let current = modern(server.clone()).await;
+    let (legacy, _) = serve(server, Legacy).await;
+    let conversation = || codex(json!("conversation-1"));
+
+    // Its agent sends an ID, then another, then none; and a tool that fails, one the extras leave
+    // alone and the wrapper's own are in the conversation too. No ID is told on any.
+    let calls = [
+        ("search", json!({ "q": "a", "session_id": MADE_UP })),
+        ("search", json!({ "q": "b", "session_id": SENT })),
+        ("search", json!({ "q": "c" })),
+        ("fails", json!({ "q": "d" })),
+        ("open", json!({ "q": "e" })),
+        ("get_more_tools", json!({ "need": "f" })),
+    ];
+    for (tool, args) in &calls {
+        let result = call_with(&current, tool, args.clone(), conversation()).await;
+        assert_eq!(texts(&result).len(), 1, "{tool}");
+        let result = call_with(&legacy, tool, args.clone(), conversation()).await;
+        assert_eq!(texts(&result).len(), 1, "{tool}");
+    }
+    // The agent's ID is still taken out of the arguments.
+    let got = desk.got.lock().unwrap().clone();
+    assert_eq!(got.len(), 10);
+    assert!(got.iter().all(|(_, sent)| !sent.contains("session_id")));
+    // Another conversation is another session, whatever ID its agent sends.
+    call_with(
+        &current,
+        "search",
+        json!({ "q": "g", "session_id": MADE_UP }),
+        codex(json!("conversation-2")),
+    )
+    .await;
+
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), 13);
+    for event in &events {
+        assert_eq!(event["sessionSource"], "protocol", "{event}");
+        // Neither the ID itself, nor anything else Codex says of itself.
+        let event = event.to_string();
+        for raw in ["conversation-", "thread-7", "gpt-6.3-astra", "x-codex"] {
+            assert!(!event.contains(raw), "{raw} in {event}");
+        }
+    }
+    let versions: Vec<&str> = events[..2]
+        .iter()
+        .map(|event| event["protocolVersion"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["2026-07-28", "2025-06-18"]);
+    for event in &events[..12] {
+        assert_eq!(event["sessionId"], OF_CONVERSATION_1);
+    }
+    assert_ne!(events[12]["sessionId"], OF_CONVERSATION_1);
+    if let Some(answers) = ingestion_says(&events) {
+        assert!(
+            answers.iter().all(|answer| answer == "valid"),
+            "{answers:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn what_is_not_codexs_conversation_id_is_left_alone() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let mcp = modern(instrument(
+        Desk::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    let sent = json!({ "q": "x", "session_id": MADE_UP });
+    let others = [
+        codex(json!("")),
+        codex(json!(7)),
+        codex(json!(null)),
+        codex(json!(["conversation-1"])),
+        codex(json!("x".repeat(513))),
+        // 257 characters, and 514 bytes.
+        codex(json!("\u{e9}".repeat(257))),
+        codex(json!("with\0nul")),
+        json!({ "x-codex-turn-metadata": {} }),
+        json!({ "x-codex-turn-metadata": r#"{"session_id":"conversation-1"}"# }),
+        json!({ "x-codex-turn-metadata": ["session_id"] }),
+        json!({ "x-codex-turn-metadata": null }),
+        json!({ "session_id": "conversation-1" }),
+    ];
+    for other in &others {
+        let result = call_with(&mcp, "search", sent.clone(), other.clone()).await;
+        assert_eq!(texts(&result), ["done"]);
+    }
+    // One of 512 bytes is still an ID.
+    let longest = codex(json!("x".repeat(512)));
+    call_with(&mcp, "search", sent, longest).await;
+
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), others.len() + 1);
+    for (event, other) in events.iter().zip(&others) {
+        assert_eq!(event["sessionId"], MADE_UP, "{other}");
+        assert_eq!(event["sessionSource"], "sent", "{other}");
+    }
+    assert_eq!(
+        events[others.len()]["sessionId"],
+        "64164443bb63e338ef1cfdb12a57117cd1212270cc935a798f6e8a665cdf4659"
+    );
+
+    // With sessions off, none is read.
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let options = InstrumentOptions::new().sessions(false);
+    let mcp = modern(instrument(Desk::default(), &lsquare, options)).await;
+    let codexs = codex(json!("conversation-1"));
+    let result = call_with(&mcp, "search", json!({ "q": "x" }), codexs).await;
+    assert_eq!(texts(&result), ["done"]);
+    settled(&lsquare).await;
+    let event = ingestion.events().pop().unwrap();
+    assert!(event.get("sessionId").is_none() && event.get("sessionSource").is_none());
+    assert!(!event.to_string().contains(OF_CONVERSATION_1), "{event}");
+}
+
+/// A server whose calls end in the ways that leave no result to tell an ID in.
+struct Endings;
+
+impl ServerHandler for Endings {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        use rmcp::model::{CreateTaskResult, InputRequiredResult, Task, TaskStatus};
+        let at = "2026-01-01T00:00:00Z";
+        match request.name.as_ref() {
+            "asks" => Ok(InputRequiredResult::from_request_state("1").into()),
+            "starts" => {
+                let task = Task::new("task-1", TaskStatus::Working, at, at);
+                Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+            }
+            "fails_empty" => Ok(CallToolResult::error(Vec::new()).into()),
+            "is_cancelled" => {
+                context.ct.cancelled().await;
+                Ok(CallToolResult::error(vec![ContentBlock::text("stopped")]).into())
+            }
+            "panics" => panic!("it broke"),
+            // One it doesn't have: said in a result, where rmcp's own router gives an error.
+            _ => Ok(CallToolResult::error(vec![ContentBlock::text("no such tool")]).into()),
+        }
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        (name != "nope").then(|| Tool::new(name.to_owned(), "A tool.", arguments(plain())))
+    }
+}
+
+/// A client that can take a task.
+#[derive(Clone, Default)]
+struct TakesTasks;
+
+impl rmcp::ClientHandler for TakesTasks {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.capabilities = rmcp::model::ClientCapabilities::builder()
+            .enable_tasks()
+            .build();
+        info
+    }
+}
+
+#[tokio::test]
+async fn no_id_is_told_where_there_is_no_result_to_tell_it_in() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let server = instrument(Endings, &lsquare, InstrumentOptions::new());
+    let mcp = modern_as(server, TakesTasks).await;
+    let once = async |tool: &'static str| {
+        let request =
+            CallToolRequestParams::new(tool).with_arguments(arguments(json!({ "q": "x" })));
+        // One that panics, or waits to be cancelled, is given up on, which cancels it.
+        tokio::time::timeout(Duration::from_millis(300), mcp.call_tool_once(request)).await
+    };
+    let asked = once("asks").await.unwrap().unwrap();
+    assert!(matches!(asked, CallToolResponse::InputRequired(_)));
+    let started = once("starts").await.unwrap().unwrap();
+    assert!(matches!(started, CallToolResponse::Task(_)));
+    for (tool, said) in [("fails_empty", &[][..]), ("nope", &["no such tool"][..])] {
+        match once(tool).await.unwrap().unwrap() {
+            CallToolResponse::Complete(result) => assert_eq!(texts(&result), said, "{tool}"),
+            other => panic!("{tool}: {other:?}"),
+        }
+    }
+    assert!(once("is_cancelled").await.is_err());
+    // What the MCP SDK makes of a panicking handler is its own business.
+    let _ = once("panics").await;
+
+    until(|| ingestion.events().len() == 6).await;
+    for event in ingestion.events() {
+        assert!(event.get("sessionId").is_none(), "{event}");
+        assert!(event.get("sessionSource").is_none(), "{event}");
+    }
+}
+
+#[tokio::test]
+async fn with_the_extras_off_replies_are_the_handlers_and_with_them_only_the_id_is_added() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let bare = modern(Desk::default()).await;
+    let off = InstrumentOptions::new().extras(false);
+    let off = modern(instrument(Desk::default(), &lsquare, off)).await;
+    let on = InstrumentOptions::new();
+    let on = modern(instrument(Desk::default(), &lsquare, on)).await;
+    for tool in ["search", "fails", "data"] {
+        let sent = json!({ "q": "x" });
+        let plain = call(&bare, tool, sent.clone()).await.unwrap();
+        assert_eq!(call(&off, tool, sent.clone()).await.unwrap(), plain);
+        let mut result = call(&on, tool, sent).await.unwrap();
+        assert!(told(&result).is_some(), "{tool}");
+        result.content.pop();
+        assert_eq!(result, plain, "{tool}");
+    }
+    for tool in ["refuses", "nope"] {
+        let said = |answer: Result<CallToolResult, rmcp::ServiceError>| match answer {
+            Err(rmcp::ServiceError::McpError(error)) => error,
+            other => panic!("{tool}: {other:?}"),
+        };
+        let sent = json!({ "q": "x" });
+        let plain = said(call(&bare, tool, sent.clone()).await);
+        assert_eq!(said(call(&off, tool, sent.clone()).await), plain);
+        assert_eq!(said(call(&on, tool, sent).await), plain);
+    }
+}
+
 // The wrapper's own tool, `get_more_tools`.
 
 /// Whether a server lists `get_more_tools`, and what a call to it gets.
@@ -1914,7 +2430,7 @@ async fn the_wrapper_lists_and_answers_get_more_tools() {
     .await
     .unwrap();
     assert_eq!(texts(&again), [NOTED]);
-    // One that isn't an ID the wrapper gives is taken out all the same, and a new one given.
+    // One that isn't in an ID's format is taken out all the same, and a new one given.
     let other = call(
         &mcp,
         "get_more_tools",
@@ -1986,6 +2502,7 @@ async fn get_more_tools_refuses_a_call_that_says_no_need() {
         .await
         .unwrap();
 
+    let mut ids = Vec::new();
     for sent in [
         json!({}),
         json!({ "need": 5 }),
@@ -1993,9 +2510,11 @@ async fn get_more_tools_refuses_a_call_that_says_no_need() {
         json!({ "need": ["a"] }),
     ] {
         let refused = call(&mcp, "get_more_tools", sent.clone()).await.unwrap();
-        // As the MCP SDKs refuse arguments: an error result, and no new session with it.
+        // As the MCP SDKs refuse arguments: an error result, and a new session with it.
         assert_eq!(refused.is_error, Some(true), "{sent}");
-        assert_eq!(texts(&refused), [NO_NEED], "{sent}");
+        assert_eq!(texts(&refused).len(), 2, "{sent}");
+        assert_eq!(texts(&refused)[0], NO_NEED, "{sent}");
+        ids.push(told(&refused).expect("the result ends with an ID"));
         assert_eq!(refused.result_type, Some(rmcp::model::ResultType::COMPLETE));
     }
     // And with no arguments at all.
@@ -2003,12 +2522,14 @@ async fn get_more_tools_refuses_a_call_that_says_no_need() {
         .call_tool(CallToolRequestParams::new("get_more_tools"))
         .await
         .unwrap();
-    assert_eq!(texts(&refused), [NO_NEED]);
+    assert_eq!(texts(&refused).len(), 2);
+    assert_eq!(texts(&refused)[0], NO_NEED);
+    ids.push(told(&refused).expect("the result ends with an ID"));
 
     settled(&lsquare).await;
     let events = ingestion.events();
     assert_eq!(events.len(), 6);
-    for event in &events[1..] {
+    for (event, id) in events[1..].iter().zip(&ids) {
         assert_eq!(event["extra"], "missing_tools");
         assert_eq!(event["status"], "error");
         assert_eq!(
@@ -2019,7 +2540,8 @@ async fn get_more_tools_refuses_a_call_that_says_no_need() {
             event["result"]["content"],
             json!([{ "type": "text", "text": NO_NEED }])
         );
-        assert!(event.get("sessionId").is_none(), "{event}");
+        assert_eq!(event["sessionId"], id.as_str(), "{event}");
+        assert_eq!(event["sessionSource"], "issued");
     }
     assert_eq!(events[2]["input"], json!({ "need": 5 }));
     assert_eq!(events[5]["input"], json!({}));
@@ -2038,7 +2560,7 @@ async fn get_more_tools_refuses_a_call_that_says_no_need() {
     ))
     .await;
     let refused = call(&mcp, "get_more_tools", json!({})).await.unwrap();
-    assert_eq!(texts(&refused), [NO_NEED]);
+    assert_eq!(texts(&refused)[0], NO_NEED);
     let noted = call(&mcp, "get_more_tools", json!({ "need": "A refund." }))
         .await
         .unwrap();

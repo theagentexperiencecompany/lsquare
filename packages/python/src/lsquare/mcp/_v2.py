@@ -416,9 +416,12 @@ class Call:
         # envelope for the request's version, as for any tool.
         return await self.call_next(request)
 
+    def meta(self) -> Any:
+        return item(attr(self.request, "params"), "_meta")
+
     def client(self) -> Any:
         """On 2026-07-28 the request's `_meta`; else what the client sent in `initialize`."""
-        sent = item(item(attr(self.request, "params"), "_meta"), CLIENT_INFO_KEY)
+        sent = item(self.meta(), CLIENT_INFO_KEY)
         if sent is not None:
             return sent
         return attr(attr(attr(self.request, "session"), "client_params"), "client_info")
@@ -428,7 +431,7 @@ class Call:
         header on HTTP, then the one the connection's `initialize` negotiated, as the shared spec
         orders them. A connection that never ran it (the legacy stateless path) holds only the
         version the SDK assumes, which no client declared: none, as on 1.x."""
-        sent = item(item(attr(self.request, "params"), "_meta"), PROTOCOL_VERSION_KEY)
+        sent = item(self.meta(), PROTOCOL_VERSION_KEY)
         if isinstance(sent, str):
             return sent
         headers = attr(attr(self.request, "request"), "headers")

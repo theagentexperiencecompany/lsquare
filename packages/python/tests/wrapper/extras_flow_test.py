@@ -6,13 +6,14 @@ from __future__ import annotations
 import asyncio
 import copy
 import gc
+import json
 import re
 from typing import Any
 
 import pytest
 
 from helpers import Recorder
-from lines import FAST, MAJOR, client, connect, high, needs_line, schema, tool
+from lines import FAST, LINE, MAJOR, client, connect, high, needs_line, schema, tool
 from lsquare.mcp import instrument
 
 pytestmark = [needs_line, pytest.mark.anyio]
@@ -111,19 +112,79 @@ async def test_records_intent_whether_or_not_inputs_are() -> None:
     assert "input" not in event and event["intent"] == "to see"
 
 
-async def test_gives_no_id_line_to_a_raise_or_a_call_the_sdk_refused() -> None:
+async def test_gives_a_failed_result_the_id_line_too_whether_the_tool_raised_or_the_sdk_refused_it_but_not_an_unknown_tool() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = [("nope", {}), ("boom", {"x": 1}), ("boom", {"x": "nan"})]
+    # An output that doesn't fit its schema, which fastmcp 4.x sends as it is.
+    if LINE != "fastmcp4":
+        calls.append(("typed", {"x": 1}))
+
+    def build() -> Any:
+        app = high()
+        tool(app, boom)
+        if FAST:
+            from fastmcp.tools.base import ToolResult
+
+            def wrong(x: int) -> Any:
+                return ToolResult(content="wrong", structured_content={"n": "not an int"})
+
+            tool(app, wrong, name="typed", output_schema={"type": "object", "properties": {"n": {"type": "integer"}}})
+        else:
+
+            def typed(x: int) -> int:
+                return "not an int"  # type: ignore[return-value]
+
+            tool(app, typed)
+        return app
+
+    async def replies(app: Any) -> list[Any]:
+        async with connect(app) as connection:
+            return [await connection.call(name, arguments) for name, arguments in calls]
+
+    plain = await replies(build())
+    assert all(reply.is_error for reply in plain)
+    # With the extras off, nothing changes.
+    off = build()
+    instrument(off, client()[0], extras=False)
+    assert [(reply.is_error, reply.texts) for reply in await replies(off)] == [(True, reply.texts) for reply in plain]
+    # With the defaults, all but the unknown tool's gain the line, at their end.
+    lsquare, events = client()
+    app = build()
+    instrument(app, lsquare)
+    unknown, *failed = await replies(app)
+    await lsquare.aflush(timeout_ms=5_000)
+    assert unknown.is_error and unknown.texts == plain[0].texts
+    assert [(reply.is_error, reply.texts[:-1]) for reply in failed] == [(True, reply.texts) for reply in plain[1:]]
+    ids = [issued(reply.texts) for reply in failed]
+    assert None not in ids and len(set(ids)) == len(ids)
+    recorded = events.calls()
+    assert [event["error"]["category"] for event in recorded] == ["protocol", "thrown", "protocol", "protocol"][: len(calls)]
+    assert [(event.get("sessionId"), event.get("sessionSource")) for event in recorded] == [(None, None), *((id, "issued") for id in ids)]
+    # What is recorded is the failure's own.
+    assert recorded[1]["error"]["message"] == "it broke" and "Task ID" not in json.dumps(recorded)
+
+
+async def test_keeps_a_first_call_that_fails_without_an_id_and_its_retry_in_one_session() -> None:
     lsquare, events = client()
     app = high()
-    tool(app, boom)
+    failures = ["timed out"]
+
+    def flaky(query: str) -> str:
+        if failures:
+            raise RuntimeError(failures.pop())
+        return f"found {query}"
+
+    tool(app, flaky)
     instrument(app, lsquare)
     async with connect(app) as connection:
-        raised = await connection.call("boom", {"x": 1})
-        refused = await connection.call("boom", {"x": "nan"})
-        unknown = await connection.call("nope", {})
+        first = await connection.call("flaky", {"query": "a"})
+        session_id = issued(first.texts)
+        second = await connection.call("flaky", {"query": "a", "session_id": session_id})
     await lsquare.aflush(timeout_ms=5_000)
-    for reply in (raised, refused, unknown):
-        assert reply.is_error and issued(reply.texts) is None
-    assert all("sessionId" not in event for event in events.calls())
+    assert first.is_error and session_id is not None and second.texts == ["found a"]
+    one, two = events.calls()
+    assert one["error"]["category"] == "thrown" and one["error"]["message"] == "timed out"
+    assert (one["sessionId"], one["sessionSource"]) == (session_id, "issued")
+    assert (two["status"], two["sessionId"], two["sessionSource"]) == ("completed", session_id, "sent")
 
 
 async def test_leaves_an_input_a_tool_declares_as_its_own_and_says_so_once() -> None:
@@ -171,8 +232,9 @@ async def test_answers_get_more_tools_itself_and_records_the_need_under_the_inpu
         refused = await connection.call("get_more_tools", {})
     await lsquare.aflush(timeout_ms=5_000)
     assert noted.texts[0].startswith("Noted.") and not noted.is_error
-    assert refused.is_error and "need is required" in refused.texts[0] and issued(refused.texts) is None
+    assert refused.is_error and "need is required" in refused.texts[0] and issued(refused.texts) is not None
     first, second = events.calls()
+    assert (second["sessionId"], second["sessionSource"]) == (issued(refused.texts), "issued")
     assert first["extra"] == "missing_tools" and first["input"] == {"need": "issue refunds"} and first["status"] == "completed"
     assert second["error"]["category"] == "protocol"
 

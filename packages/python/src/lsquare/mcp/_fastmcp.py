@@ -4,8 +4,8 @@ fastmcp's middleware runs inside the protocol dispatch, on `ToolResult`s: it can
 and return another result. So the instance's `call_tool()` is wrapped: inside a call it records
 what the core step (`run_middleware=False`: lookup and run) returned or raised, as it returned, and
 the ID line needs the result the middleware chain returns (`run_middleware=True`) to be that
-object, unchanged. Outside a call, as when the app calls `call_tool()` from Python, it passes
-straight through.
+object, unchanged, or the chain to raise, which leaves the error result to the SDK. Outside a call,
+as when the app calls `call_tool()` from Python, it passes straight through.
 
 Inside one, only the call's own steps are recorded: its server's first chain and each core step
 that chain runs (a retry runs it again). A core step is the `call_tool()` made by the `call_next`
@@ -167,6 +167,12 @@ def refused(error: BaseException) -> bool:
     )
 
 
+def unknown(error: BaseException) -> bool:
+    """What fastmcp answers with "Unknown tool": one the server doesn't have, or that is disabled, or
+    that this caller may not see. A tool's own body raising one of these reaches it as a ToolError."""
+    return in_mro(error, "fastmcp.exceptions", "NotFoundError") or in_mro(error, "fastmcp.exceptions", "DisabledError")
+
+
 def _attempt(running: Running, step: str) -> None:
     """A core step starts: what an earlier one did, and what the functions it ran recorded, isn't
     this one's, and the tool hasn't returned (a retry runs it again)."""
@@ -303,11 +309,15 @@ def wrap_call_tool(state: State) -> None:
         try:
             result = await original(*args, **kwargs)
         except BaseException as error:
-            if running is not None and step in (CORE, WITHIN_CORE):
+            if running is not None and step in (CHAIN, CORE, WITHIN_CORE):
                 try:
-                    if step == CORE:
-                        running.core = Core("refused" if refused(error) else "raised")
-                    _ended(running)
+                    if step == CHAIN:
+                        # An ID line on "Unknown tool" would tell a hidden tool from a missing one.
+                        running.chain_failed = not unknown(error)
+                    else:
+                        if step == CORE:
+                            running.core = Core("refused" if refused(error) else "raised")
+                        _ended(running)
                 except Exception:
                     pass
             raise
@@ -330,6 +340,7 @@ def wrap_call_tool(state: State) -> None:
                     running.core_snapshot = snapshot(result)
                 elif step == CHAIN:
                     running.chain_result = result
+                    running.chain_failed = False
                 if step in (CORE, WITHIN_CORE):
                     _ended(running)
         except Exception:
@@ -348,6 +359,9 @@ def wrap_call_tool(state: State) -> None:
 
 
 def provenance(running: Running) -> bool:
-    """The result fastmcp's middleware chain returned is the core step's, unchanged."""
+    """The result fastmcp's middleware chain returned is the core step's, unchanged; or the chain
+    raised, and the error result is the one the SDK then made, outside it."""
+    if running.chain_failed:
+        return True
     core = running.core_result
     return core is not None and running.chain_result is core and unchanged(running.core_snapshot, core)
