@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 
 from helpers import Recorder
-from lines import FAST, LINE, MAJOR, client, connect, high, low, needs_line, only, schema, tool
+from lines import FAST, LINE, MAJOR, QUOTES_ARGUMENTS, client, connect, high, low, needs_line, only, schema, tool
 from lsquare import LSquare
 from lsquare.mcp import instrument
 
@@ -192,7 +192,7 @@ async def test_keeps_none_of_a_refusals_text_which_quotes_what_was_sent_with_inp
     async with connect(app) as connection:
         reply = await connection.call("boom", {"x": PRIVATE})
     await flush(lsquare)
-    assert reply.is_error and PRIVATE in reply.texts[0]
+    assert reply.is_error and (PRIVATE in reply.texts[0]) == QUOTES_ARGUMENTS
     [event] = events.calls()
     assert event["error"]["category"] == "protocol" and "message" not in event["error"] and "result" not in event
     assert PRIVATE not in json.dumps(event)

@@ -195,7 +195,7 @@ def test_a_system_exit_inside_a_capture_s_hand_off_exits_and_leaves_nothing_unse
     # done, nothing is left in the queue: it was sent, or never queued.
     done = run(
         f"""
-        import atexit
+        import atexit, threading
         from lsquare import LSquare
         atexit.register(lambda: print("left", len(lsquare._live), flush=True))
         lsquare = LSquare(api_key="lsq_test", endpoint="{ingestion.url}", on_error=lambda error, event=None: print(error.code, flush=True))
@@ -205,7 +205,8 @@ def test_a_system_exit_inside_a_capture_s_hand_off_exits_and_leaves_nothing_unse
         fired = []
 
         def interrupted(fn):
-            if not fired:
+            # The scheduler's own thread, still on the events before, calls it too.
+            if not fired and threading.current_thread() is threading.main_thread():
                 fired.append(1)
                 raise SystemExit(0)
             call_soon(fn)

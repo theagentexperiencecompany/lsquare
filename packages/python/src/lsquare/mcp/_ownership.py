@@ -34,9 +34,10 @@ _MCP_LINES: Final = {
 _FASTMCP_TOOLS: Final = "fastmcp.tools.function_tool"
 _FASTMCP_DEPENDENCIES: Final = "fastmcp.server.dependencies"
 
+_SCHEMA_HOOK: Final = "__get_pydantic_core_schema__"
 #: Any of these, on the model's class or one it inherits from below `BaseModel`, can read a key the
 #: fields never declare. (Every model has its own `__pydantic_core_schema__`: that alone means nothing.)
-_OVERRIDES: Final = ("__init__", "model_validate", "model_validate_json", "model_validate_strings", "__get_pydantic_core_schema__")
+_OVERRIDES: Final = ("__init__", "model_validate", "model_validate_json", "model_validate_strings", _SCHEMA_HOOK)
 _DROPPED_OR_REFUSED: Final = ("ignore", "forbid")
 _KIND: Final = re.compile(r"[a-z][a-z0-9-]{0,39}\Z", re.ASCII)
 _NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
@@ -299,13 +300,20 @@ def _class_ownership(cls: Any) -> Ownership | None:
             break
         own = vars(owner)
         for name in _OVERRIDES:
-            if name in own:
+            if name in own and not (name == _SCHEMA_HOOK and _is_mcps_argument_base(owner)):
                 return Ownership.unreadable(f"it defines {name}")
     # pydantic gathers the validators of every class the model inherits from, models or not, here.
     decorators = getattr(cls, "__pydantic_decorators__")
     if decorators.model_validators or decorators.root_validators:
         return _MODEL_VALIDATOR
     return None
+
+
+def _is_mcps_argument_base(cls: type[Any]) -> bool:
+    """mcp's own `ArgModelBase`, which every argument model it makes inherits from. Since mcp 2.4.0
+    it has a schema hook, to stop at a list's first error. The hook only returns the schema, which
+    is read like any other: one that lets a validator see the keys is still refused there."""
+    return any(_is_loaded_class(cls, module, "ArgModelBase") for module in _MCP_LINES.values())
 
 
 def _chain(run: types.FunctionType) -> int | None:

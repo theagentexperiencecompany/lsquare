@@ -3,6 +3,20 @@
 What each release changes, newest first: `lsquare` on npm, `lsquare` on PyPI, and `@lsquare/node`,
 the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Rust's 0.2.0-beta.7.
 
+## `lsquare` 0.2.0b12 on PyPI
+
+**Upgrade if your server uses `MCPServer` from `mcp` 2.4.0 or later** (out 2026-12-18). Servers on
+`mcp` 1.x and `fastmcp`, and low-level servers, weren't affected.
+
+### Fixed with `mcp` 2.4
+
+- **A tool that renames an argument works again.** With `Field(alias="orderId")` on a parameter
+  named `order`, `mcp` 2.4 calls the tool with `order`. On an instrumented server it was called with
+  `orderId` instead, so the call failed, also with the extras off.
+- **Tools get `session_id` and `intent` again,** and a task's first result its ID. Without them,
+  calls were still recorded, but not which task each belonged to, unless the protocol's own session
+  told. Nothing was recorded that shouldn't have been.
+
 ## `lsquare` 0.2.5 on npm, 0.2.0b11 on PyPI, 0.1.0-beta.2 for Go, 0.2.0-beta.7 on crates.io
 
 ### Why a call failed, without its inputs and results

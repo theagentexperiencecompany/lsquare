@@ -194,9 +194,41 @@ def tap(tool: Any, calls: Calls, finishes: bool = False) -> None:
                 if isinstance(clients, _Clients):
                     clients.add(calls)
                 return
-            setattr(tool, "fn", tapped(fn, calls, finishes))
+            wrapper = tapped(fn, calls, finishes)
+            setattr(tool, "fn", _SeenThrough.over(wrapper, fn) if not finishes and _renames(tool) else wrapper)
     except Exception:
         pass
+
+
+def _renames(tool: Any) -> bool:
+    """mcp 1.x and 2.x: clients send one of the tool's arguments under another name than its
+    function's (`Field(alias="orderId")`)."""
+    fields = attr(attr(attr(tool, "fn_metadata"), "arg_model"), "model_fields")
+    return isinstance(fields, dict) and any(attr(field, "alias") is not None for field in fields.values())
+
+
+class _SeenThrough(functools.partial):  # type: ignore[type-arg]
+    """A tapped function that the SDK sees as the function itself. Since mcp 2.4.0, `Tool.run()`
+    passes an argument by the function's own name for it only when the function's code takes no
+    `**kwargs`, read through `functools.partial` but not `__wrapped__`. A wrapper's code takes them,
+    so the function got the client's name, and raised."""
+
+    @classmethod
+    def over(cls, wrapper: Callable[..., Any], fn: Callable[..., Any]) -> _SeenThrough:
+        seen = cls(fn)
+        functools.update_wrapper(seen, wrapper)
+        seen.__dict__.update(__wrapped__=fn, _lsquare_wrapper=wrapper)
+        return seen
+
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
+        return self.__dict__["_lsquare_wrapper"](*args, **kwargs)
+
+    # Copied as a function is: it's the same one.
+    def __copy__(self) -> _SeenThrough:
+        return self
+
+    def __deepcopy__(self, memo: Any) -> _SeenThrough:
+        return self
 
 
 def watches(tool: Any, calls: Calls) -> bool:
