@@ -353,7 +353,7 @@ mod tests {
         // The wrapper's own keep their 22.
         let (one, other) = (new_session_id(), new_session_id());
         assert!(is_session_id(&one) && is_session_id(&other));
-        assert!(one.len() == 26 && other.len() == 26, "{one} {other}");
+        assert!(one.len() == 26 && other.len() == 26);
         assert_ne!(one, other);
         assert_eq!(
             id_block("ses_abcdefghijklmnopqrstuv"),

@@ -55,6 +55,14 @@ def sessions(events: Any) -> list[tuple[Any, Any]]:
     return [(event.get("sessionId"), event.get("sessionSource")) for event in events.calls()]
 
 
+def by_query(events: Any, queries: str) -> list[dict[str, Any]]:
+    """The events of the calls with these queries, in that order. With an identify, an event is built
+    once that has answered, on a thread of its own: not always in the order the calls were made."""
+    recorded = {event["input"]["query"]: event for event in events.calls()}
+    assert len(events.calls()) == len(queries) and set(recorded) == set(queries)
+    return [recorded[query] for query in queries]
+
+
 async def test_keeps_calls_made_at_once_and_a_first_one_that_fails_in_the_session_the_agent_chose() -> None:
     lsquare, events = client()
     app = high()
@@ -128,9 +136,9 @@ async def test_ties_an_id_it_gave_the_same_way_so_the_calls_that_send_it_back_st
         id = issued((await connection.call("search", {"query": "a"})).texts)
         await connection.call("search", {"query": "b", "session_id": id})
     await lsquare.aflush(timeout_ms=5_000)
-    [(one, first), (two, second)] = sessions(events)
-    assert id is not None and (first, second) == ("issued", "sent")
-    assert one == two and re.fullmatch(r"[0-9a-f]{64}", one)
+    one, two = by_query(events, "ab")
+    assert id is not None and (one["sessionSource"], two["sessionSource"]) == ("issued", "sent")
+    assert one["sessionId"] == two["sessionId"] and re.fullmatch(r"[0-9a-f]{64}", one["sessionId"])
 
 
 def fails(call: Any) -> Any:
@@ -223,12 +231,12 @@ async def test_groups_codexs_calls_by_its_own_conversation_id_whatever_its_agent
     await lsquare.aflush(timeout_ms=5_000)
     assert [issued(reply.texts) for reply in (*replies, other)] == [None] * 6
     assert seen == ["a", "b", "c", "d", "f"]
-    recorded = events.calls()
-    # Never tied to the organization: the conversation is one app's own.
-    assert sessions(events)[:5] == [(CONVERSATION_HASH, "protocol")] * 5
-    assert recorded[5]["sessionId"] not in (CONVERSATION_HASH, SENT, ACME) and recorded[5]["sessionSource"] == "protocol"
     # The agent's ID is still taken out, and nothing else Codex sends is recorded.
-    assert [event["input"] for event in recorded] == [{"query": query} for query in "abcdef"]
+    recorded = by_query(events, "abcdef")
+    assert all(event["input"] == {"query": query} for event, query in zip(recorded, "abcdef"))
+    # Never tied to the organization: the conversation is one app's own.
+    assert [(event["sessionId"], event["sessionSource"]) for event in recorded[:5]] == [(CONVERSATION_HASH, "protocol")] * 5
+    assert recorded[5]["sessionId"] not in (CONVERSATION_HASH, SENT, ACME) and recorded[5]["sessionSource"] == "protocol"
     written = json.dumps(events.events)
     assert not any(text in written for text in (CONVERSATION, "conversation-2", "thread-1", "gpt-6.3-astra", SENT, OTHER))
     if mode == "2026-07-28":
