@@ -56,6 +56,7 @@ PACKAGE = (
     "lsquare/mcp/_call.py",
     "lsquare/mcp/_catalog.py",
     "lsquare/mcp/_discover.py",
+    "lsquare/mcp/_empty.py",
     "lsquare/mcp/_extras.py",
     "lsquare/mcp/_fastmcp.py",
     "lsquare/mcp/_lists.py",
