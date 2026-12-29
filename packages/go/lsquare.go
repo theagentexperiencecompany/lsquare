@@ -220,9 +220,9 @@ func (e *Error) Error() string { return "lsquare: " + string(e.Code) + ": " + e.
 // Event is an event, as BeforeSend and OnError get it: a tool call's, or a turn's.
 //
 // For a tool call, BeforeSend may change Intent, ToolDescription, ServerInstructions, Client,
-// Server, ProtocolVersion, Input, Result, Error, Agent and Metadata. For a turn, it may change what
-// Turn says (all of it but its IDs) and Metadata. The other fields say which call or turn this
-// is and how it went: changes to them are ignored.
+// Server, UserAgent, ProtocolVersion, Input, Result, Error, Agent and Metadata. For a turn, it may
+// change what Turn says (all of it but its IDs) and Metadata. The other fields say which call or
+// turn this is and how it went: changes to them are ignored.
 type Event struct {
 	// EventID is the event's ID: a call's, or a turn's, made from its conversation and turn IDs
 	// when it has both.
@@ -271,8 +271,12 @@ type Event struct {
 	// can't send an empty text in their place. The same goes for ToolDescription.
 	ServerInstructions string
 	// Client and Server are what the calling app and the server call themselves.
-	Client          *Named
-	Server          *Named
+	Client *Named
+	Server *Named
+	// UserAgent is the HTTP request's User-Agent, cut at 200 characters: what sent the call, for a
+	// client that gave no name. It can be an HTTP library's, so it never fills Client. Clearing it
+	// in BeforeSend takes it out.
+	UserAgent       string
 	ProtocolVersion string
 	// Input is the call's arguments, as JSON; nil when inputs aren't recorded for the tool.
 	Input json.RawMessage

@@ -69,7 +69,7 @@ A server with one tool, served over HTTP on your machine, and one call to it wit
 
    ```
    [lsquare dry-run] {"server":"weather","level":"high","records":"every tools/call","extras":{…}}
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":608}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","result","server","sessionId","sessionSource","status","toolDescription","toolName","userAgent"],"bytes":634}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -112,7 +112,8 @@ again.
 Each call that reaches the server's `tools/call` handler becomes one `tool_call` event: the tool's
 name, its arguments (`input`), its result, how it ended (`status`, and an `error` with its
 `category`: `thrown`, `tool_error`, `protocol` or `timeout`), how long it took, the calling app and
-protocol version, and the IDs below. Results are sent by default, each string cut at 4,000
+protocol version, over HTTP the request's `User-Agent` (`userAgent`,
+[for calls whose app isn't known](REFERENCE.md#the-calling-app)), and the IDs below. Results are sent by default, each string cut at 4,000
 characters; turn inputs or results off everywhere, or for chosen tools, with `inputs` and `results`.
 The event also carries the tool's description as agents were listed it (`toolDescription`, cut at
 1,000 characters), so you can tell which wording a call was made under; `descriptions` turns that
@@ -276,7 +277,7 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
   again; it is on time if it settles before `beforeSendTimeoutMs`, however long that takes.
   `event.kind` tells a `turn` from a `tool_call`.
 - The wrapper never records HTTP headers, auth info, environment variables or anything else from the
-  request context by itself, with four exceptions: the calling app, MCP's own
+  request context by itself, with five exceptions: the calling app, the `User-Agent` header, MCP's own
   `MCP-Protocol-Version` header, as the call's protocol version, and, as `sessionId`, a SHA-256 hash
   of the conversation ID Codex sends in a request's `_meta`, or, for another client on a protocol
   version before 2026-07-28, of a stateful HTTP server's `Mcp-Session-Id` or an SSE
@@ -298,6 +299,9 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
   system you'd rather keep to yourself, leave it out: `descriptions: (tool) => tool !== 'admin_sql'`.
 - Your server's instructions are sent with each call, redacted like any text. To keep them to
   yourself: `instructions: false`.
+- Over HTTP, each call is sent with its request's `User-Agent`. From an MCP client that runs in a
+  browser, that says which browser and system the person uses. `beforeSend` can
+  [take it out](REFERENCE.md#the-calling-app).
 - Use `redactKeys` for personal data in inputs and results, whether structured or JSON in a text
   block, and `beforeSend` for anything finer. To omit sensitive inputs or results, use `inputs` and
   `results`.

@@ -689,6 +689,9 @@ async def test_a_call_cancelled_while_waiting_to_reply_still_counts_as_the_reads
         def client(self) -> Any:
             return None
 
+        def user_agent(self) -> Any:
+            return None
+
         def continued(self) -> bool:
             return False
 

@@ -348,6 +348,9 @@ async def test_a_call_cancelled_while_visibility_is_read_is_recorded_as_timeout(
         def client(self) -> Any:
             return None
 
+        def user_agent(self) -> Any:
+            return None
+
         def version(self) -> Any:
             return "2025-11-25"
 

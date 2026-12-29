@@ -21,7 +21,7 @@ use crate::redact::{Pattern, Redactor, JSON_FIELD};
 use crate::shape::{
     decoded_size, secret_string, shape_object, shape_string, spend, weight, KeyNames, ShapeState,
     Shaped, LIMIT_DESCRIPTION, LIMIT_INPUT, LIMIT_INSTRUCTIONS, LIMIT_INTENT, LIMIT_RESULT,
-    MAX_ENTRIES, SCAN_BUDGET,
+    LIMIT_USER_AGENT, MAX_ENTRIES, SCAN_BUDGET,
 };
 
 /// Parts left out, in order, until an event fits: biggest and least needed first. A call's server
@@ -175,6 +175,8 @@ pub(crate) struct CallData<'a> {
     pub tool_description: Option<&'a Value>,
     /// The server's instructions, as it gives them to clients.
     pub server_instructions: Option<&'a Value>,
+    /// The HTTP request's `User-Agent`, as it was sent.
+    pub user_agent: Option<&'a Value>,
     /// The arguments, when inputs are recorded for this tool.
     pub input: Option<&'a Value>,
     /// MCP's result, when results are recorded for this tool.
@@ -247,6 +249,7 @@ struct ShapedCall {
     intent: Option<Shaped>,
     tool_description: Option<Shaped>,
     server_instructions: Option<Shaped>,
+    user_agent: Option<Shaped>,
     agent: Option<ShapedTurn>,
     metadata: Option<Map<String, Value>>,
 }
@@ -276,6 +279,7 @@ impl ShapedCallData {
             &shaped.intent,
             &shaped.tool_description,
             &shaped.server_instructions,
+            &shaped.user_agent,
         ]
         .into_iter()
         .flatten()
@@ -567,6 +571,17 @@ impl CallShaper {
                 },
             );
         }
+        if let Some(user_agent) = data.user_agent {
+            shaped.user_agent = shape_field(&mut state, &mut notes, "userAgent", |state, notes| {
+                shape_text(
+                    Some(user_agent),
+                    LIMIT_USER_AGENT,
+                    state,
+                    notes,
+                    "userAgent",
+                )
+            });
+        }
         ShapedCallData {
             shaped,
             notes,
@@ -676,6 +691,17 @@ pub(crate) fn shape_call(data: &CallData, context: &Context) -> ShapedCallData {
                 )
             },
         );
+    }
+    if let Some(user_agent) = data.user_agent {
+        shaped.user_agent = shape_field(&mut state, &mut notes, "userAgent", |state, notes| {
+            shape_text(
+                Some(user_agent),
+                LIMIT_USER_AGENT,
+                state,
+                notes,
+                "userAgent",
+            )
+        });
     }
     let agent_given = data.agent.is_some_and(Value::is_object);
     ShapedCallData {
@@ -1227,6 +1253,17 @@ fn reshape_call(
                 )
             });
     }
+    if let Some(user_agent) = given("userAgent") {
+        shaped.user_agent = shape_field(state, notes, "userAgent", |state, notes| {
+            shape_text(
+                Some(user_agent),
+                LIMIT_USER_AGENT,
+                state,
+                notes,
+                "userAgent",
+            )
+        });
+    }
     match metadata_value(out.get("metadata"), notes, METADATA_BUDGET) {
         Metadata::TooLarge if !diagnostics => return None,
         Metadata::Some(metadata) => shaped.metadata = Some(metadata),
@@ -1452,6 +1489,7 @@ fn reserve_call(shaped: &ShapedCall, identity: &Map<String, Value>, redactor: &m
         &shaped.intent,
         &shaped.tool_description,
         &shaped.server_instructions,
+        &shaped.user_agent,
     ]
     .into_iter()
     .flatten()
@@ -1606,6 +1644,12 @@ fn call_event(
         event.insert(
             "serverInstructions".into(),
             redactor.finalize_text(instructions, all).into(),
+        );
+    }
+    if let Some(user_agent) = &shaped.user_agent {
+        event.insert(
+            "userAgent".into(),
+            redactor.finalize_text(user_agent, all).into(),
         );
     }
     if let Some((id, status)) = &shaped.task {

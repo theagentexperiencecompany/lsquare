@@ -20,6 +20,16 @@ the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Ru
   both,** since two agents can make up the same ID. The ID a result shows is then not the one in the
   event. Sessions recorded before the upgrade keep theirs, so a task running across it is split once.
 
+### Which app a call came from, on a stateless server too
+
+- **Each call over HTTP carries the request's `User-Agent`,** as `userAgent`, cut at 200 characters
+  and redacted like any text. Most MCP clients say their name only in `initialize`, which a
+  stateless server never links to their calls, so those were recorded without the calling app. Many
+  apps name themselves in this header too.
+- **It never fills `client`.** It can be the name of an HTTP library, or, from an MCP client that
+  runs in a browser, that browser and its system. `beforeSend` can change it or
+  [take it out](packages/lsquare/REFERENCE.md#the-calling-app).
+
 ## `lsquare` 0.2.0-beta.8 on crates.io
 
 **Upgrade to use `rmcp` 3.13 or later.** Events are the same as before.

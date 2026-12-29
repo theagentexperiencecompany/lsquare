@@ -14,7 +14,7 @@ use crate::normalize::MAX_ID_BYTES;
 use crate::redact::{ORDER, SECRET_KEYS};
 use crate::shape::{
     LIMIT_AGENT, LIMIT_DESCRIPTION, LIMIT_INPUT, LIMIT_INSTRUCTIONS, LIMIT_INTENT, LIMIT_RESULT,
-    LOOKAHEAD, MAX_ENTRIES, MAX_LEVELS, SCAN_BUDGET,
+    LIMIT_USER_AGENT, LOOKAHEAD, MAX_ENTRIES, MAX_LEVELS, SCAN_BUDGET,
 };
 
 fn read(path: &str) -> String {
@@ -149,9 +149,11 @@ fn a_limited_diagnostics_event_keeps_only_what_the_contract_allows() {
         let input = serde_json::json!({ "who": "ann@example.com" });
         let description = serde_json::json!("Finds orders.");
         let instructions = serde_json::json!("Ask before you cancel an order.");
+        let user_agent = serde_json::json!("acme-agent/2.1.0");
         let data = CallData {
             tool_description: Some(&description),
             server_instructions: Some(&instructions),
+            user_agent: Some(&user_agent),
             input: Some(&input),
             error: Some(&failure),
             ..CallData::default()
@@ -253,8 +255,8 @@ fn the_limits_and_defaults_are_typescripts() {
     assert_eq!(shape_constants["MAX_ENTRIES"], MAX_ENTRIES as u64);
     assert_eq!(shape_constants["MAX_LEVELS"], MAX_LEVELS as u64);
     assert_eq!(shape_constants["LOOKAHEAD"], LOOKAHEAD as u64);
-    let limits = Regex::new(r"LIMITS = \{ input: ([0-9_]+), agent: ([0-9_]+), result: ([0-9_]+), intent: ([0-9_]+), description: ([0-9_]+), instructions: ([0-9_]+) \}").unwrap().captures(&shape).expect("shape.ts's LIMITS");
-    let limits: Vec<u64> = (1..=6).map(|index| product(&limits[index])).collect();
+    let limits = Regex::new(r"LIMITS = \{ input: ([0-9_]+), agent: ([0-9_]+), result: ([0-9_]+), intent: ([0-9_]+), description: ([0-9_]+), instructions: ([0-9_]+), userAgent: ([0-9_]+) \}").unwrap().captures(&shape).expect("shape.ts's LIMITS");
+    let limits: Vec<u64> = (1..=7).map(|index| product(&limits[index])).collect();
     assert_eq!(
         limits,
         [
@@ -263,7 +265,8 @@ fn the_limits_and_defaults_are_typescripts() {
             LIMIT_RESULT as u64,
             LIMIT_INTENT as u64,
             LIMIT_DESCRIPTION as u64,
-            LIMIT_INSTRUCTIONS as u64
+            LIMIT_INSTRUCTIONS as u64,
+            LIMIT_USER_AGENT as u64
         ]
     );
 

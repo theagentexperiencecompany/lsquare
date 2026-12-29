@@ -123,6 +123,8 @@ class CallRecord(_CallRecordRequired, total=False):
     turnRef: str
     server: Any
     client: Any
+    #: The HTTP request's `User-Agent`, as it was sent.
+    userAgent: Any
     protocolVersion: Any
     sessionId: str
     sessionSource: SessionSource
@@ -147,7 +149,7 @@ class CallRecord(_CallRecordRequired, total=False):
 
 
 RECORD_FIELDS: Final = (
-    "callId", "capturedAt", "toolName", "toolDescription", "serverInstructions", "status", "durationMs", "ids", "turnRef", "server", "client", "protocolVersion",
+    "callId", "capturedAt", "toolName", "toolDescription", "serverInstructions", "status", "durationMs", "ids", "turnRef", "server", "client", "userAgent", "protocolVersion",
     "sessionId", "sessionSource", "input", "result", "error", "round", "task", "intent", "extra", "agent", "metadata", "diagnostics",
 )  # fmt: skip
 _TURN_REF: Final = re.compile(r"k/[0-9a-f]{64}", re.ASCII)
@@ -550,6 +552,7 @@ class ShapedCall(_ShapedCallRequired, total=False):
     intent: Shaped
     toolDescription: Shaped
     serverInstructions: Shaped
+    userAgent: Shaped
     agent: ShapedTurn
     metadata: Metadata
 
@@ -644,9 +647,10 @@ def _shape_call(
 ) -> ShapedCall | Literal["too_large"]:
     """Shaped in a fixed order, which the scan budget makes part of the result: the intent and error
     first, as the smallest and most telling, then the input, the agent's turn and the result, and
-    the tool's description and the server's instructions last, in that order: they're the same on
-    every call, so they never take budget from what is the call's own. Oversized metadata drops the
-    event, as for a turn, unless it's diagnostics, which leave it out."""
+    the tool's description, the server's instructions and the request's User-Agent last, in that
+    order: they're the same on every call, or on every call of a client, so they never take budget
+    from what is the call's own. Oversized metadata drops the event, as for a turn, unless it's
+    diagnostics, which leave it out."""
     shaped: ShapedCall = {"fixed": {}}
 
     def field(name: str, run: Callable[[], T]) -> T:
@@ -715,6 +719,10 @@ def _shape_call(
         )
         if instructions is not MISSING:
             shaped["serverInstructions"] = instructions
+    if "userAgent" in rec:
+        user_agent = field("userAgent", lambda: shape_text(rec["userAgent"], LIMITS.user_agent, state, notes, "userAgent"))
+        if user_agent is not MISSING:
+            shaped["userAgent"] = user_agent
     # identify's metadata, merged with that of the capture() inside the call, which wins per key.
     # Each is read within the budget, and the merged result must fit it too: a value one replaces
     # doesn't count.
@@ -761,7 +769,7 @@ def _reshape_call(out: Mapping[str, Any], draft: Draft, state: ShapeState, notes
     # A field whose read raises drops the event, as for capture()'s fields.
     source = read_fields(
         out,
-        ("input", "result", "error", "intent", "toolDescription", "serverInstructions", "agent", "metadata", "task", "client", "server", "protocolVersion"),
+        ("input", "result", "error", "intent", "toolDescription", "serverInstructions", "agent", "metadata", "task", "client", "server", "userAgent", "protocolVersion"),
         strict=True,
     )
     shaped: ShapedCall = {"fixed": {}}
@@ -825,6 +833,10 @@ def _reshape_call(out: Mapping[str, Any], draft: Draft, state: ShapeState, notes
         )
         if instructions is not MISSING:
             shaped["serverInstructions"] = instructions
+    if source.get("userAgent") is not None:
+        user_agent = field("userAgent", lambda: shape_text(source["userAgent"], LIMITS.user_agent, state, notes, "userAgent"))
+        if user_agent is not MISSING:
+            shaped["userAgent"] = user_agent
     metadata = metadata_value(source.get("metadata", MISSING), notes, Budget(METADATA_BUDGET))
     if metadata == "too_large":
         if not draft.diagnostics:
@@ -1027,6 +1039,8 @@ def _call_event(identity: Mapping[str, Any], shaped: ShapedCall, redactor: Redac
         event["toolDescription"] = text_(shaped["toolDescription"])
     if "serverInstructions" in shaped:
         event["serverInstructions"] = text_(shaped["serverInstructions"])
+    if "userAgent" in shaped:
+        event["userAgent"] = text_(shaped["userAgent"])
     if "task" in shaped:
         event["task"] = {"id": text_(shaped["task"]["id"]), "status": text_(shaped["task"]["status"])}
     if "agent" in shaped:

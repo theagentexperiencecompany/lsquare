@@ -867,6 +867,7 @@ name = "lsquare"
 version = "0.2.0-beta.8"
 dependencies = [
  "axum",
+ "http",
  "httpdate",
  "regex",
  "reqwest",
