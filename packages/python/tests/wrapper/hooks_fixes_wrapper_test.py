@@ -251,7 +251,7 @@ async def test_a_call_in_flight_at_shutdown_reports_only_the_shutdown_never_iden
 
     app = high()
     tool(app, search)
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     try:
         async with connect(app) as connection:
             await connection.call("search", {"query": "a"})
@@ -291,7 +291,7 @@ async def test_an_async_identify_that_shutdown_cancels_mid_call_reports_only_the
 
     app = high()
     tool(app, search)
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     async with connect(app) as connection:
         await connection.call("search", {"query": "a"})
         result = await lsquare.ashutdown(timeout_ms=50)
@@ -472,7 +472,7 @@ def test_shutdown_takes_a_build_still_waiting_for_identify_and_keeps_nothing_of_
 
     app = high()
     tool(app, search)
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     loop = asyncio.new_event_loop()
 
     async def go() -> None:
@@ -506,7 +506,7 @@ import asyncio, faulthandler, signal, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 sys.path.insert(0, sys.argv[1] + "/wrapper")
 faulthandler.dump_traceback_later(60, exit=True)
-from helpers import FakeTransport
+from helpers import FakeTransport, eventually
 from lines import client, connect, high, tool
 from lsquare import LSquare
 from lsquare.mcp import _call, instrument
@@ -561,7 +561,7 @@ def call_round():
     internal.track = tracking
     app = high()
     tool(app, search)
-    instrument(app, lsquare, identify=lambda given: (release.wait(10), {"userId": "u"})[1], extras=OFF)
+    instrument(app, lsquare, identify=lambda given: (release.wait(10), {"userId": "u"})[1], extras=OFF, discovery=False)
 
     async def main():
         async with connect(app) as connection:
@@ -577,11 +577,13 @@ def call_round():
     release.set()
     fired = state["fired"]
     lsquare.shutdown(timeout_ms=0)
-    assert built and built[0].done(), "unbuilt"
+    # identify's thread may have taken the build just before that shutdown, and still be at it.
+    assert built, "untracked"
+    built[0].result(10)
     if fired:
         # Taken by the shutdown, or built and refused there: never sent.
         assert events.calls() == [], events.calls()
-        assert lsquare._finishing_calls == {}
+        assert eventually(lambda: lsquare._finishing_calls == {})
     return fired
 
 def identify_round():
@@ -658,7 +660,7 @@ def test_shutdown_lets_go_of_a_call_whose_build_waits_for_a_check_of_identify_s_
 
     app = high()
     tool(app, waiting, name="search")
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     loop = asyncio.new_event_loop()
 
     async def go_call() -> None:
@@ -721,7 +723,7 @@ def test_a_shutdown_as_soon_as_the_build_is_tracked_keeps_nothing_of_the_call_wh
 
     app = high()
     tool(app, search)
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     loop = asyncio.new_event_loop()
 
     async def go() -> None:

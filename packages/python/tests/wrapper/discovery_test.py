@@ -16,7 +16,7 @@ from typing import Any, Literal, Optional
 import pytest
 from pydantic import BaseModel, Field
 
-from cases_test import ingestion, node_available
+from cases_test import REPO, ingestion, node_available
 from helpers import Held, Recorder, acollected, eventually
 from lines import MAJOR, Events, client, connect, high, low, needs_line, tool
 from lsquare import LSquare
@@ -127,7 +127,9 @@ async def test_records_who_connected_and_the_tools_listed_without_a_call(make: C
     assert [(each["name"], each["type"], each.get("required", False)) for each in only["parameters"]] == [("query", "string", True), ("limit", "integer", False)]
     assert not {"orgId", "userId", "client"} & set(tools)
     assert recorder.codes() == [] and warned(recorder) == []
-    if node_available():
+    # The core's tests check every field there (../tool_lists_test.py). CI's wrapper jobs install no
+    # Node packages, so what a real list gives is checked where they are.
+    if node_available() and (REPO / "node_modules" / "tsx").exists():
         assert ingestion(events.events) == ["valid"] * len(events.events)
 
 
