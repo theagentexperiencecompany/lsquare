@@ -1,0 +1,168 @@
+{
+  "connections": [
+    {
+      "name": "the organization, the app and the server, and nothing of the person",
+      "connection": {"orgId": "acme", "server": {"name": "orders", "version": "1.0.0"}, "client": {"name": "example-app", "version": "2.1"}, "protocolVersion": "2025-11-25"},
+      "event": {"eventId": "c/4b1edddf8c0c8a3279da35e6dbf3c4aef4e9bf7e77c959393058509de6ec2519", "schemaVersion": 2, "kind": "connection", "source": "live", "orgId": "acme", "server": {"name": "orders", "version": "1.0.0"}, "client": {"name": "example-app", "version": "2.1"}, "protocolVersion": "2025-11-25"}
+    },
+    {
+      "name": "only the organization",
+      "connection": {"orgId": "acme"},
+      "event": {"eventId": "c/8eac19e8913dedcb72bb6e314dbafb5f57d6cd3f745c7954420326172bc93bd6", "schemaVersion": 2, "kind": "connection", "source": "live", "orgId": "acme"}
+    },
+    {
+      "name": "an ID outside ASCII, hashed as its UTF-8 JSON",
+      "connection": {"orgId": "caf\u00e9 \"1\"", "server": {"name": "orders"}},
+      "event": {"eventId": "c/9cb872595f395468e55648257ef18fd48351ce438bff817e37e2c42f68064ea1", "schemaVersion": 2, "kind": "connection", "source": "live", "orgId": "caf\u00e9 \"1\"", "server": {"name": "orders"}}
+    }
+  ],
+  "tools": [
+    {
+      "name": "a tool with its texts, parameters and hints",
+      "listed": [{"name": "search_orders", "title": "Search orders", "description": "Finds orders by text.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "What to look for."}, "limit": {"type": "integer", "default": 20, "minimum": 1}, "since": {"type": "string", "format": "date-time"}}, "required": ["query"], "additionalProperties": false}, "annotations": {"readOnlyHint": true, "openWorldHint": false}}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "tools": [
+          {"name": "search_orders", "title": "Search orders", "description": "Finds orders by text.", "parameters": [{"name": "query", "type": "string", "required": true, "description": "What to look for."}, {"name": "limit", "type": "integer"}, {"name": "since", "type": "string", "format": "date-time"}], "annotations": {"readOnlyHint": true, "openWorldHint": false}}
+        ]
+      }
+    },
+    {
+      "name": "never a value a schema holds: a default, an example, a constant, or what an enum accepts, only how many",
+      "listed": [{"name": "move_card", "inputSchema": {"type": "object", "properties": {"board": {"type": "string", "enum": ["Acme launch", "Jane's board"], "default": "Acme launch", "examples": ["Jane's board"]}, "column": {"anyOf": [{"const": "todo", "type": "string"}, {"const": "done", "type": "string"}]}, "owner": {"anyOf": [{"type": "string", "enum": ["jane", "sam", "lee"]}, {"type": "null"}]}, "kind": {"type": "string", "const": "card"}, "pattern": {"type": "string", "pattern": "^acme-"}}, "example": {"board": "Acme launch"}}}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "tools": [
+          {"name": "move_card", "parameters": [{"name": "board", "type": "string", "enumCount": 2}, {"name": "column", "type": "string", "enumCount": 2}, {"name": "owner", "type": "string|null", "enumCount": 3}, {"name": "kind", "type": "string", "enumCount": 1}, {"name": "pattern", "type": "string"}]}
+        ]
+      }
+    },
+    {
+      "name": "types: several, null, a list's items, a nested object by its own name only, and one that says nothing",
+      "listed": [{"name": "create_order", "inputSchema": {"type": "object", "properties": {"id": {"type": ["string", "integer"]}, "note": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "tags": {"type": "array", "items": {"type": "string"}}, "due": {"oneOf": [{"type": "string", "format": "date"}, {"type": "null"}]}, "address": {"type": "object", "properties": {"street": {"type": "string"}}, "required": ["street"]}, "anything": {}, "odd": {"type": "uuid", "format": "not a format"}}, "required": ["id", "address", "missing"]}}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "tools": [
+          {"name": "create_order", "parameters": [{"name": "id", "type": "string|integer", "required": true}, {"name": "note", "type": "string|null"}, {"name": "tags", "type": "array", "items": "string"}, {"name": "due", "type": "string|null", "format": "date"}, {"name": "address", "type": "object", "required": true}, {"name": "anything"}, {"name": "odd"}]}
+        ]
+      }
+    },
+    {
+      "name": "a parameter defined apart, with its own description first",
+      "listed": [{"name": "ship_order", "inputSchema": {"type": "object", "properties": {"to": {"$ref": "#/$defs/Address", "description": "Where to ship."}, "from": {"$ref": "#/$defs/Address"}, "carrier": {"$ref": "#/definitions/Carrier"}, "lost": {"$ref": "#/$defs/Nowhere"}}, "$defs": {"Address": {"type": "object", "description": "An address."}}, "definitions": {"Carrier": {"type": "string", "enum": ["a", "b"]}}}}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "tools": [
+          {"name": "ship_order", "parameters": [{"name": "to", "type": "object", "description": "Where to ship."}, {"name": "from", "type": "object", "description": "An address."}, {"name": "carrier", "type": "string", "enumCount": 2}, {"name": "lost"}]}
+        ]
+      }
+    },
+    {
+      "name": "no parameters, and parameters that aren't known",
+      "listed": [{"name": "ping", "inputSchema": {"type": "object"}}, {"name": "pong", "inputSchema": {"type": "object", "properties": {}}}, {"name": "either", "inputSchema": {"type": "object", "anyOf": [{"properties": {"a": {}}}, {"properties": {"b": {}}}]}}, {"name": "bare"}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "tools": [
+          {"name": "ping", "parameters": []},
+          {"name": "pong", "parameters": []},
+          {"name": "either"},
+          {"name": "bare"}
+        ]
+      }
+    },
+    {
+      "name": "descriptions off: no text of the tool's or its parameters'",
+      "descriptions": false,
+      "listed": [{"name": "search_orders", "title": "Search orders", "description": "Finds orders by text.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "What to look for."}}}}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "tools": [
+          {"name": "search_orders", "parameters": [{"name": "query", "type": "string"}]}
+        ]
+      }
+    },
+    {
+      "name": "texts are redacted, and the names of parameters with them",
+      "listed": [{"name": "ask", "description": "Write to ops@acme.com first.", "inputSchema": {"type": "object", "properties": {"ops@acme.com": {"type": "string", "description": "Or to jane@acme.com."}}}}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "redactions": {"email": 3},
+        "tools": [
+          {"name": "ask", "description": "Write to [EMAIL_1] first.", "parameters": [{"name": "[EMAIL_1]", "type": "string", "description": "Or to [EMAIL_2]."}]}
+        ]
+      }
+    },
+    {
+      "name": "long texts are cut",
+      "listed": [{"name": "search_orders", "description": {"$prose": 1010}, "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": {"$prose": 305}}}}}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "truncated": ["tools.description", "tools.parameters.description"],
+        "tools": [
+          {"name": "search_orders", "description": {"$concat": [{"$prose": 1000}, "\u2026[+10 chars]"]}, "parameters": [{"name": "query", "type": "string", "description": {"$concat": [{"$prose": 300}, "\u2026[+5 chars]"]}}]}
+        ]
+      }
+    },
+    {
+      "name": "a name the ingestion refuses isn't sent, nor one of more than 128 characters",
+      "listed": [{"name": ""}, {"name": "bad\ud800"}, {"name": "good", "inputSchema": {"type": "object", "properties": {"": {}, "bad\ud800": {}, "ok": {}, "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn": {}, "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm": {}}}}],
+      "event": {
+        "schemaVersion": 2,
+        "kind": "tools",
+        "source": "live",
+        "server": {"name": "orders", "version": "1.0.0"},
+        "dropped": {"tools": "missing_name"},
+        "tools": [
+          {"name": "good", "parameters": [{"name": "ok"}, {"name": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"}]}
+        ]
+      }
+    }
+  ],
+  "calls": [
+    {
+      "name": "the declared ones it passed, in its order",
+      "inputSchema": {"type": "object", "properties": {"query": {}, "limit": {}, "since": {}}},
+      "args": {"limit": 5, "query": "jane@acme.com"},
+      "inputNames": ["limit", "query"],
+      "undeclaredInputs": 0
+    },
+    {
+      "name": "others are only counted",
+      "inputSchema": {"type": "object", "properties": {"query": {}}},
+      "args": {"query": "a", "customer_jane": 1, "x": 2},
+      "inputNames": ["query"],
+      "undeclaredInputs": 2
+    },
+    {
+      "name": "none",
+      "inputSchema": {"type": "object", "properties": {"query": {}}},
+      "args": {},
+      "inputNames": [],
+      "undeclaredInputs": 0
+    }
+  ]
+}

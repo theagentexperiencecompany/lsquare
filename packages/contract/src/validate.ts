@@ -69,6 +69,10 @@ export interface V2ToolCall extends V2Event {
   toolDescription?: string
   /** The server's instructions, as it gives them to clients, when the call came. Never in a limited-diagnostics event. */
   serverInstructions?: string
+  /** The names of the parameters the call passed, of those its tool declares: never a value. Never in a limited-diagnostics event. */
+  inputNames?: string[]
+  /** How many parameters the call passed that its tool doesn't declare: their names, which an agent made up, aren't sent. */
+  undeclaredInputs?: number
   status: 'completed' | 'error'
   /** The reference of the turn the call was made in. */
   turnRef?: string
@@ -78,7 +82,67 @@ export interface V2ToolCall extends V2Event {
   identity?: 'failed'
 }
 
-export type WireEvent = V1Turn | V2Turn | V2ToolCall
+/** What a server or a client calls itself. */
+interface Named {
+  name: string
+  version?: string
+}
+
+/**
+ * An organization's app asked a server for its tools. Each running copy of a server sends it at
+ * most once a day (UTC) for an organization, and every copy with the same ID, so they count once.
+ * It carries nothing that can name a person, since it couldn't be deleted by person.
+ */
+export interface V2Connection extends Checked {
+  schemaVersion: 2
+  kind: 'connection'
+  sdk: V2Event['sdk']
+  orgId: string
+  server?: Named
+  client?: Named | string
+  protocolVersion?: string
+}
+
+/** One parameter of a tool, as its input schema declares it, without any of the values the schema holds. */
+export interface ToolParameter {
+  name: string
+  /** JSON Schema's type names, joined by `|` where it takes several: `string`, `integer|null`. */
+  type?: string
+  /** An array's: the type of its items. */
+  items?: string
+  required?: true
+  description?: string
+  /** Such as `date-time` or `email`. */
+  format?: string
+  /** How many values it accepts, where the schema lists them. The values may be a customer's own, so they aren't sent. */
+  enumCount?: number
+}
+
+/** A tool, as its server lists it to agents. */
+export interface ToolDefinition {
+  name: string
+  title?: string
+  description?: string
+  /** Absent where the schema doesn't say: `[]` is a tool that takes none. */
+  parameters?: ToolParameter[]
+  /** MCP's hints on what the tool does, as the server gives them. */
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean }
+}
+
+/**
+ * Tools a server listed: sent the first time each running copy of it lists them on a day (UTC), and
+ * when they change. A long list takes several events, so one doesn't say which tools are gone. It
+ * carries nothing of who asked.
+ */
+export interface V2Tools extends Checked {
+  schemaVersion: 2
+  kind: 'tools'
+  sdk: V2Event['sdk']
+  server?: Named
+  tools: ToolDefinition[]
+}
+
+export type WireEvent = V1Turn | V2Turn | V2ToolCall | V2Connection | V2Tools
 
 /**
  * `event` is the value checked, as given. `json` is the event as JSON.stringify writes it, which
@@ -119,6 +183,13 @@ const DIAGNOSTIC_FIELDS = new Set([
   'eventId', 'kind', 'schemaVersion', 'capturedAt', 'source', 'sdk',
   'callId', 'toolName', 'status', 'durationMs', 'error', 'identity',
 ])
+
+/** Everything a connection and a list of tools may carry: neither can be deleted by person, so one with anything else is rejected. */
+const LISTING_FIELDS = ['eventId', 'kind', 'schemaVersion', 'capturedAt', 'source', 'sdk', 'server', 'redactions', 'dropped', 'truncated']
+const CONNECTION_FIELDS = new Set([...LISTING_FIELDS, 'orgId', 'client', 'protocolVersion'])
+const TOOLS_FIELDS = new Set([...LISTING_FIELDS, 'tools'])
+/** JSON Schema's types, one or several. */
+const PARAMETER_TYPE = /^(?:string|number|integer|boolean|array|object|null)(?:\|(?:string|number|integer|boolean|array|object|null))*$/
 
 const V1_REQUIRED = ['capturedAt', 'source', 'conversationId', 'orgId', 'toolName', 'question'] as const
 const V2_REQUIRED = ['kind', 'capturedAt', 'source', 'sdk'] as const
@@ -176,6 +247,30 @@ const isToolCall = (value: unknown) =>
   optional(value, 'resultIsError', isBoolean) &&
   optional(value, 'errorMessage', isString) &&
   optional(value, 'durationMs', isFiniteNumber)
+
+const isCount = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0
+/** Only the fields `checks` lists, each as it says: a schema's own values (`default`, `enum`) may be a customer's, so they are refused, never kept. */
+const isExactly = (value: unknown, checks: Record<string, Check>): value is Json =>
+  isObject(value) && Object.keys(value).every((key) => !has(value, key) || hasOwn(checks, key)) && allOptional(value, checks)
+const isParameterType = (value: unknown) => isString(value) && PARAMETER_TYPE.test(value)
+
+const PARAMETER: Record<string, Check> = {
+  name: isId,
+  type: isParameterType,
+  items: isParameterType,
+  required: oneOf(true),
+  description: isString,
+  format: isString,
+  enumCount: isCount,
+}
+const ANNOTATIONS: Record<string, Check> = { readOnlyHint: isBoolean, destructiveHint: isBoolean, idempotentHint: isBoolean, openWorldHint: isBoolean }
+const TOOL: Record<string, Check> = {
+  name: isId,
+  title: isString,
+  description: isString,
+  parameters: (value) => Array.isArray(value) && value.every((item) => isExactly(item, PARAMETER) && has(item, 'name')),
+  annotations: (value) => isExactly(value, ANNOTATIONS),
+}
 
 /**
  * A turn's own fields, beyond its IDs and question: in a 0.1 event, a 0.2 `turn` and a call's
@@ -246,6 +341,8 @@ const V2_TOOL_CALL: Record<string, Check> = {
   toolName: isId,
   toolDescription: isString,
   serverInstructions: isString,
+  inputNames: (value) => Array.isArray(value) && value.every(isId),
+  undeclaredInputs: isCount,
   status: isStatus,
   turnRef: isTurnRef,
   server: isNamed,
@@ -263,6 +360,21 @@ const V2_TOOL_CALL: Record<string, Check> = {
   intent: isString,
   extra: oneOf('missing_tools'),
   agent: (value) => isObject(value) && allOptional(value, { ...TURN_FIELDS, question: isString, turnId: isTurnId }),
+}
+
+const V2_CONNECTION: Record<string, Check> = { server: isNamed }
+
+const V2_TOOLS: Record<string, Check> = {
+  server: isNamed,
+  tools: (value) => Array.isArray(value) && value.every((item) => isExactly(item, TOOL) && has(item, 'name')),
+}
+
+/** What each kind of 0.2 event needs beyond what they all do, the checks of its own fields, and, for one that may carry no others, all it may. */
+const V2_KINDS: Record<string, { required: string[]; checks: Record<string, Check>; only?: ReadonlySet<string> }> = {
+  turn: { required: [], checks: V2_TURN },
+  tool_call: { required: ['toolName', 'status'], checks: V2_TOOL_CALL },
+  connection: { required: ['orgId'], checks: V2_CONNECTION, only: CONNECTION_FIELDS },
+  tools: { required: ['tools'], checks: V2_TOOLS, only: TOOLS_FIELDS },
 }
 
 /** Checks one event of a request, as the ingestion does before storing it. Never throws. */
@@ -317,15 +429,17 @@ function checkV1(value: Json): RejectionReason | undefined {
   return undefined
 }
 
-/** A 0.2 `tool_call` or `turn`. Every ID is optional except a call's tool. */
+/** A 0.2 event, by its kind. Every ID is optional except a call's tool and a connection's organization. */
 function checkV2(value: Json): RejectionReason | undefined {
   if (V2_REQUIRED.some((key) => !has(value, key))) return 'missing_field'
   if (isObject(value.sdk) && !has(value.sdk, 'language')) return 'missing_field'
   const { kind, source, capturedAt } = value
-  if (kind !== 'turn' && kind !== 'tool_call') return 'invalid_field'
-  if (kind === 'tool_call' && (!has(value, 'toolName') || !has(value, 'status'))) return 'missing_field'
+  if (!isString(kind) || !hasOwn(V2_KINDS, kind)) return 'invalid_field'
+  const { required, checks, only } = V2_KINDS[kind] as (typeof V2_KINDS)[string]
+  if (required.some((key) => !has(value, key))) return 'missing_field'
   if (!isSource(source) || !isTime(capturedAt)) return 'invalid_field'
-  if (!allOptional(value, V2_COMMON) || !allOptional(value, kind === 'turn' ? V2_TURN : V2_TOOL_CALL)) return 'invalid_field'
+  if (!allOptional(value, V2_COMMON) || !allOptional(value, checks)) return 'invalid_field'
+  if (only !== undefined && Object.keys(value).some((key) => has(value, key) && !only.has(key))) return 'invalid_field'
   // Only a call can fail to be identified; a diagnostics turn would take its k/ ID as a reference.
   if (value.identity === 'failed' && (kind !== 'tool_call' || !isDiagnostics(value))) return 'invalid_field'
   return undefined

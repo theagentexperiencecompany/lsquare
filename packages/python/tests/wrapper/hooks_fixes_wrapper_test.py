@@ -135,7 +135,7 @@ async def test_a_build_that_finds_identify_s_result_being_checked_goes_on_from_t
 
     app = high()
     tool(app, waiting, name="search")
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     try:
         async with connect(app) as connection:
             await connection.call("search", {"query": "a"})
@@ -185,7 +185,7 @@ def test_a_build_that_found_identify_s_check_under_way_is_built_once_it_is_publi
 
     app = high()
     tool(app, waiting, name="search")
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     loop = asyncio.new_event_loop()
 
     async def go_call() -> None:
@@ -227,7 +227,7 @@ async def test_calls_after_shutdown_report_only_the_shutdown_and_identify_isnt_c
 
     app = high()
     tool(app, search)
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     async with connect(app) as connection:
         await connection.call("search", {"query": "a"})
         await lsquare.aflush(timeout_ms=5_000)
@@ -860,7 +860,7 @@ async def search(query: str) -> str:
 
 app = high()
 tool(app, search)
-instrument(app, lsquare, identify=identify, extras=OFF)
+instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
 
 
 async def serve_main():

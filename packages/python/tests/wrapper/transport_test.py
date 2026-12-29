@@ -162,7 +162,7 @@ async def test_stdio_close_flush_sends_an_event_still_in_an_async_before_send_be
     # Closed at once: the hook was still sleeping when stdin closed, and the process has exited.
     assert reply.texts == ["found a"]
     lines = written(path)
-    kinds = [line.get("kind") or line.get("marker") for line in lines]
+    kinds = [line.get("kind") or line.get("marker") for line in lines if line.get("kind") != "tools"]
     # Sent while the run's loop still ran, then the run returned by itself: never terminated.
     assert kinds == ["tool_call", "run returned"], lines
 

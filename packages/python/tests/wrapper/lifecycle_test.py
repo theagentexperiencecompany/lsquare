@@ -106,7 +106,7 @@ async def test_a_handler_that_calls_the_one_it_replaced_records_each_call_once_w
 
     app = high()
     tool(app, search)
-    instrument(app, lsquare, extras=OFF, identify=identify)
+    instrument(app, lsquare, extras=OFF, discovery=False, identify=identify)
     through = _delegate(app)
     async with connect(app) as connection:
         reply = await connection.call("search", {"query": "a"})

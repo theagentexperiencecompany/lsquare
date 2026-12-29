@@ -39,3 +39,14 @@ JavaScript numbers.
 
 Objects are read in JavaScript's order: integer-like keys (`"2"`, `"10"`) first, ascending, then the
 others in the order written. A JSON parser that keeps the file's order must reorder them first.
+
+## Tool lists
+
+`../tool-lists.json` has the cases for what an SDK records of a `tools/list`, apart from this folder
+so that an SDK without it passes every case here:
+
+- `connections`: the `connection` an SDK records, and its `event`, with its ID.
+- `tools`: what a server named `orders`, version `1.0.0`, `listed`, and the `event`, whose ID is left
+  out: it needn't be the same in every language. `descriptions`, when `false`, turns them off.
+- `calls`: a tool's `inputSchema`, a call's `args`, and its `inputNames` and `undeclaredInputs`. An
+  event leaves out an `undeclaredInputs` of 0.

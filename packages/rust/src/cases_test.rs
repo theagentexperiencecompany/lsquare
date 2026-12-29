@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use crate::catalog::Passed;
 use crate::event::{
     after_hook, build_call, finish_call, shape_agent, turn::build_turn, Built, CallData, CallHead,
     CallShaper, Context, ResultIn,
@@ -27,7 +28,7 @@ use crate::normalize::turn_event_id;
 use crate::redact::{resolve_keys, resolve_patterns};
 use crate::testing::{difference, expand, parse, text, to_value, Held, Js};
 
-const CAPTURED_AT: &str = "2026-10-28T00:00:00.000Z";
+pub(crate) const CAPTURED_AT: &str = "2026-10-28T00:00:00.000Z";
 const FILES: [&str; 5] = [
     "calls.json",
     "ids.json",
@@ -168,6 +169,7 @@ fn head_of(call: &Map<String, Value>) -> CallHead {
             .map(str::to_owned),
         round: call.get("round").and_then(Value::as_str).map(str::to_owned),
         extra: call.get("extra").and_then(Value::as_str).map(str::to_owned),
+        passed: Passed::default(),
         metadata: call.get("metadata").cloned(),
         diagnostics: call.get("diagnostics") == Some(&Value::Bool(true)),
     }
@@ -258,7 +260,7 @@ static UUID: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Where the event differs from the one the case expects, with what the README leaves out of the
 /// comparison: its time, its SDK, and a random ID.
-fn compare(event: &Map<String, Value>, expected: &Js) -> Option<String> {
+pub(crate) fn compare(event: &Map<String, Value>, expected: &Js) -> Option<String> {
     let mut actual = event.clone();
     actual.shift_remove("sdk");
     if actual.shift_remove("capturedAt") != Some(Value::from(CAPTURED_AT)) {

@@ -167,9 +167,13 @@ type holdback struct {
 	dropped  int
 }
 
-// finishingCall is a call that has replied, whose event the wrapper is still building.
+// finishingCall is a call that has replied, whose event the wrapper is still building, or a tool
+// list whose events may still come.
 type finishingCall struct {
+	// Its event's ID, which a flush reports it by while it is unbuilt. A tool list's is only its own.
 	callID string
+	// A tool list's: it may give no event, so one that hasn't isn't counted or reported.
+	list bool
 	// What the wrapper holds of the call until its event is built, as the queue's limits count it.
 	bytes int
 	// Its bytes still count: until its event is queued or dropped.
@@ -179,8 +183,9 @@ type finishingCall struct {
 	probe    *holdback
 	done     chan struct{}
 	finished bool
-	// Its event, once queued: kept here so a flush counts it even after it leaves the queue.
-	entry *entry
+	// Its events, once queued, a call's only one: kept here so a flush counts them even after they
+	// leave the queue.
+	entries []*entry
 }
 
 // Client records tool calls and sends them to LSquare. Make one with New, for the whole process.
@@ -239,6 +244,8 @@ type Client struct {
 	// which a context the app keeps would keep alive.
 	owner     *int
 	finishing map[string]*finishingCall
+	// What its servers have listed, and to whom.
+	discovery bridge.Discovery
 	// Closed and replaced whenever an event is finished or put off, to wake what waits on them.
 	changed chan struct{}
 	warned  map[string]bool
@@ -642,8 +649,12 @@ func (b bridged) Settle(ctx context.Context, tracked bridge.Tracked, turns []any
 		return
 	}
 	var targets []*entry
-	if call != nil && call.entry != nil && call.entry.outcome == outcomeNone {
-		targets = append(targets, call.entry)
+	if call != nil {
+		for _, e := range call.entries {
+			if e.outcome == outcomeNone {
+				targets = append(targets, e)
+			}
+		}
 	}
 	for _, turn := range turns {
 		if e, ok := turn.(*entry); ok && e.outcome == outcomeNone {
@@ -668,11 +679,11 @@ func (c *Client) finishedEntry(event any) bool {
 	return e.done.Load()
 }
 
-func (b bridged) AcquireHook() (func(), bool) {
+func (b bridged) AcquireHook(list bool) (func(), bool) {
 	c := b.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.identifying >= c.maxHooks {
+	if c.identifying >= c.maxHooks || (list && c.identifying >= c.maxHooks-c.identifying) {
 		return nil, false
 	}
 	c.identifying++
@@ -755,6 +766,40 @@ func (b bridged) Track(callID string, bytes int) (func(), bridge.Tracked, bool) 
 	}, call, true
 }
 
+func (b bridged) Discovery() *bridge.Discovery { return &b.c.discovery }
+
+func (b bridged) TrackList() (func(), bridge.Tracked, bool) {
+	c := b.c
+	list := &finishingCall{callID: core.NewUUID(), list: true, done: make(chan struct{})}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.closing {
+		return nil, nil, false
+	}
+	c.finishing[list.callID] = list
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			list.finished = true
+			delete(c.finishing, list.callID)
+			c.mu.Unlock()
+			close(list.done)
+		})
+	}, list, true
+}
+
+func (b bridged) Announce(tracked bridge.Tracked, kind string, record *jsonv.Object) (queued bool) {
+	list, _ := tracked.(*finishingCall)
+	if list == nil || (kind != kindConnection && kind != kindTools) {
+		return false
+	}
+	b.c.guard(func() {
+		queued = b.c.enqueueEvent(kind, func() *jsonv.Object { return record }, "", nil, 0, list) != nil
+	})
+	return queued
+}
+
 // releaseCall stops counting what a call being built holds: its event is queued, or dropped.
 // Called with the lock held.
 func (c *Client) releaseCall(call *finishingCall) {
@@ -780,23 +825,27 @@ func (c *Client) refuseClosed() {
 // once, before what else is reported about the event, unless the event is refused for Shutdown,
 // which is reported instead.
 func (c *Client) enqueue(record *jsonv.Object, diagnostic *bridge.Report) {
-	_ = c.enqueueEvent(kindCall, func() *jsonv.Object { return record }, "", diagnostic, 0)
+	_ = c.enqueueEvent(kindCall, func() *jsonv.Object { return record }, "", diagnostic, 0, nil)
 }
 
 // enqueueTurn builds a turn's event and queues it: input reads the turn, once the client takes
 // it. depth is how deep in the client's callbacks it was captured: its BeforeSend runs one deeper.
 // It returns the event as queued: nil when it isn't.
 func (c *Client) enqueueTurn(input func() *jsonv.Object, capturedAt string, depth int) *entry {
-	return c.enqueueEvent(kindTurn, input, capturedAt, nil, depth)
+	return c.enqueueEvent(kindTurn, input, capturedAt, nil, depth, nil)
 }
 
-// The two kinds of event.
+// The kinds of event.
 const (
-	kindCall = "tool_call"
-	kindTurn = "turn"
+	kindCall       = "tool_call"
+	kindTurn       = "turn"
+	kindConnection = "connection"
+	kindTools      = "tools"
 )
 
-func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt string, diagnostic *bridge.Report, depth int) (taken *entry) {
+// enqueueEvent builds an event and queues it. list is the tool list a connection's or a list of
+// tools' comes from: refused for Shutdown, it is dropped without a word, since nobody asked for it.
+func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt string, diagnostic *bridge.Report, depth int, list *finishingCall) (taken *entry) {
 	if c.mode == modeDisabled {
 		return
 	}
@@ -818,7 +867,7 @@ func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt
 		record = read()
 		callID, _ = fieldText(record, "callId")
 	}
-	admitted, said, probe := c.admitNew(callID)
+	admitted, said, probe := c.admitNew(callID, list != nil)
 	if !admitted {
 		if said {
 			say()
@@ -850,9 +899,14 @@ func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt
 				ok = false
 			}
 		}()
-		if kind == kindTurn {
+		switch kind {
+		case kindTurn:
 			draft, failed = core.BuildTurn(record, capturedAt, c.context, hook)
-		} else {
+		case kindConnection:
+			draft, failed = core.BuildConnection(record, c.context, hook)
+		case kindTools:
+			draft, failed = core.BuildTools(record, c.context, hook)
+		default:
 			draft, failed = core.BuildCall(record, c.context, hook)
 		}
 		return true
@@ -891,11 +945,13 @@ func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || (kind == kindTurn && c.closing) {
-		c.refuseClosed()
+		if list == nil {
+			c.refuseClosed()
+		}
 		return
 	}
 	// What the wrapper held of the call is the event from here: its room is the event's.
-	var call *finishingCall
+	call := list
 	if kind == kindCall {
 		call = c.finishing[eventID]
 	}
@@ -921,7 +977,7 @@ func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt
 	c.liveBytes += size
 	taken = e
 	if call != nil {
-		call.entry = e
+		call.entries = append(call.entries, e)
 	}
 	if probe != nil {
 		queued = true
@@ -943,14 +999,16 @@ func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt
 }
 
 // admitNew says whether a new event is taken at all, before it is built. Not after Shutdown: the
-// refusal is then reported, instead of what the call says of its identify. Not while a daily
-// limit holds (said: the call's own report is still made), unless it is the one that checks
-// whether the limit still holds: probe is then the hold-back it checks.
-func (c *Client) admitNew(callID string) (admitted, said bool, probe *holdback) {
+// refusal is then reported, instead of what the call says of its identify, unless it is quiet. Not
+// while a daily limit holds (said: the call's own report is still made), unless it is the one that
+// checks whether the limit still holds: probe is then the hold-back it checks.
+func (c *Client) admitNew(callID string, quiet bool) (admitted, said bool, probe *holdback) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		c.refuseClosed()
+		if !quiet {
+			c.refuseClosed()
+		}
 		return false, false, nil
 	}
 	// Decided already, as the call replied: its event is the check, if that limit still holds.
@@ -1982,10 +2040,28 @@ func (c *Client) finishingCalls() []*finishingCall {
 	return calls
 }
 
+// overBefore are the events these tool lists had already sent or dropped as a flush began: a list
+// goes on for as long as its Identify runs, and a flush counts only what was outstanding.
+func overBefore(calls []*finishingCall) []*entry {
+	var over []*entry
+	for _, call := range calls {
+		for _, e := range call.entries {
+			if call.list && e.outcome != outcomeNone {
+				over = append(over, e)
+			}
+		}
+	}
+	return over
+}
+
 // addCalls adds the events these calls queued to targets, finished or not. It returns the calls
-// still unbuilt, and how many were dropped before they were queued.
-func addCalls(targets []*entry, calls []*finishingCall) ([]*entry, []*finishingCall, int) {
-	seen := make(map[*entry]bool, len(targets))
+// still unbuilt, and how many were dropped before they were queued. A tool list without events has
+// nothing to say, or nothing yet: it is neither. over are events that aren't added (see overBefore).
+func addCalls(targets []*entry, calls []*finishingCall, over []*entry) ([]*entry, []*finishingCall, int) {
+	seen := make(map[*entry]bool, len(targets)+len(over))
+	for _, e := range over {
+		seen[e] = true
+	}
 	for _, e := range targets {
 		seen[e] = true
 	}
@@ -1993,11 +2069,14 @@ func addCalls(targets []*entry, calls []*finishingCall) ([]*entry, []*finishingC
 	dropped := 0
 	for _, call := range calls {
 		switch {
-		case call.entry != nil:
-			if !seen[call.entry] {
-				seen[call.entry] = true
-				targets = append(targets, call.entry)
+		case len(call.entries) > 0:
+			for _, e := range call.entries {
+				if !seen[e] {
+					seen[e] = true
+					targets = append(targets, e)
+				}
 			}
+		case call.list:
 		case call.finished:
 			dropped++
 		default:
@@ -2076,10 +2155,11 @@ func (c *Client) Flush(ctx context.Context) (result FlushResult) {
 	} else {
 		// Calls that have replied but whose events aren't built yet count too: waited for first.
 		calls := slices.DeleteFunc(c.finishingCalls(), func(call *finishingCall) bool { return own(call.callID) })
+		over := overBefore(calls)
 		if len(calls) > 0 && waits && !inHandler {
 			c.finishCalls(done, calls, deadline)
 		}
-		targets, unbuilt, dropped = addCalls(targets, calls)
+		targets, unbuilt, dropped = addCalls(targets, calls, over)
 	}
 	result.Pending += len(unbuilt)
 	result.Failed += dropped
@@ -2147,6 +2227,7 @@ func (c *Client) Shutdown(ctx context.Context) (result FlushResult) {
 	// Calls whose events are still being built get the chance to be recorded first; one still
 	// unbuilt is dropped, so it counts as failed, as does one whose event was refused.
 	calls := c.finishingCalls()
+	over := overBefore(calls)
 	// No new call is taken from here: only the ones already replied to are waited for.
 	c.closing = true
 	if len(calls) > 0 && time.Until(deadline) > 0 && !inCallback {
@@ -2163,7 +2244,7 @@ func (c *Client) Shutdown(ctx context.Context) (result FlushResult) {
 			targets = append(targets, e)
 		}
 	}
-	targets, unbuilt, dropped := addCalls(targets, calls)
+	targets, unbuilt, dropped := addCalls(targets, calls, over)
 	result.Failed += len(unbuilt) + dropped
 	for _, e := range targets {
 		if e.outcome == outcomeNone && (e.stage == stageWaiting || e.stage == stageHook) {
@@ -2192,6 +2273,10 @@ func dryRunSummary(e *entry) string {
 	summary.Set("kind", kind)
 	// Where the ID came from, never the ID: a turn's is made from its conversation and turn IDs.
 	switch eventID, _ := fieldText(event, "eventId"); {
+	case kind == kindConnection:
+		summary.Set("eventId", "from the organization, the server and the day, hashed")
+	case kind == kindTools:
+		summary.Set("eventId", "from the tools, the server and the day, hashed")
 	case kind != kindTurn:
 		summary.Set("eventId", "the call")
 	case strings.HasPrefix(eventID, "k/"):
@@ -2219,6 +2304,11 @@ func dryRunSummary(e *entry) string {
 	}
 	if list, ok := calls.([]any); ok {
 		summary.Set("toolCalls", jsonv.Int(int64(len(list))))
+	}
+	// Nor which it listed.
+	tools, _ := event.Get("tools")
+	if list, ok := tools.([]any); ok {
+		summary.Set("tools", jsonv.Int(int64(len(list))))
 	}
 	for _, key := range []string{"truncated", "dropped", "redactions"} {
 		if value, ok := event.Get(key); ok {

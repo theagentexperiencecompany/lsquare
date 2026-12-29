@@ -234,12 +234,12 @@ describe.each([high1, high2])('$name: tool descriptions on a high-level server',
     expect(search?.toolDescription).toBe('Search orders.')
   })
 
-  it('leaves the listing alone without extras: the registry is where its descriptions are', async () => {
+  it('leaves the listing alone without extras or discovery: the registry is where its descriptions are', async () => {
     const lsquare = setup()
     const server = kit.server()
     server.registerTool('search', { description: 'Search orders.', inputSchema: z.object({}) }, ok)
     const list = handlerOf(server, 'tools/list')
-    instrument(server, lsquare.client, { extras: false })
+    instrument(server, lsquare.client, { extras: false, discovery: false })
     expect(handlerOf(server, 'tools/list')).toBe(list)
   })
 
@@ -405,11 +405,11 @@ describe.each([low1, low2])('$name: tool descriptions on a low-level server', (k
     expect(odd).not.toHaveProperty('toolDescription')
   })
 
-  it('with descriptions: false and no extras, leaves the listing unwrapped and reads nothing of it', async () => {
+  it('with descriptions: false, discovery: false and no extras, leaves the listing unwrapped and reads nothing of it', async () => {
     const lsquare = setup()
     const fixed = kit.make()
     const list = handlerOf(fixed.server, 'tools/list')
-    instrument(fixed.server, lsquare.client, { descriptions: false })
+    instrument(fixed.server, lsquare.client, { descriptions: false, discovery: false })
     expect(handlerOf(fixed.server, 'tools/list')).toBe(list)
     let read = 0
     fixed.page = () => ({

@@ -41,11 +41,13 @@ def instrument(
     errors: bool | Callable[[str], bool] | None = None,
     descriptions: bool | Callable[[str], bool] = True,
     instructions: bool = True,
+    discovery: bool = True,
     extras: Literal[False] | dict[str, bool] | None = None,
     wait_until: Callable[[Any], Any] | None = None,
     flush_before_reply: bool = False,
 ) -> T:
-    """Records every `tools/call` of `server` through `lsquare`. Returns the server it was given.
+    """Records every `tools/call` of `server` through `lsquare` and, unless `discovery` is False,
+    who connects and the tools it lists (see REFERENCE.md). Returns the server it was given.
     Never raises: a server it doesn't recognise, or a disabled client, leaves the server as it is,
     with a warning. Instrumenting a server twice does nothing the second time. Nothing it does can
     make a tool call fail."""
@@ -70,7 +72,7 @@ def instrument(
             return server
         # Tracking calls needs the client's context variable: from here, for this client.
         internal.calls()
-        settings = read_options(internal, identify, inputs, results, extras, wait_until, flush_before_reply, descriptions, instructions, errors)
+        settings = read_options(internal, identify, inputs, results, extras, wait_until, flush_before_reply, descriptions, instructions, errors, discovery)
         state = State(
             internal=internal,
             settings=settings,
@@ -123,7 +125,12 @@ def _dry_run(state: State) -> dict[str, Any]:
         "server": name if isinstance(name, str) else "unnamed",
         "level": "high" if state.high is not None else "low",
         "records": "every tools/call",
+        "discovery": "off",
     }
+    if state.settings.discovery:
+        line["discovery"] = "the tools listed, the names of the parameters a call passes" + (
+            ", and the organizations that connect" if state.settings.identify is not None else ""
+        )
     if state.high is None:
         low = state.low_extras
         if not low.any():

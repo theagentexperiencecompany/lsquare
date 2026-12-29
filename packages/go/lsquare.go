@@ -101,7 +101,7 @@ type Options struct {
 	// defaults to FlushTimeout, or 2 seconds when that is negative.
 	BeforeSendTimeout time.Duration
 	// MaxConcurrentHooks is how many BeforeSend calls, and how many Identify calls, run at once:
-	// 16 by default.
+	// 16 by default. Tool lists take at most half of the Identify calls, so calls always have some.
 	MaxConcurrentHooks int
 	// MaxConcurrentRequests is how many requests to LSquare are in flight at once: 4 by default.
 	// Other events wait, and go in batches. A request still unanswered at RequestTimeout is
@@ -217,25 +217,30 @@ type Error struct {
 
 func (e *Error) Error() string { return "lsquare: " + string(e.Code) + ": " + e.Message }
 
-// Event is an event, as BeforeSend and OnError get it: a tool call's, or a turn's.
+// Event is an event, as BeforeSend and OnError get it: a tool call's, a turn's, or what a server's
+// tool list says, which is that an organization connected, or the tools listed.
 //
 // For a tool call, BeforeSend may change Intent, ToolDescription, ServerInstructions, Client,
-// Server, ProtocolVersion, Input, Result, Error, Agent and Metadata. For a turn, it may change what
-// Turn says (all of it but its IDs) and Metadata. The other fields say which call or turn this
-// is and how it went: changes to them are ignored.
+// Server, ProtocolVersion, Input, InputNames, UndeclaredInputs, Result, Error, Agent and Metadata.
+// For a turn, it may change what Turn says (all of it but its IDs) and Metadata; for a connection,
+// Client, Server and ProtocolVersion; for a list of tools, Server and Tools. The other fields say
+// which event this is and how it went: changes to them are ignored.
 type Event struct {
 	// EventID is the event's ID: a call's, or a turn's, made from its conversation and turn IDs
-	// when it has both.
+	// when it has both. A connection's is made from its organization, its server's name and its day,
+	// and a list of tools' from the server, the day and the tools: every process gives them the same.
 	EventID string
-	// Kind is "tool_call" or "turn".
+	// Kind is "tool_call", "turn", "connection" (an organization's app asked a server for its
+	// tools) or "tools" (the tools a server listed).
 	Kind string
-	// CapturedAt is when the call arrived, or the turn was captured, in UTC, as RFC 3339 with
-	// milliseconds.
+	// CapturedAt is when the call arrived, the turn was captured or the tools were listed, in UTC,
+	// as RFC 3339 with milliseconds.
 	CapturedAt string
 	CallID     string
 	ToolName   string
 	// OrgID, UserID and ConversationID are a call's Identify returned, with those of the turn
-	// captured inside the call winning, or a turn's own.
+	// captured inside the call winning, or a turn's own. A connection has only its OrgID, and a
+	// list of tools none of them.
 	OrgID          string
 	UserID         string
 	ConversationID string
@@ -274,6 +279,13 @@ type Event struct {
 	ProtocolVersion string
 	// Input is the call's arguments, as JSON; nil when inputs aren't recorded for the tool.
 	Input json.RawMessage
+	// InputNames are the names of the parameters the call passed, of those the tool declares,
+	// whether or not inputs are recorded: never a value. Nil when the tool's parameters aren't
+	// known; empty for a call that passed none of them.
+	InputNames []string
+	// UndeclaredInputs is how many it passed that the tool doesn't declare: what an agent called
+	// them isn't recorded.
+	UndeclaredInputs int
 	// Result is what the tool returned; nil when results aren't recorded for the tool.
 	Result *Result
 	// Error says how the call failed; nil when it completed.
@@ -293,6 +305,9 @@ type Event struct {
 	Agent   *Turn
 	TurnRef string
 
+	// Tools are the tools a "tools" event says the server listed: a long list takes several events.
+	Tools []ToolDefinition
+
 	// Redactions counts the replacements built-in redaction made, per pattern: only on an event
 	// OnError gets, since BeforeSend runs before redaction.
 	Redactions map[Pattern]int
@@ -303,6 +318,45 @@ type Event struct {
 
 	// The order Metadata had in the event, for a hook that returns it changed or not.
 	metadataOrder []string
+}
+
+// ToolDefinition is a tool as its server lists it to agents.
+type ToolDefinition struct {
+	Name string
+	// Title and Description are the tool's texts, cut at 300 and 1,000 characters: empty where
+	// descriptions are off for the tool.
+	Title       string
+	Description string
+	// Parameters are what the tool's input schema declares, in its order: nil where the schema
+	// doesn't say, empty for a tool that takes none.
+	Parameters  []ToolParameter
+	Annotations ToolAnnotations
+}
+
+// ToolParameter is one parameter of a tool, as its input schema declares it, without any of the
+// values the schema holds.
+type ToolParameter struct {
+	Name string
+	// Type is JSON Schema's type, or several joined by "|"; Items is the type of an array's items.
+	Type     string
+	Items    string
+	Required bool
+	// Format is such as "date-time" or "email".
+	Format string
+	// EnumCount is how many values it accepts, where the schema lists them: the values themselves
+	// are never recorded.
+	EnumCount int
+	// Description is cut at 300 characters: empty where descriptions are off for the tool.
+	Description string
+}
+
+// ToolAnnotations are MCP's hints on what a tool does, as the server lists them: nil for one it
+// doesn't give, and for a ReadOnlyHint or IdempotentHint that is false, which means the same.
+type ToolAnnotations struct {
+	ReadOnlyHint    *bool
+	DestructiveHint *bool
+	IdempotentHint  *bool
+	OpenWorldHint   *bool
 }
 
 // Named is a name and version, as clients and servers give them.

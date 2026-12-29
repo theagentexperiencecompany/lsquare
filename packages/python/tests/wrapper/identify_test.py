@@ -62,7 +62,7 @@ async def test_gives_the_ids_identify_returns_and_capture_inside_the_call_wins()
         return "ok"
 
     tool(app, answering)
-    instrument(app, lsquare, identify=identify)
+    instrument(app, lsquare, identify=identify, discovery=False)
     async with connect(app) as connection:
         await connection.call("answering", {"query": "q", "intent": "why", "session_id": "ses_" + "a" * 22})
     await lsquare.aflush(timeout_ms=5_000)
@@ -225,8 +225,8 @@ async def test_never_aborts_the_signal_of_an_identify_that_answered(how: str) ->
     async def answering_async(call: IdentifyInput) -> Any:
         return answering(call)
 
-    await one_call(lsquare, identify=answering_async if how == "async" else answering)
-    await one_call(lsquare, identify=answering_async if how == "async" else answering)
+    await one_call(lsquare, identify=answering_async if how == "async" else answering, discovery=False)
+    await one_call(lsquare, identify=answering_async if how == "async" else answering, discovery=False)
     # Past the deadline as well: an abort left to it would have happened by now.
     await asyncio.sleep(1.2)
     assert [event["userId"] for event in events.calls()] == ["user-1", "user-1"]
@@ -259,7 +259,7 @@ async def test_runs_an_async_identify_on_the_calls_loop() -> None:
 
     app = high()
     tool(app, search)
-    instrument(app, lsquare, identify=identify, extras=OFF)
+    instrument(app, lsquare, identify=identify, extras=OFF, discovery=False)
     async with connect(app) as connection:
         await connection.call("search", {"query": "a"})
         here = asyncio.get_running_loop()
@@ -321,7 +321,7 @@ async def test_hands_each_calls_sending_to_wait_until() -> None:
     handed: list[Any] = []
     app = high()
     tool(app, search)
-    instrument(app, lsquare, extras=OFF, wait_until=handed.append)
+    instrument(app, lsquare, extras=OFF, discovery=False, wait_until=handed.append)
     async with connect(app) as connection:
         await connection.call("search", {"query": "a"})
         assert len(handed) == 1 and asyncio.iscoroutine(handed[0])
@@ -368,7 +368,7 @@ async def test_flush_inside_the_tool_with_wait_until_replies_within_its_timeout_
         return "ok"
 
     tool(app, noted)
-    instrument(app, lsquare, extras=OFF, wait_until=handed.append)
+    instrument(app, lsquare, extras=OFF, discovery=False, wait_until=handed.append)
     async with connect(app) as connection:
         await connection.call("noted", {"query": "a"})
     # The reply gave up waiting at flush_timeout_ms, the ingestion still holding its answer.
@@ -479,7 +479,7 @@ async def test_what_wait_until_is_given_lets_go_of_the_tools_result_with_the_rep
         return out
 
     tool(app, large)
-    instrument(app, lsquare, extras=OFF, results=False, wait_until=handed.append)
+    instrument(app, lsquare, extras=OFF, discovery=False, results=False, wait_until=handed.append)
     async with connect(app) as connection:
         await connection.call("large", {"query": "a"})
     waited = asyncio.ensure_future(handed[0])
@@ -517,7 +517,7 @@ async def test_what_wait_until_is_given_lets_go_of_what_before_send_returned_for
         return "ok"
 
     tool(app, turns)
-    instrument(app, lsquare, extras=OFF, wait_until=handed.append)
+    instrument(app, lsquare, extras=OFF, discovery=False, wait_until=handed.append)
     async with connect(app) as connection:
         await connection.call("turns", {"query": "a"})
     waited = asyncio.ensure_future(handed[0])
@@ -584,7 +584,7 @@ async def test_a_turn_captured_inside_the_call_and_still_being_sent_keeps_the_ca
         return out
 
     tool(app, large)
-    instrument(app, lsquare, extras=OFF, results=False, **options)
+    instrument(app, lsquare, extras=OFF, discovery=False, results=False, **options)
     internal = lsquare._lsquare_internal()
     if how == "dropped":
         # No thread takes the build at identify's deadline: the event is dropped.
@@ -680,7 +680,7 @@ async def test_waits_for_the_turns_captured_inside_the_call_with_its_event(how: 
 
     tool(app, turns)
     options: dict[str, Any] = {"wait_until": handed.append} if how == "wait_until" else {"flush_before_reply": True}
-    instrument(app, lsquare, extras=OFF, **options)
+    instrument(app, lsquare, extras=OFF, discovery=False, **options)
     async with connect(app) as connection:
         reply = asyncio.ensure_future(connection.call("turns", {"query": "a"}))
         await until(lambda: len(held.batches) == 2)
@@ -725,7 +725,7 @@ async def test_waits_for_each_turn_captured_inside_the_call_on_its_own_two_that_
         return "ok"
 
     tool(app, turns)
-    instrument(app, lsquare, extras=OFF, wait_until=handed.append)
+    instrument(app, lsquare, extras=OFF, discovery=False, wait_until=handed.append)
     async with connect(app) as connection:
         await connection.call("turns", {"query": "a"})
     await until(lambda: len(held.batches) == 2)
@@ -795,7 +795,7 @@ async def test_what_wait_until_is_given_ends_once_the_calls_failure_has_reached_
     handed: list[Any] = []
     app = high()
     tool(app, search)
-    instrument(app, lsquare, extras=OFF, wait_until=handed.append)
+    instrument(app, lsquare, extras=OFF, discovery=False, wait_until=handed.append)
     async with connect(app) as connection:
         await connection.call("search", {"query": "a"})
         await asyncio.wait_for(handed[0], 5)
@@ -809,7 +809,7 @@ async def test_what_wait_until_is_given_ends_once_a_call_refused_as_its_event_wa
     handed: list[Any] = []
     app = high()
     tool(app, search)
-    instrument(app, lsquare, extras=OFF, wait_until=handed.append)
+    instrument(app, lsquare, extras=OFF, discovery=False, wait_until=handed.append)
     async with connect(app) as connection:
         await connection.call("search", {"query": "a"})
         await asyncio.wait_for(handed[0], 5)
@@ -829,7 +829,7 @@ async def test_wait_until_is_given_what_ends_once_a_failure_to_record_the_call_w
     handed: list[Any] = []
     app = high()
     tool(app, search)
-    instrument(app, lsquare, extras=OFF, wait_until=handed.append)
+    instrument(app, lsquare, extras=OFF, discovery=False, wait_until=handed.append)
     async with connect(app) as connection:
         await connection.call("search", {"query": "a"})
         assert len(handed) == 1

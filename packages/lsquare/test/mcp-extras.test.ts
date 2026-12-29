@@ -1082,6 +1082,7 @@ describe('dry run', () => {
         server: 'orders',
         level: 'high',
         records: 'every tools/call',
+        discovery: 'the tools listed, the names of the parameters a call passes',
         extras: {
           session_id: '1 of the 3 tools registered so far',
           intent: '2 of the 3 tools registered so far',

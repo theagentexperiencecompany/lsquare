@@ -10,19 +10,21 @@
 //! for all they are told.
 //!
 //! `capture()` is in `client/capture.rs`, and what the client learns from `identify`'s answers in
-//! `client/identified.rs`.
+//! `client/identified.rs`. What a server's tool lists give to record goes out as a capture does:
+//! an event of its own (`Inner::announce`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore};
 
+use crate::catalog::Discovery;
 use crate::event::{after_hook, finish_call, Built, CallHead, Context, ShapedCallData};
 use crate::json::stringify;
 use crate::redact::{looks_like_contact, resolve_keys, Pattern, ORDER};
@@ -99,14 +101,16 @@ const REJECTION_REASONS: [&str; 6] = [
 ];
 
 /// An event on its way to LSquare, as [`Options::before_send`] gets it: a JSON object, with the
-/// fields of a `tool_call`. The hook may change or remove what the event holds; the fields that
-/// identify it (its IDs, tool, status and times) are restored afterwards, and whatever it returns
-/// is shortened and redacted like the app's own data.
+/// fields of its [`kind`](Event::kind). The hook may change or remove what the event holds; the
+/// fields that identify it (its IDs, tool, status and times) are restored afterwards, and whatever
+/// it returns is shortened and redacted like the app's own data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event(pub(crate) Map<String, Value>);
 
 impl Event {
-    /// `tool_call`.
+    /// `tool_call`: a call of a tool. `turn`: what [`Client::capture`] records outside one.
+    /// `connection`: an organization's app listed a server's tools, with `orgId`, `server`,
+    /// `client` and `protocolVersion`. `tools`: what a server lists, with `server` and `tools`.
     pub fn kind(&self) -> &str {
         self.0
             .get("kind")
@@ -114,7 +118,8 @@ impl Event {
             .unwrap_or_default()
     }
 
-    /// One of its fields, such as `toolName`, `input`, `result` or `error`.
+    /// One of its fields, such as `toolName`, `input`, `result` or `error`: which ones it has
+    /// depends on its kind.
     pub fn get(&self, field: &str) -> Option<&Value> {
         self.0.get(field)
     }
@@ -490,6 +495,14 @@ impl Tracker {
         self.outcome.load(Ordering::Acquire)
     }
 
+    fn new(event_id: &str) -> Arc<Tracker> {
+        Arc::new(Tracker {
+            event_id: event_id.to_owned(),
+            outcome: AtomicU8::new(0),
+            retry_at: Mutex::new(None),
+        })
+    }
+
     /// Its end, which is final: whatever comes later finds it ended. True when this was it.
     fn end(&self, outcome: u8) -> bool {
         self.outcome
@@ -555,6 +568,9 @@ struct State {
     building: Vec<Arc<Tracker>>,
     /// What those hold, of `bytes`.
     reserved: usize,
+    /// Tool lists whose `identify` still runs: each gives an event at most, so they are waited
+    /// for, and only the events they give are counted.
+    listings: Vec<Arc<Listing>>,
     active_requests: usize,
     seq: u64,
     tokens: u64,
@@ -605,6 +621,8 @@ pub(crate) struct Inner {
     tool_hints: Mutex<Vec<(String, Vec<String>)>>,
     /// What `identify` last answered, on whichever server of this client.
     identified: Identified,
+    /// What this client recorded of its servers' tool lists today.
+    discovery: Discovery,
 }
 
 impl fmt::Debug for Inner {
@@ -900,10 +918,12 @@ fn dry_run_summary(event: &Event, bytes: usize) -> String {
         .is_some_and(|id| id.starts_with("k/"));
     summary.insert(
         "eventId".into(),
-        match (turn, keyed) {
-            (false, _) => "the call",
-            (true, true) => "from turnId, hashed",
-            (true, false) => "random: no turnId",
+        match event.kind() {
+            "connection" => "from the organization, the server and the day, hashed",
+            "tools" => "from the tools, the server and the day, hashed",
+            "turn" if keyed => "from turnId, hashed",
+            "turn" => "random: no turnId",
+            _ => "the call",
         }
         .into(),
     );
@@ -927,6 +947,9 @@ fn dry_run_summary(event: &Event, bytes: usize) -> String {
         .and_then(Value::as_array)
     {
         summary.insert("toolCalls".into(), calls.len().into());
+    }
+    if let Some(tools) = event.get("tools").and_then(Value::as_array) {
+        summary.insert("tools".into(), tools.len().into());
     }
     for key in ["truncated", "dropped", "redactions"] {
         if let Some(value) = event.get(key) {
@@ -1043,6 +1066,7 @@ impl Client {
             identifying: std::sync::atomic::AtomicUsize::new(0),
             tool_hints: Mutex::new(Vec::new()),
             identified: Identified::default(),
+            discovery: Discovery::default(),
         };
         let client = Client {
             inner: Arc::new(inner),
@@ -1079,21 +1103,23 @@ impl Client {
         if !timeout.is_zero() {
             capture::flushing(inner);
         }
-        let targets = {
+        let deadline = by(timeout);
+        let (mut targets, listings) = {
             let state = inner.lock();
-            // From `identify`, not the events of calls still being built: its own call's is one
-            // of them, and waits for it.
+            // From `identify`, not the events of calls still being built, nor the lists still
+            // being identified: its own is one of them, and waits for it.
             if IDENTIFYING.try_with(|()| ()).is_ok() {
-                state
-                    .entries
-                    .values()
-                    .map(|entry| entry.tracker.clone())
-                    .collect()
+                let queued = state.entries.values();
+                (
+                    queued.map(|entry| entry.tracker.clone()).collect(),
+                    Vec::new(),
+                )
             } else {
-                state.trackers()
+                (state.trackers(), state.listings.clone())
             }
         };
-        inner.wait_for(&targets, by(timeout), true).await;
+        inner.listed(&listings, deadline, &mut targets).await;
+        inner.wait_for(&targets, deadline, true).await;
         let mut result = FlushResult::default();
         let mut built = None;
         let mut reported = false;
@@ -1152,8 +1178,14 @@ impl Client {
         }
         let deadline = by(timeout);
         let mut targets = inner.lock().trackers();
-        // Calls whose events are still being built get the chance to be queued first.
-        let building = inner.lock().building.clone();
+        // Calls whose events are still being built get the chance to be queued first, and lists
+        // whose organization isn't known yet.
+        let (mut building, listings) = {
+            let state = inner.lock();
+            (state.building.clone(), state.listings.clone())
+        };
+        inner.listed(&listings, deadline, &mut building).await;
+        inner.listed(&listings, deadline, &mut targets).await;
         inner.wait_for(&building, deadline, true).await;
         {
             let mut state = inner.lock();
@@ -1199,9 +1231,7 @@ impl Client {
         inner.stop.notify_waiters();
         inner.after();
         // Told of what was dropped before this returns, if the handler takes no longer than that.
-        inner
-            .wait_for(&[], deadline.max(by(REPORT_GRACE)), true)
-            .await;
+        inner.told(deadline).await;
         let mut result = FlushResult::default();
         for tracker in &targets {
             match tracker.outcome() {
@@ -1398,6 +1428,12 @@ impl Followed {
     pub(crate) fn ended(&self) -> bool {
         self.0.outcome() != 0
     }
+
+    /// It was dropped for a problem, not by the app's `before_send`.
+    #[cfg(feature = "rmcp")]
+    fn failed(&self) -> bool {
+        self.0.outcome() == FAILED
+    }
 }
 
 impl Building {
@@ -1405,6 +1441,54 @@ impl Building {
         Followed(self.tracker.clone())
     }
 }
+
+/// A tool list whose `identify` runs: `flush` and `shutdown` wait for it, and then for the event it
+/// gives, if any. One that gives none was never an event, so nothing is counted, nor said.
+#[derive(Debug)]
+struct Listing {
+    /// Ends once the list has given its event, or is known to give none.
+    tracker: Arc<Tracker>,
+    event: OnceLock<Arc<Tracker>>,
+}
+
+/// Holds a tool list's place among those waited for: dropped, however its `identify` ended, it
+/// gives none any more.
+#[cfg(feature = "rmcp")]
+pub(crate) struct Connecting {
+    inner: Arc<Inner>,
+    listing: Arc<Listing>,
+}
+
+#[cfg(feature = "rmcp")]
+impl Connecting {
+    /// The event the list gives.
+    pub(crate) fn gives(&self, event: &Followed) {
+        let _ = self.listing.event.set(event.0.clone());
+    }
+
+    /// The list itself, to wait for as for an event.
+    pub(crate) fn followed(&self) -> FollowedList {
+        FollowedList(self.listing.clone())
+    }
+}
+
+#[cfg(feature = "rmcp")]
+impl Drop for Connecting {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.lock();
+            state
+                .listings
+                .retain(|listing| !Arc::ptr_eq(listing, &self.listing));
+            state.end(&self.listing.tracker, SKIPPED);
+        }
+        self.inner.after();
+    }
+}
+
+/// An organization that may be about to be recorded, to wait for.
+#[cfg(feature = "rmcp")]
+pub(crate) struct FollowedList(Arc<Listing>);
 
 impl Drop for Building {
     fn drop(&mut self) {
@@ -1449,6 +1533,10 @@ impl Inner {
         &self.identified
     }
 
+    pub(crate) fn discovery(&self) -> &Discovery {
+        &self.discovery
+    }
+
     pub(crate) fn flush_timeout(&self) -> Duration {
         self.flush_timeout
     }
@@ -1458,6 +1546,86 @@ impl Inner {
     pub(crate) async fn settled(self: &Arc<Self>, followed: &[Followed], deadline: Instant) {
         let targets: Vec<Arc<Tracker>> = followed.iter().map(|one| one.0.clone()).collect();
         self.wait_for(&targets, deadline, false).await;
+    }
+
+    /// Waits until each list of `listings` gave its event or none, or until `deadline`, and adds
+    /// the events they gave to `targets`.
+    async fn listed(
+        self: &Arc<Self>,
+        listings: &[Arc<Listing>],
+        deadline: Instant,
+        targets: &mut Vec<Arc<Tracker>>,
+    ) {
+        if listings.is_empty() {
+            return;
+        }
+        let waited: Vec<Arc<Tracker>> = listings
+            .iter()
+            .map(|listing| listing.tracker.clone())
+            .collect();
+        self.wait_for(&waited, deadline, false).await;
+        for event in listings.iter().filter_map(|listing| listing.event.get()) {
+            // One queued just before the list was looked at is there already.
+            if !targets.iter().any(|known| Arc::ptr_eq(known, event)) {
+                targets.push(event.clone());
+            }
+        }
+    }
+
+    /// Waits until each event of a tool list has ended, the one its `identify` is still to give
+    /// included, or until `deadline`.
+    #[cfg(feature = "rmcp")]
+    pub(crate) async fn announced(
+        self: &Arc<Self>,
+        followed: &[Followed],
+        connection: Option<&FollowedList>,
+        deadline: Instant,
+    ) {
+        let mut targets: Vec<Arc<Tracker>> = followed.iter().map(|one| one.0.clone()).collect();
+        if let Some(connection) = connection {
+            self.listed(std::slice::from_ref(&connection.0), deadline, &mut targets)
+                .await;
+        }
+        self.wait_for(&targets, deadline, false).await;
+    }
+
+    /// The same, to hand to a host (see `sending`).
+    #[cfg(feature = "rmcp")]
+    pub(crate) fn announcing(
+        self: &Arc<Self>,
+        followed: Vec<Followed>,
+        connection: Option<FollowedList>,
+        deadline: Instant,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let inner = self.clone();
+        async move {
+            inner
+                .announced(&followed, connection.as_ref(), deadline)
+                .await;
+            inner.told(deadline).await;
+        }
+    }
+
+    /// A tool list whose `identify` is about to run, to be waited for until what this returns is
+    /// dropped.
+    #[cfg(feature = "rmcp")]
+    pub(crate) fn connecting(self: &Arc<Self>) -> Connecting {
+        let listing = Arc::new(Listing {
+            tracker: Tracker::new(""),
+            event: OnceLock::new(),
+        });
+        self.lock().listings.push(listing.clone());
+        Connecting {
+            inner: self.clone(),
+            listing,
+        }
+    }
+
+    /// Waits until `on_error` was told of what was reported so far, until `deadline` or a second
+    /// from now, whichever is later.
+    async fn told(self: &Arc<Self>, deadline: Instant) {
+        self.wait_for(&[], deadline.max(by(REPORT_GRACE)), true)
+            .await;
     }
 
     /// The same, to hand to a host that keeps a request alive for it: it owns what it needs, and
@@ -1471,9 +1639,7 @@ impl Inner {
         let inner = self.clone();
         async move {
             inner.settled(&followed, deadline).await;
-            inner
-                .wait_for(&[], deadline.max(by(REPORT_GRACE)), true)
-                .await;
+            inner.told(deadline).await;
         }
     }
 
@@ -1650,7 +1816,7 @@ impl Inner {
         let closed = {
             let mut state = self.lock();
             if state.closed {
-                Self::refuse_closed(&mut state, false);
+                Self::refuse_closed(&mut state, Source::Call);
             }
             state.closed
         };
@@ -1667,7 +1833,7 @@ impl Inner {
         }
         let building = {
             let mut state = self.lock();
-            match self.admission(&mut state, false) {
+            match self.admission(&mut state, Source::Call) {
                 None => None,
                 Some(check) => self.register(&mut state, call_id, estimate, check),
             }
@@ -1679,10 +1845,10 @@ impl Inner {
     /// Whether an event recorded now is taken at all: not after shutdown, which is said once,
     /// nor while a daily limit holds, unless it is the one that checks whether the limit still
     /// does: then its claim's token, which the event keeps until it is queued (`register`), or
-    /// gives back (`release_check`). `turn`: it comes from `capture()`.
-    fn admission(&self, state: &mut State, turn: bool) -> Option<Option<u64>> {
+    /// gives back (`release_check`).
+    fn admission(&self, state: &mut State, source: Source) -> Option<Option<u64>> {
         if state.closed {
-            Self::refuse_closed(state, turn);
+            Self::refuse_closed(state, source);
             return None;
         }
         let patience = self.before_send_timeout.saturating_add(CHECK_GRACE);
@@ -1728,11 +1894,7 @@ impl Inner {
             );
             return None;
         }
-        let tracker = Arc::new(Tracker {
-            event_id: event_id.to_owned(),
-            outcome: AtomicU8::new(0),
-            retry_at: Mutex::new(None),
-        });
+        let tracker = Tracker::new(event_id);
         state.building.push(tracker.clone());
         state.bytes += estimate;
         state.reserved += estimate;
@@ -1745,15 +1907,16 @@ impl Inner {
         })
     }
 
-    /// Said once: an `on_error` that records after shutdown must not feed itself.
-    fn refuse_closed(state: &mut State, turn: bool) {
+    /// Said once: an `on_error` that records after shutdown must not feed itself. Nothing is said
+    /// of a tool list: nobody asked for it to be recorded.
+    fn refuse_closed(state: &mut State, source: Source) {
+        let what = match source {
+            Source::Call => "A call was recorded",
+            Source::Capture => "capture() was called",
+            Source::List => return,
+        };
         if !state.reported_closed {
             state.reported_closed = true;
-            let what = if turn {
-                "capture() was called"
-            } else {
-                "A call was recorded"
-            };
             state.report(
                 Error::new(
                     ErrorCode::Shutdown,
@@ -2567,6 +2730,17 @@ impl Inner {
             }
         }
     }
+}
+
+/// Where an event comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Call,
+    /// `capture()`.
+    Capture,
+    /// A server's list of its tools.
+    #[cfg_attr(not(feature = "rmcp"), allow(dead_code))]
+    List,
 }
 
 enum Admission {

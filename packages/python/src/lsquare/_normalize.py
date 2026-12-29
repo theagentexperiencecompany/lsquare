@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Final, Generic, Literal, TypedDict, TypeVar, Union, cast
@@ -266,6 +266,22 @@ def turn_key(org_id: str | None, conversation_id: str, turn_id: str) -> str:
     null: the same for a turn whichever SDK sends it, and different for two orgs' turns."""
     written = dumps([None if org_id is None else join(org_id), join(conversation_id), join(turn_id)])
     return "k/" + hashlib.sha256(written.encode("utf-8")).hexdigest()
+
+
+def connection_id(org_id: str, server: str | None, day: str) -> str:
+    """A connection's event ID: `c/` and the SHA-256 of `[orgId, server name, day]` as compact JSON, a
+    server without a name as null. The same from every process an organization connects to that day
+    (UTC, `YYYY-MM-DD`), so they count once."""
+    written = dumps([join(org_id), None if server is None else join(server), day])
+    return "c/" + hashlib.sha256(written.encode("utf-8")).hexdigest()
+
+
+def tools_id(server: Mapping[str, str] | None, day: str, digests: Sequence[str]) -> str:
+    """A list of tools' event ID, from the server that listed them, the day and each tool's digest:
+    the same from every process that lists the same tools that day."""
+    named_as = server or {}
+    written = dumps([named_as.get("name", ""), named_as.get("version", ""), day, *digests])
+    return "t/" + hashlib.sha256(written.encode("utf-8")).hexdigest()
 
 
 def turn_event_id(ids: Mapping[str, str], turn_id: str | None) -> str:

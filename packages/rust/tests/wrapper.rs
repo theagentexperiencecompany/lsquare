@@ -30,9 +30,10 @@ async fn a_call_becomes_one_tool_call_event() {
         .await
         .unwrap();
     assert_eq!(result.content[0].as_text().unwrap().text, "hello");
-    assert_eq!(lsquare.flush().await.sent, 1);
+    // The call, and what the list showed of its tools.
+    assert_eq!(lsquare.flush().await.sent, 2);
 
-    let events = ingestion.events();
+    let events = ingestion.calls();
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event["kind"], "tool_call");
@@ -137,7 +138,7 @@ async fn the_description_is_the_registered_one_or_else_the_one_last_listed() {
     call(&off, "echo", json!({})).await.unwrap();
     lsquare.flush().await;
     let descriptions: Vec<Value> = ingestion
-        .events()
+        .calls()
         .iter()
         .map(|event| event.get("toolDescription").cloned().unwrap_or(Value::Null))
         .collect();
@@ -910,7 +911,7 @@ async fn dry_run_sends_nothing_and_says_what_it_would_send() {
     let lines = seen.lines();
     assert_eq!(
         lines[0],
-        r#"[lsquare dry-run] {"server":"test-server","records":"every tools/call","extras":{"on":["session_id","intent","get_more_tools"],"for":"tools the handler's get_tool gives a definition for, whose input schema is an object of named properties without an input of that name","get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}"#
+        r#"[lsquare dry-run] {"server":"test-server","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes","extras":{"on":["session_id","intent","get_more_tools"],"for":"tools the handler's get_tool gives a definition for, whose input schema is an object of named properties without an input of that name","get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}"#
     );
     let summary: Value =
         serde_json::from_str(lines[1].strip_prefix("[lsquare dry-run] ").unwrap()).unwrap();

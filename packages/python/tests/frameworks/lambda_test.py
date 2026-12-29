@@ -67,7 +67,7 @@ def test_the_recipe_survives_warm_invocations_and_sends_each_event_before_its_re
         seen.append({"query": query})
         return f"found {query}"
 
-    runtime = LambdaRuntime(lambda: lambda_handler(lsquare, fn=search, flush_before_reply=True))
+    runtime = LambdaRuntime(lambda: lambda_handler(lsquare, fn=search, flush_before_reply=True, discovery=False))
     try:
         listed = lambda_result(runtime(api_gateway(request("tools/list"))))
         first = lambda_result(runtime(api_gateway(calling({"query": "a", "intent": "Find late orders"}))))

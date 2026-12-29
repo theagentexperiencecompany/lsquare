@@ -41,8 +41,19 @@ type Client interface {
 	Report(report Report)
 	// WarnOnce logs a warning, once per key.
 	WarnOnce(key, message string)
-	// AcquireHook takes one of the slots Identify runs in. ok is false when all are taken.
-	AcquireHook() (release func(), ok bool)
+	// TrackList tells the client a tool list has replied and its events may still come, so that
+	// Flush and Shutdown wait for it. Most lists give none, so only those queued are counted. done
+	// is called once no more will come. ok is false, and nothing is reported, once Shutdown was
+	// called. tracked is the list's, for Announce and Settle.
+	TrackList() (done func(), tracked Tracked, ok bool)
+	// Announce builds an event of a tracked list, a "connection" (see core.BuildConnection) or its
+	// "tools" (see core.BuildTools), and queues it. It reports whether it was queued.
+	Announce(tracked Tracked, kind string, record *jsonv.Object) bool
+	// Discovery is what the client remembers of the lists of its servers.
+	Discovery() *Discovery
+	// AcquireHook takes one of the slots Identify runs in. ok is false when all are taken: for a
+	// tool list, which leaves the calls theirs, when half are.
+	AcquireHook(list bool) (release func(), ok bool)
 	// CallbackContext marks ctx as one given to a callback of this client's (see MarkCallback).
 	CallbackContext(ctx context.Context) context.Context
 	// WithCall is ctx with a tool call in progress in it, as the tool is given ctx: a Capture of
@@ -63,13 +74,13 @@ type Client interface {
 	IdentifiedKeys() []string
 	// FlushTimeout is how long a reply waits for its call's event at most (see Settle): 0, none.
 	FlushTimeout() time.Duration
-	// Settle waits for the call's event to be built and then sent or dropped (tracked, as Track
-	// gave it; nil when Track refused the call), and for the turns captured inside the call before
+	// Settle waits for the call's event, or the list's events, to be built and then sent or dropped
+	// (tracked, as Track or TrackList gave it; nil when it refused), and for the turns captured inside the call before
 	// the tool returned, until from plus FlushTimeout or ctx's end.
 	Settle(ctx context.Context, tracked Tracked, turns []any, from time.Time)
 }
 
-// Tracked is a call Track took, as the client knows it.
+// Tracked is a call Track took, or a list TrackList took, as the client knows it.
 type Tracked any
 
 // Call is a tool call in progress on an instrumented server, as a Capture inside it sees it.

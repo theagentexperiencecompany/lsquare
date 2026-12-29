@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -145,7 +146,8 @@ func raw(arguments string) json.RawMessage { return json.RawMessage(arguments) }
 // events arrive in the order of their calls.
 func (h *harness) latest() map[string]any {
 	h.t.Helper()
-	events := h.events()
+	// What a tools/list says is sent on its own, whenever it is built.
+	events := slices.DeleteFunc(h.events(), func(event map[string]any) bool { return event["kind"] != "tool_call" })
 	if len(events) == 0 {
 		h.t.Fatal("no event")
 	}
@@ -650,7 +652,7 @@ func TestTheServersOwnGetMoreTools(t *testing.T) {
 
 func TestEachExtraCanBeTurnedOff(t *testing.T) {
 	t.Run("sessions", func(t *testing.T) {
-		h, _, _ := shop(t, legacy, &Options{Extras: Extras{DisableSessions: true}})
+		h, _, _ := shop(t, legacy, &Options{Discovery: Off, Extras: Extras{DisableSessions: true}})
 		tools := listed(t, h)
 		if strings.Contains(tools["weather"], "session_id") || !strings.Contains(tools["weather"], intentDescription) || strings.Contains(tools["get_more_tools"], "session_id") {
 			t.Errorf("listed: %s / %s", tools["weather"], tools["get_more_tools"])
@@ -684,7 +686,7 @@ func TestEachExtraCanBeTurnedOff(t *testing.T) {
 		}
 	})
 	t.Run("all", func(t *testing.T) {
-		h, saw, _ := shop(t, legacy, &Options{Extras: Extras{DisableSessions: true, DisableIntent: true, DisableMissingTools: true}})
+		h, saw, _ := shop(t, legacy, &Options{Discovery: Off, Extras: Extras{DisableSessions: true, DisableIntent: true, DisableMissingTools: true}})
 		plain := unwrapped(t, legacy, &seen{})
 		if got, want := listed(t, h), listed(t, plain); len(got) != len(want) || got["weather"] != want["weather"] || got["checkout"] != want["checkout"] {
 			t.Errorf("listed %v, want %v", got, want)

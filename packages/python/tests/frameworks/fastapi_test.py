@@ -55,7 +55,7 @@ async def test_a_mounted_server_records_each_call_and_the_lifespans_ashutdown_se
 
     server = orders(stateless)
     tool(server, search)
-    instrument(server, lsquare)
+    instrument(server, lsquare, discovery=False)
     api = fastapi_app(server, lsquare, stateless)
     async with Lifespan(api, ingestion) as lifespan, in_process(api, ENDPOINT) as http:
         if not stateless:

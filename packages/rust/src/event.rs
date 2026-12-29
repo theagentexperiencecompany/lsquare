@@ -11,11 +11,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 
+use crate::catalog::Passed;
 use crate::json::utf16_len;
 use crate::normalize::{
-    finish_metadata, finish_turn_fields, id_value, metadata_size, metadata_value, named,
-    reserve_turn_fields, shape_any, shape_field, shape_text, shape_turn_fields, short, Check, Id,
-    Metadata, Notes, ShapedTurn,
+    connection_id, count, finish_metadata, finish_turn_fields, id_value, metadata_size,
+    metadata_value, named, reserve_turn_fields, shape_any, shape_field, shape_text,
+    shape_turn_fields, short, tools_id, Check, Id, Metadata, Notes, ShapedTurn,
 };
 use crate::redact::{Pattern, Redactor, JSON_FIELD};
 use crate::shape::{
@@ -23,17 +24,22 @@ use crate::shape::{
     Shaped, LIMIT_DESCRIPTION, LIMIT_INPUT, LIMIT_INSTRUCTIONS, LIMIT_INTENT, LIMIT_RESULT,
     MAX_ENTRIES, SCAN_BUDGET,
 };
+use crate::tools::{
+    finish_name, finish_tools, is_parameter_name, reserve_tools, shape_tools, ShapedTool,
+    MAX_PARAMETERS,
+};
 
 /// Parts left out, in order, until an event fits: biggest and least needed first. A call's server
 /// instructions and tool description go first of all: they are the same on every call of the
 /// server or the tool, so nothing that only this call has is left out to make room for them.
-const CALL_ORDER: [&[&str]; 6] = [
+const CALL_ORDER: [&[&str]; 7] = [
     &["serverInstructions"],
     &["toolDescription"],
     &["result"],
     &["input"],
     &["agent", "toolCalls"],
     &["agent"],
+    &["inputNames"],
 ];
 #[cfg_attr(not(test), allow(dead_code))]
 const TURN_ORDER: [&[&str]; 5] = [
@@ -64,6 +70,10 @@ pub(crate) enum Kind {
     #[cfg_attr(not(test), allow(dead_code))]
     Turn,
     ToolCall,
+    /// An organization's app listed a server's tools.
+    Connection,
+    /// Tools a server lists.
+    Tools,
 }
 
 /// An event on its way: built, maybe waiting for `before_send`, then finished.
@@ -205,6 +215,8 @@ pub(crate) struct CallHead {
     pub session_source: Option<String>,
     pub round: Option<String>,
     pub extra: Option<String>,
+    /// The parameters it passed, when its tool's are known.
+    pub passed: Passed,
     /// `identify`'s.
     pub metadata: Option<Value>,
     /// `identify` failed: sent as limited diagnostics.
@@ -247,6 +259,7 @@ struct ShapedCall {
     intent: Option<Shaped>,
     tool_description: Option<Shaped>,
     server_instructions: Option<Shaped>,
+    passed: Passed,
     agent: Option<ShapedTurn>,
     metadata: Option<Map<String, Value>>,
 }
@@ -749,6 +762,7 @@ pub(crate) fn finish_call(
         Metadata::Some(metadata) => shaped.metadata = Some(metadata),
         _ => {}
     }
+    shaped.passed = head.passed.clone();
     let identity = call_identity(head, &ids, context, &mut notes);
     reserve_call(&shaped, &identity, &mut redactor);
     let event = call_event(&identity, &shaped, &mut redactor, !hook);
@@ -772,6 +786,109 @@ pub(crate) fn finish_call(
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_call(data: &CallData, head: &CallHead, context: &Context, hook: bool) -> Built {
     finish_call(shape_call(data, context), head, context, hook)
+}
+
+/// What a server's list of its tools gives to record, as the wrapper saw it.
+#[derive(Debug, Clone)]
+pub(crate) struct Listing {
+    pub captured_at: String,
+    /// What the server calls itself.
+    pub server: Option<Value>,
+    pub what: Announced,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Announced {
+    /// An organization's app listed the tools: the ID is `identify`'s, checked.
+    Connection {
+        org_id: String,
+        client: Option<Value>,
+        protocol_version: Option<Value>,
+    },
+    /// Tools as `catalog::definition` read them: not shaped or redacted yet.
+    Tools {
+        tools: Value,
+        /// Each tool's digest, in the same order, for the event's ID.
+        digests: Vec<String>,
+    },
+}
+
+/// An organization that connected, or tools a server lists, from the wrapper.
+pub(crate) fn build_listing(listing: &Listing, context: &Context, hook: bool) -> Built {
+    let mut notes = Notes::default();
+    let mut redactor = Redactor::new(&context.patterns, &context.redact_keys);
+    let mut names = Map::new();
+    let server = listing.server.as_ref();
+    let day = listing.captured_at.get(..10).unwrap_or_default();
+    let (kind, name, event_id, org_id, tools) = match &listing.what {
+        Announced::Connection {
+            org_id,
+            client,
+            protocol_version,
+        } => {
+            named_fields(
+                server,
+                client.as_ref(),
+                protocol_version.as_ref(),
+                &mut names,
+                &mut notes,
+            );
+            let server = names.get("server").and_then(|server| server.get("name"));
+            let id = connection_id(org_id, server.and_then(Value::as_str), day);
+            (Kind::Connection, "connection", id, Some(org_id), None)
+        }
+        Announced::Tools { tools, digests } => {
+            named_fields(server, None, None, &mut names, &mut notes);
+            let keys = redactor.key_names();
+            let mut state = ShapeState::new(keys.as_ref());
+            let tools = shape_tools(Some(tools), &mut state, &mut notes);
+            let id = tools_id(names.get("server"), day, digests);
+            (Kind::Tools, "tools", id, None, Some(tools))
+        }
+    };
+    let mut identity = Map::new();
+    identity.insert("eventId".into(), event_id.into());
+    identity.insert("schemaVersion".into(), 2.into());
+    identity.insert("kind".into(), name.into());
+    identity.insert("capturedAt".into(), listing.captured_at.clone().into());
+    identity.insert("source".into(), "live".into());
+    identity.insert("sdk".into(), context.sdk.clone());
+    if let Some(org_id) = org_id {
+        identity.insert("orgId".into(), org_id.clone().into());
+    }
+    let event = listing_event(&identity, names, tools.as_deref(), &mut redactor, !hook);
+    let draft = Draft {
+        kind,
+        event,
+        redactor,
+        identity,
+        category: None,
+        agent_turn_id: None,
+        diagnostics: false,
+        notes,
+    };
+    pending(finish(draft, !hook, context), hook)
+}
+
+/// The event of a connection, or of a list of tools: its identity, then what it holds. The
+/// organization's ID is never redacted, so a placeholder in it is skipped like any other's.
+fn listing_event(
+    identity: &Map<String, Value>,
+    names: Map<String, Value>,
+    tools: Option<&[ShapedTool]>,
+    redactor: &mut Redactor,
+    all: bool,
+) -> Map<String, Value> {
+    for value in identity.values().chain(names.values()) {
+        redactor.reserve_json(value);
+    }
+    let mut event = identity.clone();
+    event.extend(names);
+    if let Some(tools) = tools {
+        reserve_tools(tools, redactor);
+        event.insert("tools".into(), finish_tools(tools, redactor, all));
+    }
+    event
 }
 
 /// An event waiting for its hook keeps only the redaction state of what it still holds.
@@ -879,6 +996,24 @@ pub(crate) fn after_hook(out: &Map<String, Value>, draft: Box<Draft>, context: &
                 restored,
             )
         }
+        Kind::Connection | Kind::Tools => {
+            let mut names = Map::new();
+            // Only a connection says which app listed the tools, and by which version of the
+            // protocol.
+            let connection = |key: &str| out.get(key).filter(|_| kind == Kind::Connection);
+            named_fields(
+                out.get("server"),
+                connection("client"),
+                connection("protocolVersion"),
+                &mut names,
+                &mut hook_notes,
+            );
+            let tools = (kind == Kind::Tools)
+                .then(|| shape_tools(out.get("tools"), &mut state, &mut hook_notes));
+            let tools = tools.as_deref();
+            let event = listing_event(&identity, names, tools, &mut redactor, true);
+            (event, identity)
+        }
     };
     for (path, reason) in &hook_notes.dropped {
         notes
@@ -926,17 +1061,16 @@ fn finish(mut draft: Draft, last: bool, context: &Context) -> Built {
             .event
             .insert("truncated".into(), draft.notes.truncated.clone().into());
     }
-    let order: &[&[&str]] = if draft.kind == Kind::ToolCall {
-        &CALL_ORDER
-    } else {
-        &TURN_ORDER
+    let Draft {
+        kind, event, notes, ..
+    } = &mut draft;
+    let most = context.max_event_bytes;
+    let fits = match kind {
+        Kind::Turn => fit(event, most, &TURN_ORDER, notes),
+        Kind::ToolCall => fit(event, most, &CALL_ORDER, notes),
+        Kind::Connection => fit(event, most, &[], notes),
+        Kind::Tools => fit_tools(event, most, notes),
     };
-    let fits = fit(
-        &mut draft.event,
-        context.max_event_bytes,
-        order,
-        &mut draft.notes,
-    );
     // A diagnostics event waiting for its hook is reduced after it, so its size doesn't count yet.
     if !fits && !draft.diagnostics {
         return Err(refused("too_large", &[]));
@@ -979,6 +1113,39 @@ fn fit(
         bytes = size(event);
     }
     bytes <= max_bytes
+}
+
+/// Leaves out the parameters' descriptions, then the parameters, until a list of tools fits.
+/// False if it never does.
+fn fit_tools(event: &mut Map<String, Value>, max_bytes: usize, notes: &mut Notes) -> bool {
+    type LeaveOut = fn(&mut Map<String, Value>);
+    let steps: [(&str, LeaveOut); 2] = [
+        ("tools.parameters.description", |tool| {
+            let parameters = tool.get_mut("parameters").and_then(Value::as_array_mut);
+            for parameter in parameters.into_iter().flatten() {
+                if let Some(parameter) = parameter.as_object_mut() {
+                    parameter.shift_remove("description");
+                }
+            }
+        }),
+        ("tools.parameters", |tool| {
+            tool.shift_remove("parameters");
+        }),
+    ];
+    for (path, leave_out) in steps {
+        if size(event) <= max_bytes {
+            return true;
+        }
+        let tools = event.get_mut("tools").and_then(Value::as_array_mut);
+        for tool in tools.into_iter().flatten() {
+            if let Some(tool) = tool.as_object_mut() {
+                leave_out(tool);
+            }
+        }
+        notes.truncate(path);
+        event.insert("truncated".into(), notes.truncated.clone().into());
+    }
+    size(event) <= max_bytes
 }
 
 /// What a limited-diagnostics event keeps: what every event needs, and the call's outline.
@@ -1155,6 +1322,21 @@ fn reshape_call(
         &mut shaped.fixed,
         notes,
     );
+    shaped.passed = Passed {
+        names: out
+            .get("inputNames")
+            .and_then(Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| is_parameter_name(name))
+                    .take(MAX_PARAMETERS)
+                    .map(str::to_owned)
+                    .collect()
+            }),
+        undeclared: out.get("undeclaredInputs").and_then(count).unwrap_or(0),
+    };
     shaped.task = task_value(out.get("task"), notes, "task");
     if let Some(intent) = given("intent") {
         shaped.intent = shape_field(state, notes, "intent", |state, notes| {
@@ -1367,16 +1549,7 @@ fn shape_block(block: &BlockIn, state: &mut ShapeState, sized: bool) -> Option<S
     // A size this SDK worked out before the hook: kept, as nothing else of the file is.
     let size_only = || {
         let bytes = block.bytes.filter(|_| sized)?;
-        // A safe integer that isn't negative, however the hook wrote it: `3.0` is 3.
-        let whole = bytes.as_u64().or_else(|| {
-            bytes
-                .as_f64()
-                .filter(|value| *value >= 0.0 && value.fract() == 0.0)
-                .map(|value| value as u64)
-        });
-        whole
-            .filter(|bytes| *bytes <= 9_007_199_254_740_991)
-            .map(Number::from)
+        count(bytes).map(Number::from)
     };
     let mut out = ShapedBlock {
         kind: kind.to_owned(),
@@ -1443,6 +1616,9 @@ fn reserve_call(shaped: &ShapedCall, identity: &Map<String, Value>, redactor: &m
     for value in shaped.fixed.values() {
         redactor.reserve_json(value);
     }
+    for name in shaped.passed.names.iter().flatten() {
+        redactor.reserve_text(name);
+    }
     if let Some((id, status)) = &shaped.task {
         redactor.reserve_text(id);
         redactor.reserve_text(status);
@@ -1504,6 +1680,16 @@ fn call_event(
     all: bool,
 ) -> Map<String, Value> {
     let mut event = identity.clone();
+    if let Some(names) = &shaped.passed.names {
+        let names: Vec<String> = names
+            .iter()
+            .map(|name| finish_name(name, redactor, all))
+            .collect();
+        event.insert("inputNames".into(), names.into());
+    }
+    if shaped.passed.undeclared > 0 {
+        event.insert("undeclaredInputs".into(), shaped.passed.undeclared.into());
+    }
     if let Some(input) = &shaped.input {
         event.insert(
             "input".into(),

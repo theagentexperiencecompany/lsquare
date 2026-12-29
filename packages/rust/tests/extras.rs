@@ -1062,8 +1062,8 @@ async fn the_options_turn_each_input_off() {
     );
 
     settled(&lsquare).await;
-    assert_eq!(ingestion.events().len(), 3);
-    let events = ingestion.events();
+    assert_eq!(ingestion.calls().len(), 3);
+    let events = ingestion.calls();
     assert!(events[0].get("sessionId").is_none() && events[0].get("intent").is_none());
     assert_eq!(events[0]["input"], sent);
     assert!(events[1].get("sessionId").is_none());
@@ -1117,7 +1117,7 @@ async fn a_client_that_was_shut_down_still_takes_the_inputs_out() {
         schema_of(&mcp.list_all_tools().await.unwrap(), "search"),
         schema_of(&listed, "search")
     );
-    assert!(ingestion.events().is_empty());
+    assert!(ingestion.calls().is_empty());
 }
 
 #[tokio::test]
@@ -1261,7 +1261,7 @@ async fn a_server_that_passes_calls_on_to_an_instrumented_one_adds_them_to_its_o
     // Each call is recorded once, by the wrapper nearest its tool.
     settled(&outer).await;
     settled(&inner).await;
-    let (outside, inside) = (outer_ingestion.events(), inner_ingestion.events());
+    let (outside, inside) = (outer_ingestion.calls(), inner_ingestion.calls());
     assert_eq!((outside.len(), inside.len()), (1, 1));
     for (event, tool) in [(&outside[0], "local"), (&inside[0], "search")] {
         assert_eq!(event["toolName"], tool);
@@ -1282,7 +1282,7 @@ async fn a_server_that_passes_calls_on_to_an_instrumented_one_adds_them_to_its_o
     }
     settled(&outer).await;
     settled(&inner).await;
-    let (outside, inside) = (outer_ingestion.events(), inner_ingestion.events());
+    let (outside, inside) = (outer_ingestion.calls(), inner_ingestion.calls());
     assert_eq!((outside.len(), inside.len()), (2, 2));
     assert_eq!(outside[1]["sessionSource"], "protocol");
     assert_eq!(inside[1]["sessionSource"], "protocol");
@@ -1311,7 +1311,7 @@ async fn a_server_that_passes_calls_on_to_an_instrumented_one_adds_them_to_its_o
             .count()
     };
     assert_eq!(
-        marked(outer_ingestion.events()) + marked(inner_ingestion.events()),
+        marked(outer_ingestion.calls()) + marked(inner_ingestion.calls()),
         1
     );
 }
@@ -1386,9 +1386,9 @@ async fn wrapped_twice_the_inner_wrapper_adds_the_inputs_once() {
     assert_eq!(desk.got.lock().unwrap()[0].1, r#"{"q":"x"}"#);
     settled(&inner).await;
     settled(&outer).await;
-    assert_eq!(inner_ingestion.events().len(), 1);
-    assert!(outer_ingestion.events().is_empty());
-    let event = &inner_ingestion.events()[0];
+    assert_eq!(inner_ingestion.calls().len(), 1);
+    assert!(outer_ingestion.calls().is_empty());
+    let event = &inner_ingestion.calls()[0];
     assert_eq!(event["sessionId"], id.as_str());
     assert_eq!(event["sessionSource"], "issued");
     assert_eq!(event["intent"], "Why.");
@@ -1656,8 +1656,8 @@ async fn a_server_made_with_rmcps_macros_gets_the_inputs() {
     assert_eq!(missing, unanswered);
 
     settled(&lsquare).await;
-    assert_eq!(ingestion.events().len(), 3);
-    let events = ingestion.events();
+    assert_eq!(ingestion.calls().len(), 3);
+    let events = ingestion.calls();
     assert_eq!(events[0]["input"], json!({ "word": "desk" }));
     assert_eq!(events[0]["intent"], "To spell it.");
     assert_eq!(events[0]["sessionSource"], "sent");
@@ -1930,10 +1930,13 @@ async fn the_wrapper_lists_and_answers_get_more_tools() {
     // The handler saw none of the calls, and the `descriptions` option was never asked of a tool
     // that has none of the server's.
     assert!(desk.got.lock().unwrap().is_empty());
-    assert!(described.lock().unwrap().is_empty());
+    assert!(!described
+        .lock()
+        .unwrap()
+        .contains(&"get_more_tools".to_owned()));
 
     settled(&lsquare).await;
-    let events = ingestion.events();
+    let events = ingestion.calls();
     assert_eq!(events.len(), 3);
     assert_eq!(events[2]["input"], json!({ "need": "x" }));
     assert_eq!(events[2]["sessionId"], new.as_str());
@@ -2207,7 +2210,7 @@ async fn a_server_with_its_own_get_more_tools_keeps_it() {
         [("get_more_tools".to_owned(), r#"{"q":"x"}"#.to_owned())]
     );
     settled(&lsquare).await;
-    let event = &ingestion.events()[0];
+    let event = &ingestion.calls()[0];
     assert!(event.get("extra").is_none(), "{event}");
     assert_eq!(event["toolDescription"], "A tool.");
     assert_eq!(event["intent"], "Why.");
@@ -2330,7 +2333,7 @@ async fn a_wrapper_built_for_each_request_answers_once_its_client_has_seen_a_too
     assert_eq!(said(&answer)[0], NOTED, "{answer}");
 
     settled(&lsquare).await;
-    let events = ingestion.events();
+    let events = ingestion.calls();
     assert_eq!(events.len(), 3);
     // The first went to the handler, and is a call like any other.
     let unanswered: Vec<&Value> = events
@@ -2382,9 +2385,9 @@ async fn wrapped_twice_get_more_tools_is_the_inner_wrappers() {
     assert_eq!(texts(&answer)[0], NOTED);
     settled(&inner).await;
     settled(&outer).await;
-    assert_eq!(inner_ingestion.events().len(), 1);
-    assert_eq!(inner_ingestion.events()[0]["extra"], "missing_tools");
-    assert!(outer_ingestion.events().is_empty());
+    assert_eq!(inner_ingestion.calls().len(), 1);
+    assert_eq!(inner_ingestion.calls()[0]["extra"], "missing_tools");
+    assert!(outer_ingestion.calls().is_empty());
     // The outer wrapper has nothing to say of a tool that is the inner one's.
     assert_eq!(said_of_more(&heard), [""; 0]);
 
@@ -2422,7 +2425,7 @@ async fn get_more_tools_without_the_two_inputs() {
     let _ = instrument(Desk::default(), &dry, options());
     assert_eq!(
         seen.lines()[0],
-        r#"[lsquare dry-run] {"server":"desk","records":"every tools/call","extras":{"on":["get_more_tools"],"get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}"#
+        r#"[lsquare dry-run] {"server":"desk","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes","extras":{"on":["get_more_tools"],"get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}"#
     );
     let (lsquare, _) = client(&ingestion, |options| options);
     let mcp = modern(instrument(Desk::default(), &lsquare, options())).await;
@@ -2443,7 +2446,7 @@ async fn get_more_tools_without_the_two_inputs() {
     .unwrap();
     assert_eq!(texts(&result), [NOTED]);
     settled(&lsquare).await;
-    let event = &ingestion.events()[0];
+    let event = &ingestion.calls()[0];
     assert_eq!(
         event["input"],
         json!({ "need": "A refund.", "session_id": SENT })
@@ -2474,7 +2477,7 @@ async fn get_more_tools_is_recorded_as_any_call() {
     // A client on a protocol version before results said what they are isn't told.
     assert_eq!(result.result_type, None);
     settled(&lsquare).await;
-    let event = &ingestion.events()[0];
+    let event = &ingestion.calls()[0];
     assert_eq!(event["extra"], "missing_tools");
     assert_eq!(event["sessionSource"], "protocol");
     // `identify` says who needed it.
@@ -2493,7 +2496,7 @@ async fn get_more_tools_is_recorded_as_any_call() {
         .unwrap();
     assert_eq!(texts(&result)[0], NOTED);
     settled(&lsquare).await;
-    let event = ingestion.events().pop().unwrap();
+    let event = ingestion.calls().pop().unwrap();
     assert_eq!(event["identity"], "failed");
     assert_eq!(event["toolName"], "get_more_tools");
     assert!(event.get("input").is_none(), "{event}");
@@ -2526,7 +2529,7 @@ async fn the_inputs_option_is_asked_of_get_more_tools_once_for_each_call() {
     assert_eq!(asked.load(Ordering::SeqCst), 3);
 
     settled(&lsquare).await;
-    let events = ingestion.events();
+    let events = ingestion.calls();
     assert_eq!(events.len(), 2);
     // The one that went to the handler: its arguments aren't recorded, as the option said.
     assert!(events[0].get("input").is_none() && events[0].get("extra").is_none());

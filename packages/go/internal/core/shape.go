@@ -23,6 +23,8 @@ const (
 	LimitDescription = 1_000
 	// LimitInstructions is for a server's instructions.
 	LimitInstructions = 2_000
+	// LimitParameter is for a tool's title and its parameters' descriptions, in a list of tools.
+	LimitParameter = 300
 
 	// MaxEntries is how many entries a list or an object keeps.
 	MaxEntries = 100

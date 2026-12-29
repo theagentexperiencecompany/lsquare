@@ -322,7 +322,7 @@ async def test_before_send_sees_them_and_can_change_them_or_take_them_out() -> N
     lsquare, events = client(before_send=before_send)
     app = high("orders", instructions="Ask jane@acme.io before you refund an order.")
     tool(app, search)
-    instrument(app, lsquare, extras=OFF)
+    instrument(app, lsquare, extras=OFF, discovery=False)
     async with connect(app) as connection:
         for query in ("kept", "changed", "removed"):
             await connection.call("search", {"query": query})

@@ -2,6 +2,7 @@ export { DEFAULT_ENDPOINT, LSquare, SDK_NAME, SDK_VERSION } from './client.js'
 export type {
   BeforeSend,
   CaptureInput,
+  ConnectionEvent,
   DroppedReason,
   ErrorCategory,
   ErrorCode,
@@ -15,6 +16,9 @@ export type {
   SdkInfo,
   ToolCall,
   ToolCallEvent,
+  ToolDefinition,
+  ToolParameter,
+  ToolsEvent,
   TurnEvent,
   TurnFields,
   Usage,

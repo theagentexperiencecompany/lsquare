@@ -59,7 +59,7 @@ lsquare.capture({ question, answer, toolCalls, usage: { inputTokens, outputToken
 
 ```ts
 instrument(server, lsquare, {
-  identify: async ({ toolName, args, context, signal }) => ({ orgId, userId, conversationId, metadata }),
+  identify: async ({ request, toolName, args, context, signal }) => ({ orgId, userId, conversationId, metadata }),
 })
 ```
 
@@ -83,6 +83,51 @@ matched with other records), and they can't be deleted by person. Each failure i
 `shutdown()` drops (one made after it, one in flight then whose `identify` fails afterwards, or one
 your own code shuts the client down from as its event is built) is reported only as the client's
 one `shutdown`, since it isn't sent, nor is that event's build failing then reported.
+
+It is also asked who a `tools/list` is for, to record the organization that connected
+([below](#tool-lists)): `request` is then `'tools/list'`, and `'tools/call'` for a call.
+
+### Tool lists
+
+From each `tools/list`, the wrapper records what your own handler answered, before the extras are
+added to it, as events apart from the calls'. `discovery: false` turns all of this off.
+
+**Who connected.** On the first page of a list, `identify` runs in the background once the page is
+ready, with `request: 'tools/list'`, `toolName: ''`, `args: {}` and the same `context` as a call's.
+If it gives an `orgId`, a `connection` event is sent with it, the calling app, the server and the
+protocol version, once per organization and server a day (UTC) from each process; LSquare counts the
+ones other processes send once. The rest of what it gives isn't sent.
+
+An `identify` that finds the organization in the request (its auth info, a header) needs no change.
+One that needs the tool's arguments can't tell: whether it throws, gives no `orgId` or takes more
+than a second, no event is sent, `onError` isn't called, the list and later calls go on as ever, and
+the client logs one warning. Lists take at most half of `maxConcurrentHooks`, so they never keep a
+call from being identified. To skip them yourself: `if (request === 'tools/list') return null`.
+
+**The tools.** Each tool on the page that this process hasn't sent that day goes in a `tools` event:
+`name`, `title`, `description`, `annotations` (MCP's four hints) and `parameters`, each with its
+`name`, `type`, `items`, `required`, `description`, `format` and `enumCount`, how many values it
+allows. A tool that changed is sent again. Parameters are the schema's top-level ones, at most 100 a
+tool; one whose schema is a union or a reference has none, and one that takes nothing an empty list.
+Descriptions are cut at 1,000 characters, titles and parameters' descriptions at 300, and all are
+redacted like any text, as are parameters' names. Defaults, examples, constants and the values an
+enum allows are never read into the event. Where `descriptions` is off for a tool, so are its title
+and its parameters' descriptions. A process sends at most 2,000 tools a day, so a server that writes
+its tools anew for each user doesn't fill your quota.
+
+**What a call passed.** `inputNames` has the names of the arguments that the tool declares, in the
+order sent, and `undeclaredInputs` counts the others, whose names aren't sent, since an agent made
+them up. They come from the tool's registration on a high-level server, and from what this process
+last listed on a low-level one: a call before any list has neither. Nor do `get_more_tools` or a
+limited-diagnostics event.
+
+An app may list the tools at other times than when it connects, and `identify` is asked then too.
+What a list records is handed to `waitUntil`, and with `flushBeforeReply` the list's reply waits for
+it, as a call's does. `flush()` and `shutdown()` wait for a list `identify` is still running for, but
+one that ends with nothing to send isn't counted or reported.
+
+`beforeSend` gets both kinds of event, and can change a `tools` event's `tools`, either's `server`,
+and a connection's `client` and `protocolVersion`, or drop them by returning `null`.
 
 ### Tool descriptions
 
@@ -110,8 +155,8 @@ Where the description comes from depends on the server:
   descriptions to different users records the one it listed last, and keeps at most 10,000 tools'.
 
 A tool without a description has none. Neither do the wrapper's own `get_more_tools`, nor a
-limited-diagnostics event. With `descriptions: false` and the extras off, a low-level server's
-`tools/list` handler is left as it is.
+limited-diagnostics event. With `descriptions: false`, `discovery: false` and the extras off, a
+low-level server's `tools/list` handler is left as it is.
 
 ### Server instructions
 

@@ -252,6 +252,37 @@ function zod3(schema: unknown, def: unknown, refined: boolean, depth: number): O
   return now
 }
 
+/**
+ * The names of the parameters a registered tool declares, for its calls' events; undefined where
+ * its schema doesn't say. Only to name what a call passed, so unlike ownership() it takes any zod
+ * object, refined or transformed, whatever it does with keys it doesn't declare.
+ */
+export function parameterNames(schema: unknown): ReadonlySet<string> | undefined {
+  try {
+    if (!schema) return new Set()
+    let current: unknown = schema
+    for (let depth = 0; depth < CHAIN; depth++) {
+      const zod = get(current, '_zod')
+      const def = zod !== undefined ? get(zod, 'def') : get(current, '_def')
+      const type = get(def, zod !== undefined ? 'type' : 'typeName')
+      if (type === 'object' || type === 'ZodObject') {
+        const shape = get(def, 'shape')
+        const made: unknown = zod === undefined && typeof shape === 'function' ? Reflect.apply(shape, undefined, []) : shape
+        silence(made)
+        const keys = declared(made)
+        return keys.readable ? keys.declared : undefined
+      }
+      // What a transform or a refinement is made on: the schema the arguments go through first.
+      if (type === 'pipe') current = get(def, 'in')
+      else if (type === 'ZodEffects') current = get(def, 'schema')
+      else return undefined
+    }
+  } catch {
+    // Unknown, below.
+  }
+  return undefined
+}
+
 /** The keys a shape declares: its own enumerable ones, as zod lists them. A Proxy's aren't read (see get()). */
 function declared(shape: unknown): Ownership {
   if (typeof shape !== 'object' || shape === null || isProxy(shape)) return { readable: false, why: 'its shape could not be read' }

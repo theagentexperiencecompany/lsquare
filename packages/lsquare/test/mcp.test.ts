@@ -1030,6 +1030,7 @@ describe('instrument()', () => {
       server: 'orders',
       level: 'high',
       records: 'every tools/call',
+      discovery: 'the tools listed, the names of the parameters a call passes',
       extras: {
         session_id: '1 of the 1 tools registered so far',
         intent: '1 of the 1 tools registered so far',

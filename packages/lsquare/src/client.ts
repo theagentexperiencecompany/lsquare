@@ -1,6 +1,6 @@
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
 import { types } from 'node:util'
-import { afterHook, buildCall, buildTurn, type Built, byteSize, type CallRecord, capturedIds, type Context, type Draft, readAgent, retainedBytes } from './event.js'
+import { afterHook, buildCall, buildConnection, buildTools, buildTurn, type Built, byteSize, type CallRecord, capturedIds, type ConnectionRecord, type Context, type Draft, readAgent, retainedBytes, type ToolsRecord } from './event.js'
 import { adopted, blank, definedBelowObjectPrototype, follow, hasOwn, isPlainObject, put, readFields, readSettings, silence } from './json.js'
 import { idValue, SDK_FIELDS, turnIdValue, turnKey, valid } from './normalize.js'
 import { looksLikeContact, readKeys, resolvePatterns } from './redact.js'
@@ -83,9 +83,11 @@ export interface Internal {
   settled(eventId: string | undefined, timeoutMs: number, turns?: Iterable<object>): Promise<void>
   /**
    * A call whose event is still being built: flush() and shutdown() wait for it and count it. Called
-   * in the call's request: a flush reports it there while it is unbuilt. Never rejects.
+   * in the call's request: a flush reports it there while it is unbuilt. Never rejects. With
+   * `listing`, a tool list whose events may still come (see announce()): waited for too, but most
+   * give none, so only those queued are counted.
    */
-  track(callId: string, finishing: Promise<void>): void
+  track(callId: string, finishing: Promise<void>, listing?: boolean): void
   /**
    * Settles once the reports and log lines raised so far have reached their handlers: at once when
    * none is still to come; on Node, once it has run them itself, or at once from a callback; on
@@ -115,6 +117,30 @@ export interface Internal {
    * `record()` then takes no diagnostic.
    */
   closed?(): boolean
+  /**
+   * Queues what a tool list says: an organization that connected, or the tools listed. `listing` is
+   * what it is tracked as. Returns the event, for settled(), or undefined when it isn't queued.
+   * Optional, as `discovery` is: a client from another copy of lsquare may have neither, and then
+   * lists are left alone.
+   */
+  announce?(event: { kind: 'connection'; record: ConnectionRecord } | { kind: 'tools'; record: ToolsRecord }, listing: string): object | undefined
+  discovery?: Discovery
+}
+
+/**
+ * What a client's servers have listed, and to whom: kept here since a stateless server's instances
+ * each last one request. Each process has its own, so the events say the same thing with the same
+ * ID, and LSquare counts them once.
+ */
+export interface Discovery {
+  /** The day (UTC, `YYYY-MM-DD`) that `connections` and `tools` are of: both start again with the next. */
+  day: string
+  /** The organizations whose connection was queued today, each with its server. */
+  connections: Set<string>
+  /** The digests of the tools queued today. */
+  tools: Set<string>
+  /** The parameters each listed tool declares, by its server and name. */
+  parameters: Map<string, readonly string[]>
 }
 
 /** What capture() reads of its input inside a call, once each. */
@@ -494,7 +520,7 @@ interface Entry {
   /** The client's Clock at capture, which never goes back: for its hook's deadline. */
   createdAt: number
   eventId: string
-  kind: 'turn' | 'tool_call'
+  kind: LSquareEvent['kind']
   /** Released (undefined) once the entry is finished, so nothing still holding the entry holds content. */
   event: LSquareEvent | undefined
   /** Until `beforeSend` returns: what finishing the event needs. Released like `event`. */
@@ -550,10 +576,12 @@ interface Scope {
   refused: WeakSet<Entry>
 }
 
-/** A call that has replied, whose event the wrapper is still building. */
+/** A call that has replied, whose event the wrapper is still building, or a tool list whose events may still come. */
 interface FinishingCall {
-  /** Its event's ID, which a flush reports it by while it is unbuilt. */
+  /** Its event's ID, which a flush reports it by while it is unbuilt. A tool list's is only its own. */
   callId: string
+  /** A tool list's: it may give no event, so one that hasn't isn't counted or reported. */
+  listing: boolean
   /** Callback depth when it was tracked: a report about it while it is unbuilt is one deeper. */
   depth: number
   /**
@@ -564,8 +592,8 @@ interface FinishingCall {
   context: AsyncResource
   done: Promise<void>
   finished: boolean
-  /** Its event, once queued: kept here so a flush counts it even after it leaves the queue. */
-  entry: Entry | undefined
+  /** Its events, once queued, a call's only one: kept here so a flush counts them even after they leave the queue. */
+  entries: Entry[]
 }
 
 /**
@@ -837,8 +865,8 @@ export class LSquare {
           }
         })
       },
-      track: (callId, finishing) => {
-        const call: FinishingCall = { callId, depth: currentDepth(), context: new AsyncResource('LSquareCall'), done: finishing, finished: false, entry: undefined }
+      track: (callId, finishing, listing = false) => {
+        const call: FinishingCall = { callId, listing, depth: currentDepth(), context: new AsyncResource('LSquareCall'), done: finishing, finished: false, entries: [] }
         this.#finishingCalls.set(callId, call)
         void finishing
           .finally(() => {
@@ -871,6 +899,17 @@ export class LSquare {
       },
       turnKey,
       closed: () => this.#closed,
+      announce: ({ kind, record }, listing) => {
+        try {
+          const entry = this.enqueue(kind, record)
+          if (entry) this.#finishingCalls.get(listing)?.entries.push(entry)
+          return entry
+        } catch {
+          this.report({ code: 'internal_error', message: 'Recording a tool list failed unexpectedly; its event was dropped.' })
+          return undefined
+        }
+      },
+      discovery: { day: '', connections: new Set(), tools: new Set(), parameters: new Map() },
     }
     return this.#internal
   }
@@ -1024,8 +1063,10 @@ export class LSquare {
     const unbuilt: FinishingCall[] = []
     let dropped = 0
     for (const call of calls) {
-      if (call.entry) {
-        if (!seen.has(call.entry)) targets.push(call.entry)
+      if (call.entries.length > 0) {
+        for (const entry of call.entries) if (!seen.has(entry)) targets.push(entry)
+      } else if (call.listing) {
+        // Nothing to say, or nothing yet: neither dropped nor pending.
       } else if (call.finished) {
         dropped++
       } else {
@@ -1040,7 +1081,7 @@ export class LSquare {
    * identify_failed) is reported once, before what else is reported about the event, unless the
    * event is refused for shutdown(), which is reported instead (parity-25).
    */
-  private enqueue(kind: 'turn' | 'tool_call', input: unknown, diagnostic?: LSquareError): Entry | undefined {
+  private enqueue(kind: LSquareEvent['kind'], input: unknown, diagnostic?: LSquareError): Entry | undefined {
     if (this.#mode === 'disabled') return
     // Captured from code nested past the limit (e.g. a beforeSend capturing from a hook): refused,
     // so no capture chain can grow without bound.
@@ -1070,10 +1111,10 @@ export class LSquare {
     const hook = this.#beforeSend !== undefined
     let built: Built
     try {
-      built =
-        kind === 'turn'
-          ? buildTurn(input, new Date().toISOString(), this.#context, hook)
-          : buildCall(input as CallRecord, this.#context, hook)
+      if (kind === 'turn') built = buildTurn(input, new Date().toISOString(), this.#context, hook)
+      else if (kind === 'tool_call') built = buildCall(input as CallRecord, this.#context, hook)
+      else if (kind === 'connection') built = buildConnection(input as ConnectionRecord, this.#context, hook)
+      else built = buildTools(input as ToolsRecord, this.#context, hook)
     } catch {
       // Building ran the app's code (getters): one that shut the client down has the event refused
       // for that, reported once as shutdown, as one that was built is: neither its failure nor what
@@ -1165,7 +1206,7 @@ export class LSquare {
     this.#liveBytes += bytes
     if (kind === 'tool_call') {
       const call = this.#finishingCalls.get(entry.eventId)
-      if (call) call.entry = entry
+      if (call) call.entries.push(entry)
     }
     if (check && this.#holdback) {
       this.#holdback.check = entry
@@ -2317,6 +2358,13 @@ function resetTime(resetsAt: string | undefined): number {
   return next.getTime()
 }
 
+/** Where the event IDs that don't come from a turn do. */
+const ID_SOURCES: Partial<Record<LSquareEvent['kind'], string>> = blank({
+  tool_call: 'the call',
+  connection: 'from the organization, the server and the day, hashed',
+  tools: 'from the tools, the server and the day, hashed',
+})
+
 /** One line per event: shape only, never content. */
 function dryRunSummary(entry: Entry): string {
   // Called while the entry is live, before it is finished and released.
@@ -2325,11 +2373,12 @@ function dryRunSummary(entry: Entry): string {
   const summary: Record<string, unknown> = blank({
     kind: event.kind,
     // Where the ID came from, never the ID: it is derived from the conversation and turn IDs.
-    eventId: event.kind === 'tool_call' ? 'the call' : event.eventId.startsWith('k/') ? 'from turnId, hashed' : 'random: no turnId',
+    eventId: ID_SOURCES[event.kind] ?? (event.eventId.startsWith('k/') ? 'from turnId, hashed' : 'random: no turnId'),
     fields: Object.keys(event).filter((key) => !SDK_FIELDS.has(key)).sort(),
     bytes: entry.bytes,
   })
   if (event.kind === 'turn' && event.toolCalls) summary.toolCalls = event.toolCalls.length
+  if (event.kind === 'tools') summary.tools = event.tools.length
   if (event.kind === 'tool_call' && event.agent?.toolCalls) summary.toolCalls = event.agent.toolCalls.length
   if (event.truncated) summary.truncated = event.truncated
   if (event.dropped) summary.dropped = event.dropped

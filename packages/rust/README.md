@@ -74,8 +74,8 @@ folder.
    and one for the call's event: its fields and size, never its content or IDs.
 
    ```
-   [lsquare dry-run] {"server":"weather","records":"every tools/call","extras":{"on":["session_id","intent","get_more_tools"],"for":"tools the handler's get_tool gives a definition for, whose input schema is an object of named properties without an input of that name","get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":646}
+   [lsquare dry-run] {"server":"weather","records":"every tools/call","discovery":"the tools listed, the names of the parameters a call passes","extras":{"on":["session_id","intent","get_more_tools"],"for":"tools the handler's get_tool gives a definition for, whose input schema is an object of named properties without an input of that name","get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","inputNames","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":668}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -119,12 +119,12 @@ cargo update -p rmcp-macros --precise 3.12.1
 
 `instrument(handler, &client, options)` takes any `rmcp::ServerHandler` and returns one, so it goes
 wherever the handler went: `.serve(transport)`, or the factory of a `StreamableHttpService`. It
-records `call_tool`, reads the descriptions `list_tools` gives, adds [the extras](#the-extras) to
-both, and passes every other method on to your handler unchanged. A handler instrumented twice,
-one wrapper inside the other, is recorded once, by the inner one and with its options, which
-decide the extras too, also after that one's client was shut down (where the outer one passes
-the call on from a task of its own, each records it); another tool your handler calls on its
-way is an event of its own. Each `tools/call` becomes one `tool_call` event:
+records `call_tool` and [what `list_tools` gives](#who-connects-and-what-theyre-offered), adds [the
+extras](#the-extras) to both, and passes every other method on to your handler unchanged. A handler
+instrumented twice, one wrapper inside the other, is recorded once, by the inner one and with its
+options, which decide the extras too, also after that one's client was shut down (where the outer
+one passes the call on from a task of its own, each records it); another tool your handler calls on
+its way is an event of its own. Each `tools/call` becomes one `tool_call` event:
 
 | Field | What it holds |
 | --- | --- |
@@ -132,6 +132,7 @@ way is an event of its own. Each `tools/call` becomes one `tool_call` event:
 | `toolDescription` | The tool's description as agents were listed it: the registered tool's (`get_tool`, which `#[tool_handler]` writes for you), or else the one this instance last listed. Cut at 1,000 characters |
 | `serverInstructions` | The instructions your server gives clients (`get_info().instructions`), on every call whichever the tool. Read when `instrument()` is called, not on each call: your `get_info` never runs on a call's path. Cut at 2,000 characters |
 | `input` | The arguments. Strings are cut at 16,000 characters |
+| `inputNames`, `undeclaredInputs` | The names of the parameters the call passed, of those its tool declares, and how many others it made up: [below](#who-connects-and-what-theyre-offered) |
 | `result` | MCP's result as your handler returned it: text cut at 4,000 characters, images, audio and blobs as their size in bytes |
 | `error` | For a failed call, its `category`: `protocol` (the handler returned an `ErrorData`; its `code` is kept), `tool_error` (an `isError` result), `timeout` (the request was cancelled), `thrown` (the handler panicked). Its message is kept only when both inputs and results are recorded for the tool, since it can quote either, unless the [`errors` option](#instrument-options) says otherwise |
 | `client`, `protocolVersion`, `server` | The calling app as it named itself, the protocol version, and your server's name and version. A client that gave no name has none: `rmcp` fills in its own name for a request that came without one, which is left out |
@@ -156,12 +157,13 @@ let options = InstrumentOptions::new()
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `identify` | none | Who the call is for. It starts once the tool has, never before it, and is waited for at most a second after the tool returns. If it fails (any error converts with `?`), takes longer, panics or returns an invalid ID, the call is sent as limited diagnostics (its tool, status, duration and error category, nothing that could name anyone) and `on_error` is told (`identify_failed`); a [`capture()` inside the tool](#inside-a-tool) that says whose call it is keeps it whole. It gets its own copy of the arguments, as your handler gets them (without the extras' inputs). Without `identify`, arguments and results are read where they are, with one exception: with `errors` on and inputs off for a tool, the strings and numbers in its arguments are copied, to look for them in a failure's text |
+| `identify` | none | Who the call is for. It starts once the tool has, never before it, and is waited for at most a second after the tool returns. If it fails (any error converts with `?`), takes longer, panics or returns an invalid ID, the call is sent as limited diagnostics (its tool, status, duration and error category, nothing that could name anyone) and `on_error` is told (`identify_failed`); a [`capture()` inside the tool](#inside-a-tool) that says whose call it is keeps it whole. It gets its own copy of the arguments, as your handler gets them (without the extras' inputs). Without `identify`, arguments and results are read where they are, with one exception: with `errors` on and inputs off for a tool, the strings and numbers in its arguments are copied, to look for them in a failure's text. It is also asked as an app lists your tools, with no tool name and no arguments: [below](#who-connects-and-what-theyre-offered) |
 | `inputs`, `inputs_for` | everywhere | Record arguments: everywhere, nowhere, or for the tools a function returns true for |
 | `results`, `results_for` | everywhere | Record results, the same way |
 | `errors`, `errors_for` | where inputs and results both are | Record a failed call's message, the same way, whatever `inputs` and `results` say: [below](#why-a-call-failed-with-inputs-or-results-off) |
 | `descriptions`, `descriptions_for` | everywhere | Record each call's tool description, the same way |
 | `instructions` | on | Record the server's instructions on each call. `instructions(false)` turns it off |
+| `discovery` | on | Record who connects, what tools your server lists, and the names of the parameters each call passes: [below](#who-connects-and-what-theyre-offered). `discovery(false)` turns it off |
 | `extras`, `sessions`, `intent`, `missing_tools` | on | [The extras](#the-extras): `extras(false)` turns all three off, `sessions(false)`, `intent(false)` or `missing_tools(false)` one of them |
 | `flush_before_reply` | off | Each reply waits for its call's event to be sent, up to the client's `flush_timeout`: for [hosts that stop after the reply](#hosts-that-stop-after-the-reply) |
 | `wait_until` | none | Each call's sending is handed to the host instead, which keeps the request alive for it; the reply doesn't wait |
@@ -189,6 +191,76 @@ Such a call has no message when its arguments are too many to look for: more tha
 100,000 characters. Where inputs are recorded, the message is whole. An `isError` result, which
 holds it too, is recorded only with inputs and results both on. `errors(false)` never records
 either. The exact rule is in [`REDACTION.md`](../contract/REDACTION.md#a-failed-calls-text).
+
+### Who connects, and what they're offered
+
+An app asks a server for its tools when it connects, before any call. From that list the wrapper
+records two events of their own, and adds the names of its parameters to each call's:
+
+- **`connection`:** the organization `identify` gives, the calling app, the server and the protocol
+  version, once a day (UTC) for each organization and server. So you can tell an organization that
+  connected and never called a tool from one that never connected. It never has the user's ID, nor
+  the conversation ID or metadata `identify` gives.
+- **`tools`:** each tool as your handler lists it, before the extras are added: its name, title,
+  description, parameters (name, type, items, whether it is required, description, format, how many
+  values it allows) and MCP's four hints, once a day and again when it changes. It says nothing of
+  who asked.
+- **On each `tool_call`:** `inputNames`, which of its tool's parameters the call passed, in the
+  order sent, and `undeclaredInputs`, how many others the agent made up, whose names aren't sent.
+  With `inputs(false)` too: they are names from your own schema.
+
+Never a value: not an argument, nor a default, an example, a constant or an allowed value from a
+schema. The list goes back as it did before, without waiting.
+
+`discovery(false)` turns all of it off: `identify` isn't asked about lists, and events are what they
+were. Do that if your tools' names or parameters are private, or hold something of a customer's.
+`descriptions(false)` leaves out their texts alone: descriptions, titles, and the parameters'
+descriptions.
+
+**What `identify` gets for a list.** On the first page of a list, `identify` runs in the background,
+once the page is ready, with `input.request()` as `"tools/list"` (`"tools/call"` for a call), an
+empty `tool_name()`, an empty map as `arguments()`, and the same `context()` as a call's. An
+`identify` that finds the organization there (the HTTP request's headers, say) needs no change:
+
+```rust
+let options = InstrumentOptions::new().identify(|input| async move {
+    let account = lookup(input.context()).await?;
+    // A list only needs the organization.
+    if input.request() == "tools/list" {
+        return Ok(Identity::new().org_id(account.org));
+    }
+    Ok(Identity::new().org_id(account.org).user_id(account.user))
+});
+```
+
+One that needs the tool's arguments can't tell. Whether it fails, panics, gives no `org_id` or takes
+more than a second, no event is sent, `on_error` isn't called, the list and later calls go on as
+ever, and the client logs one warning. Lists take at most half of `max_concurrent_hooks`, so they
+never keep a call from being identified, and what `identify` gives for one changes nothing in how
+calls are recorded.
+
+**The details:**
+
+- Parameters are the schema's top-level ones, at most 100 a tool, in the order the schema has them.
+  A tool whose schema is a union or a reference has none, and one that takes nothing an empty list.
+  Descriptions are cut at 1,000 characters, titles and parameters' descriptions at 300, and all are
+  redacted like any text, as are parameters' names.
+- `inputNames` comes from your handler's `get_tool`, or, where that gives no definition, from what
+  this process last listed: a call before any list then has neither field. Nor have calls of
+  `get_more_tools`, and those sent as limited diagnostics.
+- What was sent is remembered on the client, so a server built for each request sends nothing twice.
+  Each process has its own memory; what another one sends of the same organization, or the same
+  tools, has the same ID that day, and LSquare counts it once.
+- A long list takes several events, and a process sends at most 2,000 tools a day, so a server that
+  writes its tools anew for each user doesn't fill your quota.
+- Two servers on one client are told apart by the name they give themselves.
+- `before_send` gets both kinds, and can change a `tools` event's `tools`, either's `server` and a
+  connection's `client` and `protocolVersion`, or drop them.
+- Of two wrappers one inside the other, the inner one records the tools it lists, with its options,
+  and the outer one those the handler between them adds.
+
+**Upgrading:** from 0.2.0-beta.8, this is on by default, and an `identify` written before it is
+called for lists too, with an empty tool name and no arguments.
 
 ### The extras
 
@@ -310,14 +382,16 @@ let server = instrument(Weather, &lsquare, InstrumentOptions::new().flush_before
   `identify` that blocks on a runtime of one thread, holds the reply as it holds everything else.
   Of two wrappers one inside the other, the inner one's option decides and the outer one's reply
   is what waits, so a handler between the two has the tool's answer as soon as the tool gave it.
-- **`wait_until(...)`:** for a host that keeps a request alive for work it is handed, as
-  Vercel's `wait_until` does. Your function is called once per call, as the tool returns, with a
-  future that settles once the call's event and its turns were sent or dropped, 30 seconds
-  later at most, and `on_error` was told of what failed, for which it has up to a second more;
-  hand that future to the host. The reply doesn't wait. The event is built and sent on the
-  runtime your server runs on, which must keep running while the host waits: the future only
-  watches. The options are those of one `instrument()` call, so where a server is made for each
-  request, give each one that request's own `wait_until`:
+  The reply to a `tools/list` waits in the same way for what it gives to record, on the wrapper
+  that records it.
+- **`wait_until(...)`:** for a host that keeps a request alive for work it is handed, as Vercel's
+  `wait_until` does. Your function is called once per call, as the tool returns, and once per
+  `tools/list` that gives something to record, with a future that settles once the call's event and
+  its turns were sent or dropped, 30 seconds later at most, and `on_error` was told of what failed,
+  for which it has up to a second more; hand that future to the host. The reply doesn't wait. The
+  event is built and sent on the runtime your server runs on, which must keep running while the host
+  waits: the future only watches. The options are those of one `instrument()` call, so where a
+  server is made for each request, give each one that request's own `wait_until`:
 
   ```rust
   let options = InstrumentOptions::new().wait_until(move |sending| state.wait_until(sending));
@@ -442,7 +516,11 @@ numbers, card numbers, known formats of API keys and tokens, credentials in URLs
 IP addresses are replaced by placeholders such as `[EMAIL_1]`, numbered per event; a value under a
 key named like a secret (`password`, `apiKey`, `Authorization`, and your own `redact_keys`) is
 replaced whole, also in JSON held in a string. `before_send` runs before the patterns and can
-redact more or drop an event; what it returns is shortened and redacted again.
+redact more or drop an event; what it returns is shortened and redacted again. `event.kind()` tells
+a `tool_call`, a `turn`, a `connection` and a `tools` apart.
+
+The tools your server lists are sent too, even ones no agent calls
+([what of them](#who-connects-and-what-theyre-offered)); `discovery(false)` turns that off.
 
 What a call holds (its arguments, its result, its error) is shortened and redacted into the same
 bytes the TypeScript SDK writes for it: a test compares the two SDKs on generated inputs. Two
@@ -479,7 +557,7 @@ written as JavaScript writes them; one too large for a double is then sent as `n
 | `flush_timeout` | 2 s | How long `flush()` waits. `shutdown()` waits 5 s, or this when longer. Both give `on_error` up to a second more for what they report themselves. Also how long a reply waits for its call's event, with [`flush_before_reply`](#hosts-that-stop-after-the-reply) or a `flush()` inside the tool |
 | `before_send` | none | Gets every event before the patterns run; returns it, changed or not, or `None` to drop it. Runs on a thread of its own, never on the tool's path nor on your runtime |
 | `before_send_timeout` | the flush timeout | An event whose hook returns later is dropped (`hook_timeout`) |
-| `max_concurrent_hooks` | 16 | `before_send` hooks, and `identify` hooks, running at once |
+| `max_concurrent_hooks` | 16 | `before_send` hooks, and `identify` hooks, running at once. `identify` runs for a `tools/list` only while fewer than half of its hooks do |
 | `max_concurrent_requests` | 4 | Requests to LSquare in flight; other events wait, and go in batches of up to 100 |
 | `redact`, `redact_pattern` | all on | `redact(false)` turns built-in redaction off; `redact_pattern(Pattern::Ip, false)` one pattern |
 | `redact_keys` | none | More key names whose values are replaced whole, matched by their end as `password` is |
