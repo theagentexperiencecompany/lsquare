@@ -487,3 +487,43 @@ describe("a call's server instructions", () => {
     expect(kept).toEqual(smaller.draft.event)
   })
 })
+
+// The same in each SDK's tests.
+describe("a request's User-Agent", () => {
+  it('is kept as given, beside the calling app and never in its place', () => {
+    expect(call({ userAgent: 'acme-agent/2.1.0 (cli)' }).event).toMatchObject({ userAgent: 'acme-agent/2.1.0 (cli)' })
+    expect(call({ userAgent: 'acme-agent/2.1.0' }).event).not.toHaveProperty('client')
+    expect(call({ client: { name: 'acme-agent', version: '2.1.0' }, userAgent: 'node' }).event).toMatchObject({ client: { name: 'acme-agent', version: '2.1.0' }, userAgent: 'node' })
+  })
+
+  it('is redacted as any text, and shares the placeholders of what comes before it', () => {
+    const event = call({ serverInstructions: 'Questions go to help@acme.io.', userAgent: 'acme-bot/1.0 (help@acme.io; ops@acme.io)' }).event
+    expect(event).toMatchObject({ serverInstructions: 'Questions go to [EMAIL_1].', userAgent: 'acme-bot/1.0 ([EMAIL_1]; [EMAIL_2])', redactions: { email: 3 } })
+  })
+
+  it('is cut at 200 characters, before the hook sees it, and stays as it is when the hook returns it so', () => {
+    const cut = `${prose(200)}…[+100 chars]`
+    expect(call({ userAgent: prose(300) }).event).toMatchObject({ userAgent: cut, truncated: ['userAgent'] })
+    const pending = call({ userAgent: prose(300) }, true)
+    expect(pending.event).toMatchObject({ userAgent: cut })
+    const finished = afterHook({ ...pending.event }, pending, context)
+    if (!finished.ok) throw new Error(finished.code)
+    expect(finished.draft.event).toMatchObject({ userAgent: cut, truncated: ['userAgent'] })
+  })
+
+  it("is left out when it isn't a string", () => {
+    const event = call({ userAgent: 42 }).event
+    expect(event).toMatchObject({ dropped: { userAgent: 'wrong_type' } })
+    expect(event).not.toHaveProperty('userAgent')
+  })
+
+  it("is read after everything else: a result that uses the scan budget up leaves it cut", () => {
+    const result = { value: { content: [{ type: 'text', text: prose(1_200_000) }] } }
+    expect(call({ result, userAgent: 'acme-agent/2.1.0' }).event).toMatchObject({ userAgent: '…[cut]', truncated: ['result', 'userAgent'] })
+  })
+
+  it('stays out of limited diagnostics, and passes the ingestion as it is', () => {
+    expect(call({ diagnostics: true, userAgent: 'acme-agent/2.1.0' }).event).not.toHaveProperty('userAgent')
+    expect(ingestion(call({ userAgent: 'acme-agent/2.1.0' }).event)).toBe('valid')
+  })
+})

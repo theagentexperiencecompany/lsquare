@@ -29,8 +29,6 @@ the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Ru
 - **It never fills `client`.** It can be the name of an HTTP library, or, from an MCP client that
   runs in a browser, that browser and its system. `beforeSend` can change it or
   [take it out](packages/lsquare/REFERENCE.md#the-calling-app).
-- `@lsquare/contract` 0.1.14 has the cases every SDK passes, in `cases/calls.json`. An ingestion on
-  an earlier one stores the field as it is.
 
 ## `lsquare` 0.2.0-beta.8 on crates.io
 
