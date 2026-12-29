@@ -239,6 +239,17 @@ const isSource = (value: unknown): value is 'live' | 'backfill' => value === 'li
 const isStatus = oneOf('completed', 'error')
 const isNamed = (value: unknown) => isObject(value) && isNonEmpty(value.name) && optional(value, 'version', isString)
 const isClient = (value: unknown) => isNonEmpty(value) || isNamed(value)
+const NAMED_FIELDS: Record<string, Check> = { name: isNonEmpty, version: isString }
+const isStrictNamed = (value: unknown) => isExactly(value, NAMED_FIELDS) && has(value, 'name')
+const isStrictClient = (value: unknown) => isNonEmpty(value) || isStrictNamed(value)
+const SDK_FIELDS: Record<string, Check> = {
+  name: isString,
+  version: isString,
+  language: (value) => isString(value) && hasOwn(SDK_LANGUAGES, value),
+  runtime: isString,
+}
+const isStrictSdk = (value: unknown) =>
+  isExactly(value, SDK_FIELDS) && has(value, 'name') && has(value, 'version') && has(value, 'language')
 const isMetadata = (value: unknown) =>
   isObject(value) && Object.values(value).every((item) => item === null || isString(item) || isBoolean(item) || isFiniteNumber(item))
 
@@ -365,10 +376,11 @@ const V2_TOOL_CALL: Record<string, Check> = {
   agent: (value) => isObject(value) && allOptional(value, { ...TURN_FIELDS, question: isString, turnId: isTurnId }),
 }
 
-const V2_CONNECTION: Record<string, Check> = { server: isNamed }
+const V2_CONNECTION: Record<string, Check> = { sdk: isStrictSdk, server: isStrictNamed, client: isStrictClient }
 
 const V2_TOOLS: Record<string, Check> = {
-  server: isNamed,
+  sdk: isStrictSdk,
+  server: isStrictNamed,
   tools: (value) => Array.isArray(value) && value.every((item) => isExactly(item, TOOL) && has(item, 'name')),
 }
 
