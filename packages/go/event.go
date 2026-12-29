@@ -65,6 +65,7 @@ func publicEvent(event *jsonv.Object, limited bool) *Event {
 		Intent:             textOf(event, "intent"),
 		ToolDescription:    textOf(event, "toolDescription"),
 		ServerInstructions: textOf(event, "serverInstructions"),
+		UserAgent:          textOf(event, "userAgent"),
 		Client:             namedOf(event, "client"),
 		Server:             namedOf(event, "server"),
 		ProtocolVersion:    textOf(event, "protocolVersion"),
@@ -204,6 +205,9 @@ func hookOutput(event *Event) *jsonv.Object {
 	}
 	if event.ServerInstructions != "" {
 		out.Set("serverInstructions", jsonv.ValidString(event.ServerInstructions))
+	}
+	if event.UserAgent != "" {
+		out.Set("userAgent", jsonv.ValidString(event.UserAgent))
 	}
 	if event.Input != nil {
 		out.Set("input", rawValue(event.Input))

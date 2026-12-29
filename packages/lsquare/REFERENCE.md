@@ -12,9 +12,24 @@ The calling app is the name the MCP client gives itself. A client on a protocol 
 tool call are served by separate server instances, its calls are recorded without the calling app.
 That covers SDK 2.x's `createMcpHandler` for those clients, Cloudflare's `createMcpHandler`,
 Vercel's `mcp-handler`, and SDK 1.x without a `sessionIdGenerator`. Their protocol version comes
-from the request's `MCP-Protocol-Version` header, when the client sends it. `identify` gets the HTTP
-request and can return its `User-Agent` in `metadata`, but that is a separate value the client
-doesn't vouch for, often naming its HTTP library, and it isn't recorded as the calling app.
+from the request's `MCP-Protocol-Version` header, when the client sends it.
+
+What is left to tell those apps apart is the HTTP request's `User-Agent`, so every call that came
+over HTTP carries it, as `userAgent`: cut at 200 characters, redacted like any text (a version of
+four numbers, as in `Chrome/143.0.0.0`, is masked as an IP address), and given to `beforeSend`. Many
+apps name themselves there, such as `acme-agent/2.1.0`. Others send the name of their HTTP library,
+such as `node`, so it is a value of its own, beside the calling app and never in its place. A
+request without one is recorded without it, as is a call over stdio. To leave it out:
+
+```js
+const lsquare = new LSquare({
+  apiKey: process.env.LSQUARE_KEY,
+  beforeSend: (event) => {
+    if (event.kind === 'tool_call') delete event.userAgent
+    return event
+  },
+})
+```
 
 ### Agent details from inside a tool
 

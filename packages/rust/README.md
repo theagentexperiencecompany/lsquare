@@ -76,7 +76,7 @@ folder.
 
    ```
    [lsquare dry-run] {"server":"weather","records":"every tools/call","extras":{"on":["session_id","intent","get_more_tools"],"for":"tools the handler's get_tool gives a definition for, whose input schema is an object of named properties without an input of that name","get_more_tools":"listed and answered while the handler's get_tool gives a definition for a tool of its own and none of that name, and inputs are recorded for it"}}
-   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName"],"bytes":646}
+   [lsquare dry-run] {"kind":"tool_call","eventId":"the call","fields":["callId","durationMs","input","protocolVersion","result","server","sessionId","sessionSource","status","toolDescription","toolName","userAgent"],"bytes":672}
    ```
 
 4. **Send it.** Stop the server, start it again with your project key instead of dry run, and call
@@ -136,6 +136,7 @@ way is an event of its own. Each `tools/call` becomes one `tool_call` event:
 | `result` | MCP's result as your handler returned it: text cut at 4,000 characters, images, audio and blobs as their size in bytes |
 | `error` | For a failed call, its `category`: `protocol` (the handler returned an `ErrorData`; its `code` is kept), `tool_error` (an `isError` result), `timeout` (the request was cancelled), `thrown` (the handler panicked). Its message is kept only when both inputs and results are recorded for the tool, since it can quote either, unless the [`errors` option](#instrument-options) says otherwise |
 | `client`, `protocolVersion`, `server` | The calling app as it named itself, the protocol version, and your server's name and version. A client that gave no name has none: `rmcp` fills in its own name for a request that came without one, which is left out |
+| `userAgent` | Over HTTP, the request's `User-Agent`, cut at 200 characters and redacted like any text (a version of four numbers, as in `Chrome/143.0.0.0`, is masked as an IP address). On a server without sessions, it is what is left to tell apps apart, since a client on a protocol version before 2026-07-28 gives its name only in `initialize`. Many apps name themselves there, such as `acme-agent/2.1.0`. Others send the name of their HTTP library, such as `node`, so it never fills `client`. From an MCP client that runs in a browser, it says which browser and system the person uses: `event.remove("userAgent")` in `before_send` leaves it out |
 | `orgId`, `userId`, `conversationId`, `metadata` | What `identify` returns, and what a [`capture()` inside the tool](#inside-a-tool) gives, which comes first |
 | `agent`, `turnRef` | The turn of the agent your tool ran, from a [`capture()` inside the tool](#inside-a-tool), and that turn's key when it has a conversation and a turn ID |
 | `sessionId`, `sessionSource`, `intent` | The task the call belongs to, where its ID came from (`sent`, `issued` or `protocol`), and why the agent made the call: [the extras](#the-extras) |
@@ -477,10 +478,10 @@ key named like a secret (`password`, `apiKey`, `Authorization`, and your own `re
 replaced whole, also in JSON held in a string. `before_send` runs before the patterns and can
 redact more or drop an event; what it returns is shortened and redacted again.
 
-Of the request's context, the wrapper records three things by itself: the calling app's name and
-version, the protocol version, and, as `sessionId`, a SHA-256 hash of the conversation ID Codex
+Of the request's context, the wrapper records four things by itself: the calling app's name and
+version, the `User-Agent` header, the protocol version, and, as `sessionId`, a SHA-256 hash of the conversation ID Codex
 sends in a request's `_meta`. It never records that ID, though what an agent or a tool writes can
-hold it, nor HTTP headers, auth info or anything else there. `sessions(false)` stops the hash.
+hold it, nor other HTTP headers, auth info or anything else there. `sessions(false)` stops the hash.
 `identify` can read the rest, and only what it returns is sent.
 
 What a call holds (its arguments, its result, its error) is shortened and redacted into the same

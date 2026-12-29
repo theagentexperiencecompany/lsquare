@@ -12,6 +12,23 @@ The calling app is the name the MCP client gives itself. A client on a protocol 
 without the calling app; their protocol version comes from the request's `MCP-Protocol-Version`
 header, and a request without one is recorded without a version.
 
+What is left to tell those apps apart is the HTTP request's `User-Agent`, so every call that came
+over HTTP carries it, as `userAgent`: cut at 200 characters, redacted like any text (a version of
+four numbers, as in `Chrome/143.0.0.0`, is masked as an IP address), and given to `before_send`.
+Many apps name themselves there, such as `acme-agent/2.1.0`. Others send the name of their HTTP
+library, such as `python-httpx/0.28.1`, so it is a value of its own, beside the calling app and
+never in its place. From an MCP client that runs in a browser, it says which browser and system the
+person uses. A request without one is recorded without it, as is a call over stdio. To leave it out:
+
+```python
+def before_send(event):
+    event.pop("userAgent", None)
+    return event
+
+
+lsquare = LSquare(api_key=os.environ.get("LSQUARE_KEY"), before_send=before_send)
+```
+
 ### Agent details from inside a tool
 
 When a tool runs an agent, `capture()` inside it adds the agent's details to the call's event. It

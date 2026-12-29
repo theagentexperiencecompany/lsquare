@@ -542,6 +542,8 @@ func limitOf(kind string, path []string) int {
 		return LimitDescription
 	case "serverInstructions":
 		return LimitInstructions
+	case "userAgent":
+		return LimitUserAgent
 	case "intent":
 		return LimitIntent
 	case "input":

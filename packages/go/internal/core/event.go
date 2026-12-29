@@ -131,8 +131,7 @@ func pending(draft *Draft, hook bool, ctx *Context) (*Draft, *Failure) {
 
 // BuildCall builds a call from its record: an object with callId, capturedAt, toolName,
 // toolDescription, serverInstructions, status, durationMs, ids, turnRef, server, client,
-// protocolVersion, sessionId,
-// sessionSource, input and result (each { value }), error, round, task, intent, extra, agent,
+// userAgent, protocolVersion, sessionId, sessionSource, input and result (each { value }), error, round, task, intent, extra, agent,
 // metadata and diagnostics. Values from the app or the client are checked and shaped here.
 func BuildCall(record *jsonv.Object, ctx *Context, hook bool) (*Draft, *Failure) {
 	if !outlined(record) {
@@ -603,6 +602,13 @@ func shapeCall(record, failure *jsonv.Object, category string, st *state, n *not
 			}
 		})
 	}
+	if record.Has("userAgent") {
+		shapeField(st, n, "userAgent", func() {
+			if userAgent, ok := shapeText(field(record, "userAgent"), LimitUserAgent, st, n, "userAgent"); ok {
+				shaped.Set("userAgent", userAgent)
+			}
+		})
+	}
 	// identify's metadata, merged with the agent part's, which wins per key. Each is read within
 	// the budget, and the merged result must fit it too: a value one replaces doesn't count.
 	budget := metadataBudget
@@ -730,6 +736,13 @@ func reshapeCall(out *jsonv.Object, draft *Draft, st *state, n *notes) (*jsonv.O
 		shapeField(st, n, "serverInstructions", func() {
 			if instructions, ok := shapeText(value, LimitInstructions, st, n, "serverInstructions"); ok {
 				shaped.Set("serverInstructions", instructions)
+			}
+		})
+	}
+	if value := field(out, "userAgent"); value != nil {
+		shapeField(st, n, "userAgent", func() {
+			if userAgent, ok := shapeText(value, LimitUserAgent, st, n, "userAgent"); ok {
+				shaped.Set("userAgent", userAgent)
 			}
 		})
 	}
@@ -951,7 +964,7 @@ func callEvent(identity, shaped *jsonv.Object, r *Redactor, all bool) *jsonv.Obj
 		}
 		event.Set("error", failure)
 	}
-	for _, key := range []string{"intent", "toolDescription", "serverInstructions"} {
+	for _, key := range []string{"intent", "toolDescription", "serverInstructions", "userAgent"} {
 		if value, ok := shaped.Get(key); ok {
 			event.Set(key, text(value))
 		}

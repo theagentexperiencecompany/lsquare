@@ -9,12 +9,12 @@ use regex::Regex;
 
 use crate::cases_test::contract_dir;
 use crate::client;
-use crate::event::{finish_call, shape_call, CallData, CallHead, Context};
+use crate::event::{after_hook, finish_call, shape_call, CallData, CallHead, Context, ResultIn};
 use crate::normalize::MAX_ID_BYTES;
 use crate::redact::{ORDER, SECRET_KEYS};
 use crate::shape::{
     LIMIT_AGENT, LIMIT_DESCRIPTION, LIMIT_INPUT, LIMIT_INSTRUCTIONS, LIMIT_INTENT, LIMIT_RESULT,
-    LOOKAHEAD, MAX_ENTRIES, MAX_LEVELS, SCAN_BUDGET,
+    LIMIT_USER_AGENT, LOOKAHEAD, MAX_ENTRIES, MAX_LEVELS, SCAN_BUDGET,
 };
 
 fn read(path: &str) -> String {
@@ -149,9 +149,11 @@ fn a_limited_diagnostics_event_keeps_only_what_the_contract_allows() {
         let input = serde_json::json!({ "who": "ann@example.com" });
         let description = serde_json::json!("Finds orders.");
         let instructions = serde_json::json!("Ask before you cancel an order.");
+        let user_agent = serde_json::json!("acme-agent/2.1.0");
         let data = CallData {
             tool_description: Some(&description),
             server_instructions: Some(&instructions),
+            user_agent: Some(&user_agent),
             input: Some(&input),
             error: Some(&failure),
             ..CallData::default()
@@ -236,6 +238,99 @@ fn the_servers_instructions_are_the_first_part_left_out_to_make_an_event_fit() {
     );
 }
 
+/// What becomes of a request's `User-Agent`. The same in each SDK's tests.
+#[test]
+fn a_user_agent_is_shortened_and_redacted_after_everything_else_and_never_the_client() {
+    use serde_json::{json, Value};
+
+    fn sent(user_agent: &Value) -> CallData<'_> {
+        CallData {
+            user_agent: Some(user_agent),
+            ..CallData::default()
+        }
+    }
+    let context = Context {
+        sdk: json!({ "name": "lsquare", "version": "0", "language": "rust" }),
+        patterns: ORDER.to_vec(),
+        redact_keys: Vec::new(),
+        max_event_bytes: 256 * 1024,
+    };
+    let head = |client: Option<Value>, diagnostics: bool| CallHead {
+        call_id: "call-1".into(),
+        captured_at: "2026-10-28T00:00:00.000Z".into(),
+        tool_name: "search".into(),
+        status: "completed".into(),
+        duration_ms: 3.into(),
+        client,
+        diagnostics,
+        ..CallHead::default()
+    };
+    let built = |data: &CallData, head: &CallHead| {
+        finish_call(shape_call(data, &context), head, &context, false)
+            .expect("an event")
+            .event
+    };
+    let prose = |chars: usize| "lorem ipsum ".repeat(chars / 12 + 1)[..chars].to_owned();
+
+    // Kept as given, beside the calling app and never in its place.
+    let agent = json!("acme-agent/2.1.0 (cli)");
+    let event = built(&sent(&agent), &head(None, false));
+    assert_eq!(event["userAgent"], agent);
+    assert!(!event.contains_key("client"));
+    let named = json!({ "name": "acme-agent", "version": "2.1.0" });
+    let event = built(&sent(&json!("node")), &head(Some(named.clone()), false));
+    assert_eq!(
+        (&event["client"], &event["userAgent"]),
+        (&named, &json!("node"))
+    );
+
+    // Redacted as any text, with the placeholders of what comes before it.
+    let instructions = json!("Questions go to help@acme.io.");
+    let contacts = json!("acme-bot/1.0 (help@acme.io; ops@acme.io)");
+    let data = CallData {
+        server_instructions: Some(&instructions),
+        ..sent(&contacts)
+    };
+    let event = built(&data, &head(None, false));
+    assert_eq!(event["serverInstructions"], "Questions go to [EMAIL_1].");
+    assert_eq!(event["userAgent"], "acme-bot/1.0 ([EMAIL_1]; [EMAIL_2])");
+    assert_eq!(event["redactions"], json!({ "email": 3 }));
+
+    // Cut at 200 characters, before the hook sees it, and left as it is when it returns it so.
+    let long = json!(prose(300));
+    let cut = format!("{}\u{2026}[+100 chars]", prose(200));
+    let event = built(&sent(&long), &head(None, false));
+    assert_eq!(event["userAgent"], cut);
+    assert_eq!(event["truncated"], json!(["userAgent"]));
+    let shaped = shape_call(&sent(&long), &context);
+    let draft = finish_call(shaped, &head(None, false), &context, true).expect("an event");
+    assert_eq!(draft.event["userAgent"], cut);
+    let given = draft.event.clone();
+    let event = after_hook(&given, draft, &context).expect("an event").event;
+    assert_eq!(event["userAgent"], cut);
+    assert_eq!(event["truncated"], json!(["userAgent"]));
+
+    // Left out when it isn't a string.
+    let event = built(&sent(&json!(42)), &head(None, false));
+    assert!(!event.contains_key("userAgent"));
+    assert_eq!(event["dropped"], json!({ "userAgent": "wrong_type" }));
+
+    // Read after everything else: a result that uses the scan budget up leaves it cut.
+    let result = json!({ "content": [{ "type": "text", "text": prose(1_200_000) }] });
+    let data = CallData {
+        result: Some(ResultIn::Json(&result)),
+        ..sent(&agent)
+    };
+    let event = built(&data, &head(None, false));
+    assert_eq!(event["userAgent"], "\u{2026}[cut]");
+    assert_eq!(event["truncated"], json!(["result", "userAgent"]));
+
+    // Never in limited diagnostics.
+    let event = built(&sent(&agent), &head(None, true));
+    assert_eq!(event["identity"], "failed");
+    assert!(!event.contains_key("userAgent"));
+}
+
 #[test]
 fn the_limits_and_defaults_are_typescripts() {
     let source = contract_dir().join("../lsquare/src");
@@ -253,8 +348,8 @@ fn the_limits_and_defaults_are_typescripts() {
     assert_eq!(shape_constants["MAX_ENTRIES"], MAX_ENTRIES as u64);
     assert_eq!(shape_constants["MAX_LEVELS"], MAX_LEVELS as u64);
     assert_eq!(shape_constants["LOOKAHEAD"], LOOKAHEAD as u64);
-    let limits = Regex::new(r"LIMITS = \{ input: ([0-9_]+), agent: ([0-9_]+), result: ([0-9_]+), intent: ([0-9_]+), description: ([0-9_]+), instructions: ([0-9_]+) \}").unwrap().captures(&shape).expect("shape.ts's LIMITS");
-    let limits: Vec<u64> = (1..=6).map(|index| product(&limits[index])).collect();
+    let limits = Regex::new(r"LIMITS = \{ input: ([0-9_]+), agent: ([0-9_]+), result: ([0-9_]+), intent: ([0-9_]+), description: ([0-9_]+), instructions: ([0-9_]+), userAgent: ([0-9_]+) \}").unwrap().captures(&shape).expect("shape.ts's LIMITS");
+    let limits: Vec<u64> = (1..=7).map(|index| product(&limits[index])).collect();
     assert_eq!(
         limits,
         [
@@ -263,7 +358,8 @@ fn the_limits_and_defaults_are_typescripts() {
             LIMIT_RESULT as u64,
             LIMIT_INTENT as u64,
             LIMIT_DESCRIPTION as u64,
-            LIMIT_INSTRUCTIONS as u64
+            LIMIT_INSTRUCTIONS as u64,
+            LIMIT_USER_AGENT as u64
         ]
     );
 

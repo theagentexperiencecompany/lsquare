@@ -535,6 +535,7 @@ type running struct {
 	// The server's instructions as it gave them to clients when the call arrived.
 	instructions string
 	client       *jsonv.Object
+	userAgent    string
 	protocol     string
 	// The call brings what an earlier round asked for.
 	continued bool
@@ -1043,6 +1044,7 @@ func (w *instrumented) start(ctx context.Context, typed *mcp.CallToolRequest, no
 		continued: typed.Params.InputResponses != nil || typed.Params.RequestState != "",
 		protocol:  w.protocolVersion(typed),
 		client:    clientOf(typed),
+		userAgent: userAgentOf(typed),
 		takes:     takes,
 		sent:      took.sessionID,
 		intent:    took.intent,
@@ -1127,6 +1129,16 @@ func clientOf(request *mcp.CallToolRequest) *jsonv.Object {
 		}
 	}
 	return nil
+}
+
+// userAgentOf is the request's User-Agent, over HTTP: on a stateless server, all that says which app
+// calls when its client is on a protocol version before 2026-07-28. Kept apart from the client,
+// which a client says of itself: this can name its HTTP library.
+func userAgentOf(request *mcp.CallToolRequest) string {
+	if request.Extra == nil {
+		return ""
+	}
+	return request.Extra.Header.Get("User-Agent")
 }
 
 // identify starts Identify, alongside the tool, with a copy of the call: nothing the tool holds.
@@ -2107,6 +2119,9 @@ func (w *instrumented) build(call *running, how outcome, took time.Duration) {
 	}
 	if call.client != nil {
 		record.Set("client", call.client)
+	}
+	if call.userAgent != "" {
+		record.Set("userAgent", jsonv.ValidString(call.userAgent))
 	}
 	if call.protocol != "" {
 		record.Set("protocolVersion", jsonv.ValidString(call.protocol))

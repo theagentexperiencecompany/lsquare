@@ -426,6 +426,17 @@ class Call:
             return sent
         return attr(attr(attr(self.request, "session"), "client_params"), "client_info")
 
+    def user_agent(self) -> Any:
+        return self.header("user-agent")
+
+    def header(self, name: str) -> Any:
+        """One of the HTTP request's headers; None on another transport."""
+        get = attr(attr(attr(self.request, "request"), "headers"), "get")
+        try:
+            return get(name) if callable(get) else None
+        except Exception:
+            return None
+
     def version(self) -> Any:
         """The request's own version (in `_meta` on 2026-07-28), then its `mcp-protocol-version`
         header on HTTP, then the one the connection's `initialize` negotiated, as the shared spec
@@ -434,12 +445,7 @@ class Call:
         sent = item(self.meta(), PROTOCOL_VERSION_KEY)
         if isinstance(sent, str):
             return sent
-        headers = attr(attr(self.request, "request"), "headers")
-        get = attr(headers, "get")
-        try:
-            header = get("mcp-protocol-version") if callable(get) else None
-        except Exception:
-            header = None
+        header = self.header("mcp-protocol-version")
         if isinstance(header, str):
             return header
         if attr(attr(self.request, "session"), "client_params") is None:
