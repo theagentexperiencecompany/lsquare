@@ -216,3 +216,121 @@ describe('where the protocol version comes from', () => {
     ])
   })
 })
+
+// The request's User-Agent: what sent the call, for a client no initialize names here.
+describe('the User-Agent of each request', () => {
+  const AGENT = 'acme-agent/2.1.0 (cli)'
+  const body = (name: string, args: object = {}) => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+  const request = (headers: Record<string, string>, message: unknown = body('ask')) =>
+    new Request('https://example.com/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25', ...headers }, body: JSON.stringify(message) })
+
+  describe.each(sdks)('$name, stateless', ({ serve }) => {
+    const over = (lsquare: ReturnType<typeof setup>, options?: Parameters<typeof instrument>[2]) =>
+      serve((server) => {
+        server.registerTool('ask', { inputSchema: z.object({}) }, async () => text('ok'))
+        instrument(server, lsquare.client, options)
+      })
+
+    it('is recorded as it was sent, and never as the client', async () => {
+      const lsquare = setup()
+      const response = await over(lsquare)(request({ 'user-agent': AGENT }))
+      expect(await response.text()).not.toContain(AGENT)
+      const [call] = await lsquare.calls()
+      expect(call).toMatchObject({ toolName: 'ask', status: 'completed', userAgent: AGENT })
+      expect(call).not.toHaveProperty('client')
+    })
+
+    it('is left out when the request has none, or an empty one', async () => {
+      const lsquare = setup()
+      const handler = over(lsquare)
+      await (await handler(request({}))).text()
+      await (await handler(request({ 'user-agent': '' }))).text()
+      const calls = await lsquare.calls()
+      expect(calls).toHaveLength(2)
+      for (const call of calls) expect(call).not.toHaveProperty('userAgent')
+    })
+
+    it("is each request's own, whatever the server has served before", async () => {
+      const lsquare = setup()
+      const handler = over(lsquare)
+      for (const agent of ['one/1', 'two/2']) await (await handler(request({ 'user-agent': agent }))).text()
+      expect((await lsquare.calls()).map((call) => call.userAgent).sort()).toEqual(['one/1', 'two/2'])
+    })
+
+    it('is on a call to get_more_tools too', async () => {
+      const lsquare = setup()
+      await (await over(lsquare)(request({ 'user-agent': AGENT }, body('get_more_tools', { need: 'Refund an order.' })))).text()
+      expect((await lsquare.calls())[0]).toMatchObject({ extra: 'missing_tools', userAgent: AGENT })
+    })
+
+    it('stays out of limited diagnostics', async () => {
+      const lsquare = setup()
+      const handler = over(lsquare, { identify: () => { throw new Error('no auth') } })
+      await (await handler(request({ 'user-agent': AGENT }))).text()
+      const [call] = await lsquare.calls()
+      expect(call).toMatchObject({ toolName: 'ask', identity: 'failed' })
+      expect(JSON.stringify(call)).not.toContain('acme-agent')
+    })
+  })
+
+  it('stands beside the client that initialize named, on a stateful server', async () => {
+    for (const { server: make, http } of transports) {
+      const lsquare = setup()
+      const server = make()
+      server.registerTool('ask', { inputSchema: z.object({}) }, async () => text('ok'))
+      instrument(server, lsquare.client)
+      const transport: any = http({ sessionIdGenerator: () => 'issued-by-server', enableJsonResponse: true })
+      await server.connect(transport)
+      const initialize = { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'cursor', version: '1.7' } } }
+      await transport.handleRequest(request({ 'user-agent': 'node' }, initialize))
+      await transport.handleRequest(request({ 'user-agent': 'node', 'mcp-session-id': 'issued-by-server' }))
+      expect((await lsquare.calls())[0]).toMatchObject({ client: { name: 'cursor', version: '1.7' }, userAgent: 'node' })
+    }
+  })
+
+  it('reads plain headers and a web Request, only one given as a string, and nothing on another transport', async () => {
+    const lsquare = setup()
+    const server = instrument(new McpServer1({ name: 'orders', version: '1.0.0' }), lsquare.client, { extras: OFF })
+    server.registerTool('ask', { inputSchema: z.object({}) }, async () => text('ok'))
+    const throwing = new Proxy({}, { get: () => { throw new Error('unreadable') } })
+    const call = (more: object) =>
+      (server.server as any)._requestHandlers.get('tools/call')(
+        { method: 'tools/call', params: { name: 'ask', arguments: {} } },
+        { signal: new AbortController().signal, sendNotification: async () => {}, sendRequest: async () => {}, requestId: 1, ...more },
+      )
+    await call({ requestInfo: { headers: { 'user-agent': AGENT } } })
+    await call({ http: { req: new Request('http://localhost/mcp', { headers: { 'user-agent': AGENT } }) } })
+    await call({ requestInfo: { headers: { 'user-agent': [AGENT, AGENT] } } })
+    await call({ requestInfo: throwing, http: throwing })
+    await call({})
+    expect((await lsquare.calls()).map((event) => event.userAgent)).toEqual([AGENT, AGENT, undefined, undefined, undefined])
+  })
+
+  it('can be changed or taken out by beforeSend', async () => {
+    const seen: unknown[] = []
+    for (const [change, sent] of [[() => 'acme-agent', 'acme-agent'], [() => undefined, undefined]] as const) {
+      const events: LSquareEvent[] = []
+      const fetch = (async (_url: unknown, init?: RequestInit) => {
+        const batch = JSON.parse(String(init?.body)).events as LSquareEvent[]
+        events.push(...batch)
+        return new Response(JSON.stringify({ accepted: batch.map((e) => e.eventId), duplicates: [], rejected: [] }))
+      }) as typeof globalThis.fetch
+      const client = new LSquare({
+        apiKey: 'lsq_test', endpoint: 'https://ingest.test', fetch, logger: { info() {}, warn() {} },
+        beforeSend: (event) => {
+          if (event.kind !== 'tool_call') return event
+          seen.push(event.userAgent)
+          return { ...event, userAgent: change() } as LSquareEvent
+        },
+      })
+      const handler = sdks[1]!.serve((server) => {
+        server.registerTool('ask', { inputSchema: z.object({}) }, async () => text('ok'))
+        instrument(server, client)
+      })
+      await (await handler(request({ 'user-agent': AGENT }))).text()
+      await client.flush()
+      expect((events[0] as ToolCallEvent).userAgent).toBe(sent)
+    }
+    expect(seen).toEqual([AGENT, AGENT])
+  })
+})

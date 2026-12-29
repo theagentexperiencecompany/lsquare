@@ -48,6 +48,7 @@ class LIMITS:
     description: Final = 1_000
     instructions: Final = 2_000
     parameter: Final = 300
+    user_agent: Final = 200
 
 
 MAX_ENTRIES: Final = 100

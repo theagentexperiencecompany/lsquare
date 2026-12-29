@@ -194,6 +194,7 @@ pub(crate) fn build(case: &Js) -> Outcome {
         let data = CallData {
             tool_description: call.get("toolDescription"),
             server_instructions: call.get("serverInstructions"),
+            user_agent: call.get("userAgent"),
             input: call.get("input"),
             result: call.get("result").map(ResultIn::Json),
             error: call.get("error"),
@@ -353,6 +354,7 @@ fn over_limits(event: &Map<String, Value>) -> Vec<String> {
             ("intent", 500),
             ("toolDescription", 1_000),
             ("serverInstructions", 2_000),
+            ("userAgent", 200),
         ] {
             if let Some(value) = event.get(key) {
                 check_strings(value, limit, key, &mut over);
@@ -714,6 +716,7 @@ fn a_call_read_in_two_steps_gives_the_same_event() {
         let rest = |input, intent| CallData {
             tool_description: call.get("toolDescription"),
             server_instructions: call.get("serverInstructions"),
+            user_agent: call.get("userAgent"),
             input,
             result: call.get("result").map(ResultIn::Json),
             error: call.get("error"),

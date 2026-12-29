@@ -131,6 +131,8 @@ async def test_stdio_groups_a_connections_calls_by_one_protocol_session_and_a_se
         [session_id] = {event["sessionId"] for event in calls.values()}
         assert {event["protocolVersion"] for event in calls.values()} == {asked()}
         assert all(isinstance(event.get("client"), dict) for event in calls.values())
+        # No HTTP request, so no User-Agent.
+        assert all("userAgent" not in event for event in calls.values())
         sessions.append(session_id)
     assert sessions[0] != sessions[1]
 
@@ -511,3 +513,77 @@ async def test_stateful_http_records_the_version_a_request_declares_in_its_heade
     assert calls["undeclared"]["protocolVersion"] == asked()
     assert calls["declared"]["sessionSource"] == "protocol"
     assert calls["declared"]["protocolVersion"] == OLDER
+
+
+AGENT = "acme-agent/2.1.0 (cli)"
+
+
+async def test_stateless_http_records_each_requests_user_agent_and_never_as_the_client() -> None:
+    lsquare, events = client()
+    app = high("http")
+    tool(app, search)
+    instrument(app, lsquare)
+    sent = {"named": {"user-agent": AGENT}, "other": {"user-agent": "other/1"}, "none": {}, "empty": {"user-agent": ""}}
+    async with serving(http_app(app, stateless=True)) as url:
+        for query, headers in sent.items():
+            status, body, _ = await asyncio.to_thread(post, url, calling(query), {"mcp-protocol-version": OLDER, **headers})
+            assert status == 200 and AGENT not in body, body
+        missing = {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "get_more_tools", "arguments": {"need": "Refund an order."}}}
+        status, body, _ = await asyncio.to_thread(post, url, missing, {"mcp-protocol-version": OLDER, "user-agent": AGENT})
+        assert status == 200, body
+    await lsquare.aflush(timeout_ms=5_000)
+    calls = by_query([event for event in events.calls() if event["toolName"] == "search"])
+    assert {query: event.get("userAgent") for query, event in calls.items()} == {"named": AGENT, "other": "other/1", "none": None, "empty": None}
+    assert all("client" not in event for event in calls.values())
+    [asked_for] = [event for event in events.calls() if event.get("extra") == "missing_tools"]
+    assert asked_for["userAgent"] == AGENT
+
+
+@pytest.mark.parametrize("mode", [None, pytest.param(MODERN, marks=modern_era)])
+async def test_http_records_the_user_agent_beside_the_client_that_named_itself(mode: str | None) -> None:
+    lsquare, events = client()
+    app = high("http")
+    tool(app, search)
+    instrument(app, lsquare)
+    async with serving(http_app(app, stateless=False)) as url, over_http(url, mode=mode) as (connection, _):
+        await connection.call("search", {"query": "a"})
+    await lsquare.aflush(timeout_ms=5_000)
+    [event] = events.calls()
+    # The client's own name, and its HTTP library's.
+    assert isinstance(event["client"], dict) and event["userAgent"].startswith("python-httpx")
+
+
+async def test_the_user_agent_stays_out_of_limited_diagnostics() -> None:
+    lsquare, events = client()
+    app = high("http")
+    tool(app, search)
+
+    def failing(call: Any) -> Any:
+        raise RuntimeError("no auth")
+
+    instrument(app, lsquare, identify=failing)
+    async with serving(http_app(app, stateless=True)) as url:
+        await asyncio.to_thread(post, url, calling("a"), {"mcp-protocol-version": OLDER, "user-agent": AGENT})
+    await lsquare.aflush(timeout_ms=5_000)
+    [event] = events.calls()
+    assert event["identity"] == "failed" and "userAgent" not in event
+
+
+async def test_before_send_can_change_the_user_agent_or_take_it_out() -> None:
+    def before_send(event: Any) -> Any:
+        assert event["userAgent"] == AGENT
+        if event["input"]["query"] == "change":
+            event["userAgent"] = "acme-agent"
+        else:
+            del event["userAgent"]
+        return event
+
+    lsquare, events = client(before_send=before_send)
+    app = high("http")
+    tool(app, search)
+    instrument(app, lsquare)
+    async with serving(http_app(app, stateless=True)) as url:
+        for query in ("change", "remove"):
+            await asyncio.to_thread(post, url, calling(query), {"mcp-protocol-version": OLDER, "user-agent": AGENT})
+    await lsquare.aflush(timeout_ms=5_000)
+    assert {query: event.get("userAgent") for query, event in by_query(events.calls()).items()} == {"change": "acme-agent", "remove": None}

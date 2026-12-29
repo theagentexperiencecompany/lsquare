@@ -365,6 +365,8 @@ class Dispatch(Protocol):
 
     def client(self) -> Any: ...
 
+    def user_agent(self) -> Any: ...
+
     def version(self) -> Any: ...
 
     def session(self, version: Any) -> str | None:
@@ -471,6 +473,10 @@ class Running:
     #: For a text to blank, what the call was sent, as it arrived (see sent_values()).
     sent: frozenset[str] | None
     client: Any
+    #: The HTTP request's `User-Agent`: on a stateless server, all that says which app calls when its
+    #: client is on a protocol version before 2026-07-28. It can name an HTTP library, so it is kept
+    #: apart from `client`, which a client says of itself.
+    user_agent: Any
     protocol_version: Any
     continued: bool
     protocol_session: str | None
@@ -1042,6 +1048,7 @@ def start(state: State, prepared: Prepared, dispatch: Dispatch, arrived: tuple[f
         # Read now: the tool may change its arguments while it runs.
         sent=sent_values(prepared.arguments) if errors and not inputs else None,
         client=dispatch.client(),
+        user_agent=dispatch.user_agent(),
         protocol_version=version,
         continued=dispatch.continued(),
         protocol_session=protocol_session(state, dispatch, version) if prepared.grouping else None,
@@ -1677,6 +1684,8 @@ def build_record(
         record["server"] = server
     if call.client is not None:
         record["client"] = call.client
+    if isinstance(call.user_agent, str) and call.user_agent != "":
+        record["userAgent"] = call.user_agent
     if call.protocol_version is not None:
         record["protocolVersion"] = call.protocol_version
     if call.session is not None:

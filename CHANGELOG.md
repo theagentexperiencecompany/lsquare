@@ -41,6 +41,16 @@ events as they were: `discovery: false` (`discovery=False`, `Discovery: lsquarem
   both,** since two agents can make up the same ID. The ID a result shows is then not the one in the
   event. Sessions recorded before the upgrade keep theirs, so a task running across it is split once.
 
+### Which app a call came from, on a stateless server too
+
+- **Each call over HTTP carries the request's `User-Agent`,** as `userAgent`, cut at 200 characters
+  and redacted like any text. Most MCP clients say their name only in `initialize`, which a
+  stateless server never links to their calls, so those were recorded without the calling app. Many
+  apps name themselves in this header too.
+- **It never fills `client`.** It can be the name of an HTTP library, or, from an MCP client that
+  runs in a browser, that browser and its system. `beforeSend` can change it or
+  [take it out](packages/lsquare/REFERENCE.md#the-calling-app).
+
 ### The contract
 
 - `@lsquare/contract` 0.1.13 has the two kinds and the three fields, and the cases every SDK passes, in

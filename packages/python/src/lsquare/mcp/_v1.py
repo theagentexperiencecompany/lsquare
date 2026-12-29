@@ -368,6 +368,9 @@ class Call:
         params = attr(attr(self.context, "session"), "client_params")
         return attr(params, "clientInfo")
 
+    def user_agent(self) -> Any:
+        return _header(self.context, "user-agent")
+
     def version(self) -> Any:
         """On HTTP the request's `mcp-protocol-version` header; otherwise the version the session
         negotiated, worked out as the SDK does."""

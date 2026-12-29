@@ -221,10 +221,10 @@ func (e *Error) Error() string { return "lsquare: " + string(e.Code) + ": " + e.
 // tool list says, which is that an organization connected, or the tools listed.
 //
 // For a tool call, BeforeSend may change Intent, ToolDescription, ServerInstructions, Client,
-// Server, ProtocolVersion, Input, InputNames, UndeclaredInputs, EmptyResult, Result, Error, Agent and Metadata.
-// For a turn, it may change what Turn says (all of it but its IDs) and Metadata; for a connection,
-// Client, Server and ProtocolVersion; for a list of tools, Server and Tools. The other fields say
-// which event this is and how it went: changes to them are ignored.
+// Server, UserAgent, ProtocolVersion, Input, InputNames, UndeclaredInputs, EmptyResult, Result, Error,
+// Agent and Metadata. For a turn, it may change what Turn says (all of it but its IDs) and Metadata; for
+// a connection, Client, Server and ProtocolVersion; for a list of tools, Server and Tools. The other
+// fields say which event this is and how it went: changes to them are ignored.
 type Event struct {
 	// EventID is the event's ID: a call's, or a turn's, made from its conversation and turn IDs
 	// when it has both. A connection's is made from its organization, its server's name and its day,
@@ -276,8 +276,12 @@ type Event struct {
 	// can't send an empty text in their place. The same goes for ToolDescription.
 	ServerInstructions string
 	// Client and Server are what the calling app and the server call themselves.
-	Client          *Named
-	Server          *Named
+	Client *Named
+	Server *Named
+	// UserAgent is the HTTP request's User-Agent, cut at 200 characters: what sent the call, for a
+	// client that gave no name. It can be an HTTP library's, so it never fills Client. Clearing it
+	// in BeforeSend takes it out.
+	UserAgent       string
 	ProtocolVersion string
 	// Input is the call's arguments, as JSON; nil when inputs aren't recorded for the tool.
 	Input json.RawMessage

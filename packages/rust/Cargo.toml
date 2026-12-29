@@ -17,10 +17,12 @@ include = ["src/**/*", "examples/**/*.rs", "README.md", "LICENSE", "THIRD_PARTY_
 default = ["rmcp"]
 # The wrapper for the official Rust MCP SDK, in `lsquare::mcp`. On by default: it is what records
 # events in this version.
-rmcp = ["dep:rmcp"]
+rmcp = ["dep:rmcp", "dep:http"]
 
 [dependencies]
 httpdate = "1"
+# The type rmcp hands over an HTTP request as, for its `User-Agent`.
+http = { version = "1", optional = true }
 regex = "1.11"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = "1"

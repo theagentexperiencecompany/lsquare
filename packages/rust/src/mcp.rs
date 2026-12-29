@@ -1225,6 +1225,7 @@ struct Call {
     /// The protocol version it is served under has input rounds (2026-07-28 on).
     input_rounds: bool,
     client: Option<Value>,
+    user_agent: Option<Value>,
     protocol_version: Option<Value>,
     cancelled: Box<dyn Fn() -> bool + Send + Sync>,
     identification: Option<Identification>,
@@ -1277,6 +1278,17 @@ fn calling_app(context: &RequestContext<RoleServer>) -> Option<Value> {
             .filter(|info| *info != Implementation::default())
     })?;
     Some(named(&info.name, &info.version))
+}
+
+/// The request's `User-Agent`, over HTTP: on a stateless server, all that says which app calls when
+/// its client is on a protocol version before 2026-07-28. Kept apart from the client, which a
+/// client says of itself: this can name its HTTP library.
+fn user_agent(context: &RequestContext<RoleServer>) -> Option<Value> {
+    let request = context.extensions.get::<http::request::Parts>()?;
+    let sent = request.headers.get(http::header::USER_AGENT)?;
+    // Not `to_str`, which refuses anything but ASCII.
+    let text = String::from_utf8_lossy(sent.as_bytes());
+    (!text.is_empty()).then(|| Value::String(text.into_owned()))
 }
 
 /// The calling app's own ID for the conversation, from the request's `_meta`, as events carry it:
@@ -1772,6 +1784,7 @@ impl<H: ServerHandler> Instrumented<H> {
                 .as_ref()
                 .is_some_and(|version| version.as_str() >= ProtocolVersion::V_2026_07_28.as_str()),
             client: calling_app(context),
+            user_agent: user_agent(context),
             protocol_version: protocol_version.map(|version| Value::String(version.to_string())),
             cancelled: Box::new(move || cancellation.is_cancelled()),
             identification,
@@ -2485,6 +2498,7 @@ impl<H: ServerHandler> Instrumented<H> {
             tool_description: call.description.as_ref(),
             // The server's, whichever tool is called.
             server_instructions: self.shared.instructions.as_ref(),
+            user_agent: call.user_agent.as_ref(),
             input: None,
             result,
             error: failure.as_ref(),

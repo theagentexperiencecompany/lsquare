@@ -601,11 +601,55 @@ def test_an_event_too_large_loses_its_instructions_first_then_its_description() 
     assert event["truncated"] == ["serverInstructions"] and "serverInstructions" not in event
 
 
+# A request's User-Agent. The same in each SDK's tests.
+
+
+def test_a_user_agent_is_kept_as_given_beside_the_calling_app_and_never_in_its_place() -> None:
+    event = call(userAgent="acme-agent/2.1.0 (cli)").event
+    assert event["userAgent"] == "acme-agent/2.1.0 (cli)" and "client" not in event
+    named = {"name": "acme-agent", "version": "2.1.0"}
+    event = call(client=named, userAgent="node").event
+    assert event["client"] == named and event["userAgent"] == "node"
+
+
+def test_a_user_agent_is_redacted_as_any_text_and_shares_the_placeholders_of_what_comes_before_it() -> None:
+    event = call(serverInstructions="Questions go to help@acme.io.", userAgent="acme-bot/1.0 (help@acme.io; ops@acme.io)").event
+    assert event["serverInstructions"] == "Questions go to [EMAIL_1]."
+    assert event["userAgent"] == "acme-bot/1.0 ([EMAIL_1]; [EMAIL_2])" and event["redactions"] == {"email": 3}
+
+
+def test_a_user_agent_is_cut_at_200_characters_before_the_hook_sees_it_and_stays_as_it_is_when_returned_so() -> None:
+    cut = prose(200) + "\u2026[+100 chars]"
+    event = call(userAgent=prose(300)).event
+    assert event["userAgent"] == cut and event["truncated"] == ["userAgent"]
+    pending = call(hook=True, userAgent=prose(300))
+    assert pending.event["userAgent"] == cut
+    finished = after_hook(dict(pending.event), pending, CONTEXT)
+    assert isinstance(finished, BuiltOk)
+    assert finished.draft.event["userAgent"] == cut and finished.draft.event["truncated"] == ["userAgent"]
+
+
+def test_a_user_agent_that_isnt_a_string_is_left_out() -> None:
+    event = call(userAgent=42).event
+    assert event["dropped"] == {"userAgent": "wrong_type"} and "userAgent" not in event
+
+
+def test_a_user_agent_is_read_after_everything_else_so_a_result_that_uses_the_scan_budget_up_leaves_it_cut() -> None:
+    result = {"value": {"content": [{"type": "text", "text": prose(1_200_000)}]}}
+    event = call(result=result, userAgent="acme-agent/2.1.0").event
+    assert event["userAgent"] == "\u2026[cut]" and event["truncated"] == ["result", "userAgent"]
+
+
+def test_a_user_agent_stays_out_of_limited_diagnostics() -> None:
+    assert "userAgent" not in call(diagnostics=True, userAgent="acme-agent/2.1.0").event
+
+
 def test_the_ingestion_accepts_every_event() -> None:
     require_node()
     events = [
         outlined(), *errors(), call(agent=AGENT).event, oversized_call()[0], oversized_turn(), failed().event, reduced_after_hook(),
         described(), cut_description(), failed(toolDescription=DESCRIPTION).event,
         instructed(), cut_instructions(), failed(serverInstructions=INSTRUCTIONS).event,
+        call(userAgent="acme-agent/2.1.0").event,
     ]  # fmt: skip
     assert ingestion(events) == ["valid"] * len(events)

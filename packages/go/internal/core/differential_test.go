@@ -76,10 +76,11 @@ func differentialText(r *rand.Rand) string {
 }
 
 // differentialListed gives some calls what is the same on every call of a tool or a server: the
-// tool's description and the server's instructions, some long enough to be cut. And what the
+// tool's description, the server's instructions and the request's User-Agent, some long enough to
+// be cut. And what the
 // extras add to a call: why it was made, some long enough to be cut too, and its session.
 func differentialListed(r *rand.Rand, call *jsonv.Object) {
-	for _, key := range []string{"intent", "toolDescription", "serverInstructions"} {
+	for _, key := range []string{"intent", "toolDescription", "serverInstructions", "userAgent"} {
 		switch r.Intn(6) {
 		case 0:
 			call.Set(key, differentialText(r))

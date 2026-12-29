@@ -1737,6 +1737,16 @@ async fn http<S: ServerHandler>(
 /// Posts one JSON-RPC message as a client on protocol 2025-06-18: the response's session header,
 /// and its JSON, read from the body or from the event stream's first message.
 async fn post(url: &str, session: Option<&str>, message: Value) -> (Option<String>, Value) {
+    post_as(url, session, None, message).await
+}
+
+/// The same, with this `User-Agent`: reqwest sends none of its own.
+async fn post_as(
+    url: &str,
+    session: Option<&str>,
+    user_agent: Option<&[u8]>,
+    message: Value,
+) -> (Option<String>, Value) {
     let mut request = reqwest::Client::new()
         .post(url)
         .header("content-type", "application/json")
@@ -1744,6 +1754,9 @@ async fn post(url: &str, session: Option<&str>, message: Value) -> (Option<Strin
         .header("mcp-protocol-version", "2025-06-18");
     if let Some(session) = session {
         request = request.header("mcp-session-id", session);
+    }
+    if let Some(user_agent) = user_agent {
+        request = request.header("user-agent", user_agent);
     }
     let response = request.body(message.to_string()).send().await.unwrap();
     let session = response
@@ -1907,6 +1920,115 @@ async fn over_http_without_sessions_codexs_conversation_groups_calls_no_connecti
         assert_eq!(event["sessionId"], OF_CONVERSATION_1);
         assert_eq!(event["sessionSource"], "protocol");
     }
+}
+
+// The request's `User-Agent`: what sent the call, for a client no `initialize` names here.
+
+const AGENT: &[u8] = b"acme-agent/2.1.0 (cli)";
+
+#[tokio::test]
+async fn over_http_without_sessions_each_requests_user_agent_is_recorded() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let server = instrument(Desk::default(), &lsquare, InstrumentOptions::new());
+    let url = http(move || server.clone(), sessionless()).await;
+    let sent: [(Option<&[u8]>, Value); 5] = [
+        (Some(AGENT), json!("acme-agent/2.1.0 (cli)")),
+        (Some(b"other/1"), json!("other/1")),
+        (None, Value::Null),
+        (Some(b""), Value::Null),
+        // Not ASCII, nor UTF-8: kept, as the text it can be read as.
+        (Some(b"acm\xe9/1"), json!("acm\u{fffd}/1")),
+    ];
+    for (id, (user_agent, _)) in sent.iter().enumerate() {
+        let (_, answer) = post_as(&url, None, *user_agent, search(id as u32)).await;
+        assert!(!said(&answer).is_empty(), "{answer}");
+        assert!(!answer.to_string().contains("acme-agent"), "{answer}");
+    }
+    let missing = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "get_more_tools", "arguments": { "need": "Refund an order." } } });
+    post_as(&url, None, Some(AGENT), missing).await;
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), sent.len() + 1);
+    for (id, (_, expected)) in sent.iter().enumerate() {
+        let event = events
+            .iter()
+            .find(|event| event["input"]["q"] == format!("q{id}"))
+            .unwrap_or_else(|| panic!("no event for q{id}"));
+        assert_eq!(&event["userAgent"], expected, "{event}");
+        // Never as the client, which only `initialize` names here.
+        assert!(event.get("client").is_none(), "{event}");
+    }
+    let asked = events
+        .iter()
+        .find(|event| event["extra"] == "missing_tools")
+        .expect("the need's event");
+    assert_eq!(asked["userAgent"], "acme-agent/2.1.0 (cli)");
+}
+
+#[tokio::test]
+async fn over_http_the_user_agent_stands_beside_the_client_that_named_itself() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let server = instrument(Desk::default(), &lsquare, InstrumentOptions::new());
+    let url = http(
+        move || server.clone(),
+        StreamableHttpServerConfig::default(),
+    )
+    .await;
+    let (session, _) = post(&url, None, initialize()).await;
+    let session = session.expect("the server starts a session");
+    let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    post(&url, Some(&session), ready).await;
+    post_as(&url, Some(&session), Some(b"node"), search(2)).await;
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["client"]["name"], "http-app");
+    assert_eq!(events[0]["userAgent"], "node");
+}
+
+#[tokio::test]
+async fn the_user_agent_is_before_sends_to_change_and_stays_out_of_limited_diagnostics() {
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| {
+        options.before_send(|mut event| {
+            assert_eq!(
+                event.get("userAgent"),
+                Some(&json!("acme-agent/2.1.0 (cli)"))
+            );
+            if event.get("input").is_some_and(|input| input["q"] == "q1") {
+                event.insert("userAgent", "acme-agent");
+            } else {
+                event.remove("userAgent");
+            }
+            Some(event)
+        })
+    });
+    let server = instrument(Desk::default(), &lsquare, InstrumentOptions::new());
+    let url = http(move || server.clone(), sessionless()).await;
+    for id in [1, 2] {
+        post_as(&url, None, Some(AGENT), search(id)).await;
+    }
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        let kept = (event["input"]["q"] == "q1").then(|| json!("acme-agent"));
+        assert_eq!(event.get("userAgent"), kept.as_ref(), "{event}");
+    }
+
+    let ingestion = Ingestion::accepting().await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let options = InstrumentOptions::new().identify(|_| async { Err(IdentifyError::new()) });
+    let server = instrument(Desk::default(), &lsquare, options);
+    let url = http(move || server.clone(), sessionless()).await;
+    post_as(&url, None, Some(AGENT), search(1)).await;
+    settled(&lsquare).await;
+    let events = ingestion.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["identity"], "failed");
+    assert!(events[0].get("userAgent").is_none(), "{}", events[0]);
 }
 
 // Whose session a call is in.

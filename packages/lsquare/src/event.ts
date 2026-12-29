@@ -82,6 +82,8 @@ export interface CallRecord {
   turnRef?: string
   server?: unknown
   client?: unknown
+  /** The HTTP request's `User-Agent`, as it was sent. */
+  userAgent?: unknown
   protocolVersion?: unknown
   sessionId?: string
   sessionSource?: 'sent' | 'issued' | 'protocol'
@@ -121,7 +123,7 @@ export interface ToolsRecord {
 }
 
 const RECORD_FIELDS = [
-  'callId', 'capturedAt', 'toolName', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'emptyResult', 'status', 'durationMs', 'ids', 'turnRef', 'server', 'client', 'protocolVersion',
+  'callId', 'capturedAt', 'toolName', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'emptyResult', 'status', 'durationMs', 'ids', 'turnRef', 'server', 'client', 'userAgent', 'protocolVersion',
   'sessionId', 'sessionSource', 'input', 'result', 'error', 'round', 'task', 'intent', 'extra', 'agent', 'metadata', 'diagnostics',
 ] as const
 const TURN_REF = /^k\/[0-9a-f]{64}$/
@@ -545,6 +547,7 @@ interface ShapedCall {
   inputNames?: string[]
   undeclaredInputs?: number
   emptyResult?: boolean
+  userAgent?: Shaped
   agent?: ShapedTurn
   metadata?: Record<string, string | number | boolean | null>
 }
@@ -626,9 +629,10 @@ function errorFields(fields: Record<string, unknown>, state: ShapeState, notes: 
 /**
  * Shaped in a fixed order, which the scan budget makes part of the result: the intent and error
  * first, as the smallest and most telling, then the input, the agent's turn and the result. The
- * tool's description and the server's instructions come last, in that order: they are the same on
- * every call, so they never take budget from what only this call has. Oversized metadata drops the
- * event, as for a turn, unless it's diagnostics, which leave it out.
+ * tool's description, the server's instructions and the request's User-Agent come last, in that
+ * order: they are the same on every call, or on every call of a client, so they never take budget
+ * from what only this call has. Oversized metadata drops the event, as for a turn, unless it's
+ * diagnostics, which leave it out.
  */
 function shapeCall(
   record: CallRecord,
@@ -689,6 +693,10 @@ function shapeCall(
     const instructions = field('serverInstructions', () => shapeText(record.serverInstructions, LIMITS.instructions, state, notes, 'serverInstructions'))
     if (instructions !== undefined) shaped.serverInstructions = instructions
   }
+  if (record.userAgent !== undefined) {
+    const userAgent = field('userAgent', () => shapeText(record.userAgent, LIMITS.userAgent, state, notes, 'userAgent'))
+    if (userAgent !== undefined) shaped.userAgent = userAgent
+  }
   // identify's metadata, merged with that of the capture() inside the call, which wins per key.
   // Each is read within the budget, and the merged result must fit it too: a value one replaces
   // doesn't count.
@@ -721,7 +729,7 @@ function metadataSize(metadata: Metadata): number {
  * when the message is left out; the agent part keeps its turnId, which the call's turnRef is from.
  */
 function reshapeCall(out: Record<string, unknown>, draft: Draft, state: ShapeState, notes: Notes): ShapedCall | 'too_large' {
-  const input = readFields(out, ['input', 'result', 'error', 'intent', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'emptyResult', 'agent', 'metadata', 'task', 'client', 'server', 'protocolVersion'], true)
+  const input = readFields(out, ['input', 'result', 'error', 'intent', 'toolDescription', 'serverInstructions', 'inputNames', 'undeclaredInputs', 'emptyResult', 'agent', 'metadata', 'task', 'client', 'server', 'userAgent', 'protocolVersion'], true)
   const shaped: ShapedCall = blank({ fixed: blank() })
   const field = <T>(name: string, run: () => T) => shapeField(state, notes, name, run)
   shapeInputNames(input.inputNames, input.undeclaredInputs, shaped)
@@ -772,6 +780,10 @@ function reshapeCall(out: Record<string, unknown>, draft: Draft, state: ShapeSta
   if (input.serverInstructions != null) {
     const instructions = field('serverInstructions', () => shapeText(input.serverInstructions, LIMITS.instructions, state, notes, 'serverInstructions'))
     if (instructions !== undefined) shaped.serverInstructions = instructions
+  }
+  if (input.userAgent != null) {
+    const userAgent = field('userAgent', () => shapeText(input.userAgent, LIMITS.userAgent, state, notes, 'userAgent'))
+    if (userAgent !== undefined) shaped.userAgent = userAgent
   }
   const metadata = metadataValue(input.metadata, notes, { remaining: METADATA_BUDGET })
   if (metadata === 'too_large') {
@@ -942,6 +954,7 @@ function callEvent(identity: Record<string, unknown>, shaped: ShapedCall, redact
   if (shaped.intent !== undefined) put(event, 'intent', text(shaped.intent))
   if (shaped.toolDescription !== undefined) put(event, 'toolDescription', text(shaped.toolDescription))
   if (shaped.serverInstructions !== undefined) put(event, 'serverInstructions', text(shaped.serverInstructions))
+  if (shaped.userAgent !== undefined) put(event, 'userAgent', text(shaped.userAgent))
   if (shaped.task !== undefined) put(event, 'task', { id: text(shaped.task.id), status: text(shaped.task.status) })
   if (shaped.agent !== undefined) put(event, 'agent', finishTurnFields(shaped.agent, redactor, all))
   if (shaped.metadata) put(event, 'metadata', finishMetadata(shaped.metadata, redactor, all) as Metadata)

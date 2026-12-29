@@ -1401,6 +1401,7 @@ interface Running extends Asked {
   instructions: string | undefined
   /** Who called and how, read when the call arrived: a reconnect meanwhile doesn't change them. */
   client: unknown
+  userAgent: string | undefined
   protocolVersion: unknown
   /** The call brings what an earlier round asked for. */
   continued: boolean
@@ -1617,6 +1618,7 @@ function start(state: Instrumented, prepared: Prepared, extra: unknown, arrived:
     // The server's, whichever tool is called: get_more_tools' calls carry them too.
     instructions: state.options.instructions ? instructionsOf(state) : undefined,
     client: clientInfo(state.low, request, extra),
+    userAgent: userAgent(extra),
     protocolVersion: version,
     continued: continued(request, extra),
     protocolSession: prepared.grouping ? protocolSession(state, version, extra, connection) : undefined,
@@ -2150,6 +2152,7 @@ function buildRecord(
   const server = declared(low, '_serverInfo')
   if (server !== undefined) record.server = server
   if (call.client !== undefined) record.client = call.client
+  if (call.userAgent !== undefined) record.userAgent = call.userAgent
   if (call.protocolVersion !== undefined) record.protocolVersion = call.protocolVersion
   if (call.session) {
     // Tied to what identify gave, the same on every call of a conversation. capture()'s IDs stand in
@@ -2374,17 +2377,26 @@ function protocolVersion(state: Instrumented, request: unknown, extra: unknown):
   if (typeof fromEnvelope === 'string') return fromEnvelope
   const fromMeta = declared(metaOf(request), PROTOCOL_VERSION_KEY)
   if (typeof fromMeta === 'string') return fromMeta
-  const fromHeader = versionHeader(extra)
+  const fromHeader = requestHeader(extra, 'mcp-protocol-version')
   if (fromHeader !== undefined) return fromHeader
   if (state.protocolVersion !== undefined) return state.protocolVersion
   const negotiated = declared(state.low, '_negotiatedProtocolVersion')
   return typeof negotiated === 'string' ? negotiated : undefined
 }
 
-/** The `MCP-Protocol-Version` header: SDK 2.x hands handlers the HTTP request, SDK 1.x its headers. */
-function versionHeader(extra: unknown): string | undefined {
+/**
+ * The request's `User-Agent`, over HTTP: on a stateless server, all that says which app calls when
+ * its client is on a protocol version before 2026-07-28. Kept apart from `client`, which a client
+ * says of itself: this can name its HTTP library.
+ */
+function userAgent(extra: unknown): string | undefined {
+  return requestHeader(extra, 'user-agent') || undefined
+}
+
+/** One of the HTTP request's headers: SDK 2.x hands handlers the request, SDK 1.x its headers. */
+function requestHeader(extra: unknown, name: string): string | undefined {
   for (const headers of [declared(declared(declared(extra, 'http'), 'req'), 'headers'), declared(contextField(extra, 'requestInfo'), 'headers')]) {
-    const value = header(headers, 'mcp-protocol-version')
+    const value = header(headers, name)
     // Older SDK 1.x Node transports give a header sent twice as a list: which one was meant can't be told.
     if (typeof value === 'string') return value
   }

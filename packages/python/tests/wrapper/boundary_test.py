@@ -276,6 +276,9 @@ class _Slow:
     def client(self) -> Any:
         return None
 
+    def user_agent(self) -> Any:
+        return None
+
     def version(self) -> Any:
         return "2025-11-25"
 

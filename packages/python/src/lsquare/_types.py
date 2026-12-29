@@ -128,6 +128,9 @@ class ToolCallEvent(EventBase, total=False):
     toolName: str
     server: Named
     client: Named
+    #: The HTTP request's ``User-Agent``, cut at 200 characters: what sent the call, for a client
+    #: that gave no name. It can be an HTTP library's, so it never fills ``client``.
+    userAgent: str
     protocolVersion: str
     sessionId: str
     sessionSource: SessionSource
