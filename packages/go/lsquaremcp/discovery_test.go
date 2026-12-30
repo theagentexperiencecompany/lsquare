@@ -702,12 +702,18 @@ func TestNoValueIsSent(t *testing.T) {
 	if strings.Contains(sent, "canary") {
 		t.Errorf("a value was sent: %s", sent)
 	}
+	// Each call's event is sent on its own, so they can arrive in either order.
 	calls := h.of("tool_call")
-	if len(calls) != 2 || asJSON(calls[0]["inputNames"]) != `["token","query"]` || calls[0]["input"] != nil || calls[0]["undeclaredInputs"] != nil {
+	byTool := map[any]map[string]any{}
+	for _, call := range calls {
+		byTool[call["toolName"]] = call
+	}
+	first, second := byTool["search_orders"], byTool["update_order"]
+	if len(calls) != 2 || asJSON(first["inputNames"]) != `["token","query"]` || first["input"] != nil || first["undeclaredInputs"] != nil {
 		t.Errorf("the first call: %s", asJSON(calls))
 	}
-	if asJSON(calls[1]["inputNames"]) != `["id"]` || calls[1]["undeclaredInputs"] != float64(2) {
-		t.Errorf("the second call: %s", asJSON(calls[1]))
+	if asJSON(second["inputNames"]) != `["id"]` || second["undeclaredInputs"] != float64(2) {
+		t.Errorf("the second call: %s", asJSON(second))
 	}
 }
 
