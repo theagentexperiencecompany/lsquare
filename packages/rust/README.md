@@ -610,11 +610,14 @@ written as JavaScript writes them; one too large for a double is then sent as `n
 | `logger` | standard error | Where the SDK's own lines go. But for the lines `Client::new` and `instrument()` write as you call them, it is called from the thread `on_error` has, never on a tool's path |
 | `max_queue_events`, `max_queue_bytes` | 10,000 and 10 MB | Past either, the oldest events not yet in a request are dropped (`queue_full`) |
 
-An event is sent up to 3 times: a network error, a 429 or a 5xx is retried after a random share of
-a delay that doubles (250 ms, 500 ms, capped at 5 s), or after `Retry-After`, up to 30 s. Any other
-status isn't retried, and a redirect is never followed, so the key can't go elsewhere. When the
-project's daily limit is reached, the client reports it once (`quota_exceeded`), drops events until
-the limit resets, and checks every 15 minutes whether it was raised.
+A network error or a 5xx is retried up to `max_attempts` times (3 by default) after a random share
+of a delay that doubles (250 ms, 500 ms, capped at 5 s), or after `Retry-After`, up to 30 s. A 429
+pauses sending across the client for `Retry-After` plus up to 50% jitter (capped at 30 s), or a
+short backoff without one, so queued events coalesce into larger batches; 429s have their own retry
+limit (10 retries by default when `max_attempts` is above 1, never counted against `max_attempts`).
+Any other status isn't retried, and a redirect is never followed, so the key can't go elsewhere.
+When the project's daily limit is reached, the client reports it once (`quota_exceeded`), drops
+events until the limit resets, and checks every 15 minutes whether it was raised.
 
 ## Not yet supported
 

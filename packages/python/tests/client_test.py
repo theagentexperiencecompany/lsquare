@@ -2899,3 +2899,256 @@ def test_record_builds_a_tool_call_event() -> None:
 @pytest.mark.parametrize("value", ["", "x" * 600, 12])
 def test_internal_valid_id(value: Any) -> None:
     assert client()._lsquare_internal().valid_id(value) is False
+
+
+# -- Rate limiting (429) --------------------------------------------------------------------------
+
+
+def test_rate_limit_delay_adds_jitter_and_caps() -> None:
+    assert lsquare_client._rate_limit_delay(1, 0, 0.9) == (0, 0)
+    assert lsquare_client._rate_limit_delay(1, 1_000, 0.0) == (1_000, 1_000)
+    assert lsquare_client._rate_limit_delay(1, 1_000, 1.0) == (1_500, 1_000)
+    assert lsquare_client._rate_limit_delay(1, 10_000, 0.5) == (12_500, 10_000)
+    assert lsquare_client._rate_limit_delay(1, 120_000, 0.8) == (30_000, 30_000)
+    assert lsquare_client._rate_limit_delay(1, None, 0.0) == (125, 125)
+    assert lsquare_client._rate_limit_delay(1, None, 1.0) == (250, 125)
+    assert lsquare_client._rate_limit_delay(6, None, 0.5) == (3_750, 2_500)
+
+
+def test_rate_limit_pauses_client_and_coalesces_with_jitter() -> None:
+    first = threading.Event()
+    calls: list[list[dict[str, Any]]] = []
+    times: list[float] = []
+
+    def respond(events: list[dict[str, Any]]) -> Reply:
+        calls.append(events)
+        times.append(time.monotonic())
+        if not first.is_set():
+            first.set()
+            return Reply(429, "1", "")
+        return Reply(200, None, ack(*[event["eventId"] for event in events]))
+
+    transport = FakeTransport(respond)
+    lsquare = client(transport, _random=lambda: 0.5)
+    lsquare.capture(turn(0))
+    assert eventually(first.is_set)
+
+    # Captured during the 1 s + 0.5 * 50% (1.25 s) pause: flush() returns promptly.
+    lsquare.capture(turn(1))
+    started = time.monotonic()
+    result = lsquare.flush(timeout_ms=400)
+    assert result.pending == 2
+    assert time.monotonic() - started < 0.35
+    assert len(calls) == 1
+
+    result = lsquare.flush(timeout_ms=3_000)
+    assert result.sent == 2 and result.failed == 0
+    assert len(calls) == 2
+    assert [e["conversationId"] for e in calls[1]] == ["conv-0", "conv-1"]
+    assert 1.15 <= times[1] - times[0] < 2.5
+    lsquare.shutdown(timeout_ms=0)
+
+
+def test_rate_limit_does_not_consume_max_attempts_and_caps_retries() -> None:
+    seen = [0]
+
+    def mixed(events: list[dict[str, Any]]) -> Reply:
+        seen[0] += 1
+        if seen[0] <= 3:
+            return Reply(429, "0", "")
+        if seen[0] == 4:
+            return Reply(500, None, "")
+        return Reply(200, None, ack(*[event["eventId"] for event in events]))
+
+    transport = FakeTransport(mixed)
+    lsquare = client(transport, _max_attempts=2)
+    lsquare.capture(turn(0))
+    result = lsquare.flush(timeout_ms=3_000)
+    assert result.failed == 0 and result.pending == 0
+    assert eventually(lambda: len(transport.requests) == 5)
+    lsquare.shutdown(timeout_ms=0)
+
+    recorder = Recorder()
+    forever = FakeTransport(lambda events: Reply(429, "0", ""))
+    lsquare2 = client(forever, recorder)
+    lsquare2.capture(turn(1))
+    result2 = lsquare2.flush(timeout_ms=3_000)
+    assert result2.sent == 0 and result2.pending == 0
+    assert eventually(lambda: len(forever.requests) == 11)
+    assert recorder.wait_for(lambda: any(e.code == "send_failed" and e.status == 429 and e.message == "LSquare answered 429 after 11 attempts." for e in recorder.errors))
+    lsquare2.shutdown(timeout_ms=0)
+
+    recorder3 = Recorder()
+    once = FakeTransport(lambda events: Reply(429, "0", ""))
+    lsquare3 = client(once, recorder3, _max_attempts=1)
+    lsquare3.capture(turn(2))
+    result3 = lsquare3.flush(timeout_ms=2_000)
+    assert result3.sent == 0 and result3.pending == 0
+    assert eventually(lambda: len(once.requests) == 1)
+    assert recorder3.wait_for(lambda: any(e.code == "send_failed" and e.status == 429 and e.message == "LSquare answered 429 after 1 attempts." for e in recorder3.errors))
+    lsquare3.shutdown(timeout_ms=0)
+
+
+def test_shutdown_cancels_rate_limit_pause() -> None:
+    transport = FakeTransport(lambda events: Reply(429, "1", ""))
+    lsquare = client(transport)
+    lsquare.capture(turn(0))
+    assert eventually(lambda: len(transport.requests) == 1)
+    result = lsquare.shutdown(timeout_ms=50)
+    assert result.failed == 1
+    time.sleep(1.1)
+    assert len(transport.requests) == 1
+
+
+def test_retried_batch_stays_together_in_one_request() -> None:
+    seen = [0]
+
+    def fail_once(events: list[dict[str, Any]]) -> Reply:
+        seen[0] += 1
+        if seen[0] == 1:
+            return Reply(503, "0", "")
+        return Reply(200, None, ack(*[event["eventId"] for event in events]))
+
+    transport = FakeTransport(fail_once)
+    recorder = Recorder()
+    lsquare = client(transport, recorder)
+    with lsquare._lock:
+        lsquare._active_requests = lsquare._max_concurrent_requests
+    for i in range(100):
+        lsquare.capture(turn(i))
+    assert eventually(lambda: len(lsquare._queued) == 100)
+    with lsquare._lock:
+        lsquare._active_requests = 0
+        lsquare._pump_requests()
+    result = lsquare.flush(timeout_ms=5_000)
+    assert result.failed == 0 and result.pending == 0
+    assert eventually(lambda: len(transport.requests) == 2 and not lsquare._live)
+    assert [len(batch) for batch in transport.requests] == [100, 100]
+    assert recorder.codes() == []
+    lsquare.shutdown(timeout_ms=0)
+
+
+def test_max_event_bytes_is_clamped_to_default() -> None:
+    from lsquare._client import DEFAULTS
+
+    clamped = LSquare(dry_run=True, max_event_bytes=512 * 1024, logger=Recorder())
+    assert clamped._max_event_bytes == DEFAULTS["max_event_bytes"]
+    clamped.shutdown(timeout_ms=0)
+    smaller = LSquare(dry_run=True, max_event_bytes=1024, logger=Recorder())
+    assert smaller._max_event_bytes == 1024
+    smaller.shutdown(timeout_ms=0)
+
+
+def test_outage_delay_uses_retry_after_as_floor_and_caps() -> None:
+    from lsquare._client import RETRY_AFTER_CAP_MS, _outage_delay
+
+    assert _outage_delay(1, None, 0.0) == (500.0, 500.0)
+    assert _outage_delay(1, None, 1.0) == (1_000.0, 500.0)
+    assert _outage_delay(1, 0.0, 0.0) == (500.0, 500.0)
+    assert _outage_delay(3, 1_000.0, 0.0) == (2_000.0, 2_000.0)
+    assert _outage_delay(3, 1_000.0, 1.0) == (4_000.0, 2_000.0)
+    assert _outage_delay(1, 10_000.0, 0.5) == (10_000.0, 10_000.0)
+    assert _outage_delay(6, 120_000.0, 1.0) == (float(RETRY_AFTER_CAP_MS), float(RETRY_AFTER_CAP_MS))
+
+
+def test_shutdown_waits_out_429_pause_and_late_429_honors_retry_after() -> None:
+    seen = [0]
+
+    def one_429(events: list[dict[str, Any]]) -> Reply:
+        seen[0] += 1
+        if seen[0] == 1:
+            return Reply(429, "1", "")
+        return Reply(200, None, ack(*[event["eventId"] for event in events]))
+
+    transport = FakeTransport(one_429)
+    lsquare = client(transport)
+    lsquare.capture(turn(0))
+    assert eventually(lambda: seen[0] == 1)
+    result = lsquare.shutdown(timeout_ms=4_000)
+    assert result.sent == 1 and result.failed == 0
+    assert seen[0] == 2
+
+    gate = threading.Event()
+    late_seen = [0]
+
+    def late_429(events: list[dict[str, Any]]) -> Reply:
+        late_seen[0] += 1
+        if late_seen[0] == 1:
+            gate.wait(5)
+        return Reply(429, "2", "")
+
+    transport2 = FakeTransport(late_429)
+    lsquare2 = client(transport2)
+    lsquare2.capture(turn(1))
+    assert eventually(lambda: late_seen[0] == 1)
+    done: list[Any] = []
+    closer = threading.Thread(target=lambda: done.append(lsquare2.shutdown(timeout_ms=300)))
+    closer.start()
+    time.sleep(0.05)
+    gate.set()
+    closer.join(timeout=5)
+    assert done and done[0].failed == 1
+    assert late_seen[0] == 1
+
+
+def test_outage_circuit_breaker_and_poison_rotation() -> None:
+    down = [True]
+
+    def flaky(events: list[dict[str, Any]]) -> Reply:
+        if down[0]:
+            return Reply(503, "1", "")
+        return Reply(200, None, ack(*[event["eventId"] for event in events]))
+
+    transport = FakeTransport(flaky)
+    lsquare = client(transport, _max_attempts=1)
+    for i in range(3):
+        lsquare.capture(turn(i))
+        time.sleep(0.05)
+    assert eventually(lambda: len(transport.requests) == 3)
+    lsquare.capture(turn(99))
+    time.sleep(0.15)
+    assert len(transport.requests) == 3
+    down[0] = False
+    result = lsquare.shutdown(timeout_ms=4_000)
+    assert result.sent == 1 and result.failed == 0
+
+    healthy_sent = [False]
+    poison_hits = [0]
+
+    def poison_handler(events: list[dict[str, Any]]) -> Reply:
+        if any(e.get("question") == "poison" for e in events):
+            poison_hits[0] += 1
+            return Reply(500, "0", "")
+        healthy_sent[0] = True
+        return Reply(200, None, ack(*[event["eventId"] for event in events]))
+
+    transport2 = FakeTransport(poison_handler)
+    lsquare2 = client(transport2, _max_attempts=4)
+    lsquare2.capture(turn(10, question="poison"))
+    time.sleep(1.2)
+    lsquare2.capture(turn(11, question="healthy"))
+    lsquare2.flush(timeout_ms=5_000)
+    assert healthy_sent[0]
+    assert poison_hits[0] >= 3
+    lsquare2.shutdown(timeout_ms=0)
+
+
+def test_outage_trial_429_hands_off_to_rate_limit_pause() -> None:
+    seen = [0]
+
+    def handoff(events: list[dict[str, Any]]) -> Reply:
+        seen[0] += 1
+        if seen[0] <= 3:
+            return Reply(503, "0", "")
+        if seen[0] == 4:
+            return Reply(429, "1", "")
+        return Reply(200, None, ack(*[event["eventId"] for event in events]))
+
+    transport = FakeTransport(handoff)
+    lsquare = client(transport, _max_attempts=4)
+    lsquare.capture(turn(0))
+    time.sleep(1.2)
+    lsquare.capture(turn(1))
+    result = lsquare.flush(timeout_ms=6_000)
+    assert result.pending == 0
+    lsquare.shutdown(timeout_ms=0)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -1111,6 +1112,11 @@ func TestATransportThatEndsItsGoroutineIsANetworkError(t *testing.T) {
 	c := New(Options{APIKey: "k", Endpoint: "https://ingest.example.com", DryRun: DryRunOff, OnError: reported.onError,
 		HTTPClient: &http.Client{Transport: transport}, MaxConcurrentRequests: 1, MaxAttempts: 1})
 	for i := 0; i < 40; i++ {
+		c.mu.Lock()
+		c.outageFailures = 0
+		c.outageLevel = 0
+		c.clearPause()
+		c.mu.Unlock()
 		record(c, fmt.Sprint(i), "ok")
 		if result := flush(t, c); result.Pending != 0 {
 			t.Fatalf("event %d: flush gave %+v", i, result)
@@ -1775,4 +1781,445 @@ func TestShutdownFromAHookWithACancelledContextDoesntWait(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Shutdown never returned")
 	}
+}
+
+func TestRateLimitDelay(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		rateLimits int
+		after      time.Duration
+		hasAfter   bool
+		random     float64
+		wantDelay  time.Duration
+		wantBase   time.Duration
+	}{
+		{"retry-after 0", 1, 0, true, 0.9, 0, 0},
+		{"retry-after 1s no jitter", 1, time.Second, true, 0.0, time.Second, time.Second},
+		{"retry-after 1s max jitter", 1, time.Second, true, 1.0, 1500 * time.Millisecond, time.Second},
+		{"retry-after 10s mid jitter", 1, 10 * time.Second, true, 0.5, 12500 * time.Millisecond, 10 * time.Second},
+		{"retry-after 120s capped", 1, 120 * time.Second, true, 0.8, 30 * time.Second, 30 * time.Second},
+		{"missing retry-after first", 1, 0, false, 0.0, 125 * time.Millisecond, 125 * time.Millisecond},
+		{"missing retry-after first max", 1, 0, false, 1.0, 250 * time.Millisecond, 125 * time.Millisecond},
+		{"missing retry-after sixth capped", 6, 0, false, 0.5, 3750 * time.Millisecond, 2500 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			delay, base := rateLimitDelay(test.rateLimits, test.after, test.hasAfter, test.random)
+			if delay != test.wantDelay || base != test.wantBase {
+				t.Errorf("got (%v, %v), want (%v, %v)", delay, base, test.wantDelay, test.wantBase)
+			}
+		})
+	}
+}
+
+func TestRateLimitPausesClientAndCoalesces(t *testing.T) {
+	in := newIngestion(t)
+	in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+		if n == 1 {
+			return 429, http.Header{"Retry-After": {"1"}}, "slow down"
+		}
+		return 200, nil, accept(events)
+	}
+	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) {}})
+	defer c.Shutdown(context.Background())
+
+	record(c, "first", "ok")
+	for len(in.received()) == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Captured during the pause: held back, and Flush returns promptly.
+	record(c, "second", "ok")
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	if result := c.Flush(ctx); result.Pending != 2 || time.Since(started) > 300*time.Millisecond {
+		t.Fatalf("flush during pause gave %+v in %v", result, time.Since(started))
+	}
+	if got := len(in.received()); got != 1 {
+		t.Fatalf("expected 1 request during pause, got %d", got)
+	}
+
+	// Once the pause expires, both events leave together in one batch.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel2()
+	if result := c.Flush(ctx2); result.Pending != 0 || result.Failed != 0 {
+		t.Fatalf("flush after pause gave %+v", result)
+	}
+	requests := in.received()
+	if len(requests) != 2 || len(requests[1].events) != 2 {
+		t.Fatalf("expected 2 requests with 2 coalesced events in the second, got %d requests (%v)", len(requests), requests)
+	}
+}
+
+func TestRateLimitDoesNotConsumeMaxAttempts(t *testing.T) {
+	t.Run("429 does not consume MaxAttempts", func(t *testing.T) {
+		in := newIngestion(t)
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			if n <= 3 {
+				return 429, http.Header{"Retry-After": {"0"}}, "slow down"
+			}
+			if n == 4 {
+				return 500, nil, "boom"
+			}
+			return 200, nil, accept(events)
+		}
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 2, OnError: func(*Error, *Event) {}})
+		defer c.Shutdown(context.Background())
+		record(c, "ok", "ok")
+		if result := flush(t, c); result.Sent != 1 || result.Failed != 0 {
+			t.Fatalf("got %+v", result)
+		}
+		if got := len(in.received()); got != 5 {
+			t.Fatalf("got %d requests, want 5", got)
+		}
+	})
+
+	t.Run("permanent 429 hits safety cap", func(t *testing.T) {
+		in := newIngestion(t)
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			return 429, http.Header{"Retry-After": {"0"}}, "slow down"
+		}
+		var reported problems
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: reported.onError})
+		defer c.Shutdown(context.Background())
+		record(c, "cap", "ok")
+		if result := flush(t, c); result.Failed != 1 {
+			t.Fatalf("got %+v", result)
+		}
+		if got := len(in.received()); got != 11 {
+			t.Fatalf("got %d requests, want 11", got)
+		}
+		err := reported.first(t)
+		if err.Code != CodeSendFailed || err.Status != 429 || err.Message != "LSquare answered 429 after 11 attempts." {
+			t.Fatalf("got %+v", err)
+		}
+	})
+
+	t.Run("MaxAttempts 1 disables 429 retries", func(t *testing.T) {
+		in := newIngestion(t)
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			return 429, http.Header{"Retry-After": {"0"}}, "slow down"
+		}
+		var reported problems
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 1, OnError: reported.onError})
+		defer c.Shutdown(context.Background())
+		record(c, "once", "ok")
+		if result := flush(t, c); result.Failed != 1 {
+			t.Fatalf("got %+v", result)
+		}
+		if got := len(in.received()); got != 1 {
+			t.Fatalf("got %d requests, want 1", got)
+		}
+		err := reported.first(t)
+		if err.Code != CodeSendFailed || err.Status != 429 || err.Message != "LSquare answered 429 after 1 attempts." {
+			t.Fatalf("got %+v", err)
+		}
+	})
+}
+
+func TestBuildBatchBodyExactCapacity(t *testing.T) {
+	single := [][]byte{[]byte(`{"eventId":"1"}`)}
+	got := buildBatchBody(single, len(single[0]))
+	want := `{"events":[{"eventId":"1"}]}`
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if cap(got) != len(got) {
+		t.Fatalf("cap(got)=%d, len(got)=%d", cap(got), len(got))
+	}
+
+	multi := [][]byte{[]byte(`{"eventId":"1"}`), []byte(`{"eventId":"2"}`), []byte(`{"eventId":"3"}`)}
+	total := 0
+	for _, item := range multi {
+		total += len(item)
+	}
+	got = buildBatchBody(multi, total)
+	want = `{"events":[{"eventId":"1"},{"eventId":"2"},{"eventId":"3"}]}`
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if cap(got) != len(got) {
+		t.Fatalf("cap(got)=%d, len(got)=%d", cap(got), len(got))
+	}
+}
+
+func TestOutageDelayUsesRetryAfterAsFloorAndCaps(t *testing.T) {
+	delay, base := outageDelay(1, 0, false, 0)
+	if delay != 500*time.Millisecond || base != 500*time.Millisecond {
+		t.Fatalf("got (%v, %v)", delay, base)
+	}
+	delay, base = outageDelay(1, 0, true, 0)
+	if delay != 500*time.Millisecond || base != 500*time.Millisecond {
+		t.Fatalf("Retry-After: 0 zeroed backoff: got (%v, %v)", delay, base)
+	}
+	delay, base = outageDelay(3, time.Second, true, 0)
+	if delay != 2*time.Second || base != 2*time.Second {
+		t.Fatalf("Retry-After: 1 pinned level 3: got (%v, %v)", delay, base)
+	}
+	delay, base = outageDelay(1, 10*time.Second, true, 0.5)
+	if delay != 10*time.Second || base != 10*time.Second {
+		t.Fatalf("Retry-After: 10 ignored: got (%v, %v)", delay, base)
+	}
+	delay, base = outageDelay(6, 120*time.Second, true, 1)
+	if delay != retryAfterCap || base != retryAfterCap {
+		t.Fatalf("cap broken: got (%v, %v)", delay, base)
+	}
+}
+
+func TestShutdownDuring429PauseAndLate429(t *testing.T) {
+	t.Run("shutdown waits out 429 pause and delivers", func(t *testing.T) {
+		in := newIngestion(t)
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			if n == 1 {
+				return 429, http.Header{"Retry-After": {"1"}}, "slow"
+			}
+			return 200, nil, accept(events)
+		}
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff})
+		record(c, "s1", "ok")
+		time.Sleep(100 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		result := c.Shutdown(ctx)
+		if result.Sent != 1 || result.Failed != 0 {
+			t.Fatalf("got %+v, requests=%d", result, len(in.received()))
+		}
+		if len(in.received()) != 2 {
+			t.Fatalf("got %d requests, want 2", len(in.received()))
+		}
+	})
+
+	t.Run("429 arriving after shutdown started still honors Retry-After", func(t *testing.T) {
+		in := newIngestion(t)
+		gate := make(chan struct{})
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			if n == 1 {
+				<-gate
+			}
+			return 429, http.Header{"Retry-After": {"2"}}, "slow"
+		}
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) {}})
+		record(c, "late", "ok")
+		time.Sleep(50 * time.Millisecond)
+		done := make(chan FlushResult, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			done <- c.Shutdown(ctx)
+		}()
+		close(gate)
+		result := <-done
+		if result.Failed != 1 {
+			t.Fatalf("got %+v", result)
+		}
+		if got := len(in.received()); got != 1 {
+			t.Fatalf("got %d requests, want 1", got)
+		}
+	})
+}
+
+func TestOutageCircuitBreaker(t *testing.T) {
+	t.Run("protects queued events and recovers on trial 200", func(t *testing.T) {
+		in := newIngestion(t)
+		var down atomic.Bool
+		down.Store(true)
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			if down.Load() {
+				return 503, http.Header{"Retry-After": {"1"}}, "down"
+			}
+			return 200, nil, accept(events)
+		}
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 1})
+		for i := 0; i < 3; i++ {
+			record(c, "f"+fmt.Sprintf("%d", i), "ok")
+			time.Sleep(50 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if got := len(in.received()); got != 3 {
+			t.Fatalf("got %d requests before recovery, want 3", got)
+		}
+		record(c, "saved", "ok")
+		time.Sleep(150 * time.Millisecond)
+		if got := len(in.received()); got != 3 {
+			t.Fatalf("breaker did not hold saved event: got %d requests", got)
+		}
+		down.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		result := c.Shutdown(ctx)
+		if result.Sent != 1 || result.Failed != 0 {
+			t.Fatalf("got %+v", result)
+		}
+	})
+
+	t.Run("poison event moves to back on failed trial", func(t *testing.T) {
+		in := newIngestion(t)
+		var poisonHits atomic.Int32
+		var healthySent atomic.Bool
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			for _, e := range events {
+				if e["toolName"] == "poison" {
+					poisonHits.Add(1)
+					return 500, http.Header{"Retry-After": {"0"}}, "boom"
+				}
+			}
+			healthySent.Store(true)
+			return 200, nil, accept(events)
+		}
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 4})
+		defer c.Shutdown(context.Background())
+		record(c, "p1", "poison")
+		time.Sleep(1200 * time.Millisecond)
+		record(c, "h1", "healthy")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c.Flush(ctx)
+		if !healthySent.Load() {
+			t.Fatalf("healthy event blocked by poison event (poisonHits=%d)", poisonHits.Load())
+		}
+	})
+
+	t.Run("trial receiving 429 closes breaker and hands off to 429 pause", func(t *testing.T) {
+		in := newIngestion(t)
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			if n <= 3 {
+				return 503, http.Header{"Retry-After": {"0"}}, "down"
+			}
+			if n == 4 {
+				return 429, http.Header{"Retry-After": {"1"}}, "rate"
+			}
+			return 200, nil, accept(events)
+		}
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 4})
+		defer c.Shutdown(context.Background())
+		record(c, "t1", "ok")
+		time.Sleep(1200 * time.Millisecond)
+		record(c, "t2", "ok")
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		if result := c.Flush(ctx); result.Pending != 0 || result.Failed != 0 {
+			t.Fatalf("got %+v", result)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDefaultTransportPoolAndOwnership(t *testing.T) {
+	t.Run("reuses HTTP/1.1 connections across concurrent bursts and closes them on Shutdown", func(t *testing.T) {
+		const waves = 4
+		const perWave = 4
+		var newConns, closedConns atomic.Int64
+		var count atomic.Int64
+		entered := make(chan struct{}, waves*perWave)
+		releases := make([]chan struct{}, waves)
+		for i := range releases {
+			releases[i] = make(chan struct{})
+		}
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Events []map[string]any `json:"events"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			n := int(count.Add(1))
+			wave := (n - 1) / perWave
+			entered <- struct{}{}
+			if wave < len(releases) {
+				<-releases[wave]
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, accept(body.Events))
+		}))
+		srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				newConns.Add(1)
+			case http.StateClosed:
+				closedConns.Add(1)
+			}
+		}
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		c := New(Options{APIKey: "k", Endpoint: srv.URL, DryRun: DryRunOff, MaxConcurrentRequests: perWave})
+		if c.ownTransport == nil {
+			t.Fatal("expected SDK to clone http.DefaultTransport")
+		}
+		if c.ownTransport.MaxIdleConnsPerHost < perWave {
+			t.Fatalf("MaxIdleConnsPerHost = %d, want >= %d", c.ownTransport.MaxIdleConnsPerHost, perWave)
+		}
+		if !c.ownTransport.ForceAttemptHTTP2 {
+			t.Fatal("expected ForceAttemptHTTP2 to remain true on cloned transport")
+		}
+		for w := range waves {
+			for i := range perWave {
+				record(c, fmt.Sprintf("w%d-e%d", w, i), "ok")
+				select {
+				case <-entered:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("wave %d request %d never reached server", w, i)
+				}
+			}
+			close(releases[w])
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			res := c.Flush(ctx)
+			cancel()
+			if res.Pending != 0 || res.Failed != 0 {
+				t.Fatalf("wave %d flush gave %+v", w, res)
+			}
+		}
+		if got := newConns.Load(); got > perWave {
+			t.Fatalf("opened %d TCP connections across %d bursts of %d, want <= %d", got, waves, perWave, perWave)
+		}
+		if res := c.Shutdown(context.Background()); res.Pending != 0 || res.Failed != 0 {
+			t.Fatalf("shutdown gave %+v", res)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for closedConns.Load() < newConns.Load() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got, want := closedConns.Load(), newConns.Load(); got < want {
+			t.Fatalf("Shutdown left idle connections open: closed=%d opened=%d", got, want)
+		}
+	})
+
+	t.Run("leaves caller-provided HTTPClient untouched", func(t *testing.T) {
+		cNil := New(Options{APIKey: "k", Endpoint: "http://localhost:1", DryRun: DryRunOff, HTTPClient: &http.Client{}})
+		t.Cleanup(func() { cNil.Shutdown(context.Background()) })
+		if cNil.ownTransport != nil || cNil.http.Transport != nil {
+			t.Fatalf("expected nil Transport client to remain untouched, got own=%v transport=%v", cNil.ownTransport, cNil.http.Transport)
+		}
+		custom := &http.Transport{}
+		cCustom := New(Options{APIKey: "k", Endpoint: "http://localhost:1", DryRun: DryRunOff, HTTPClient: &http.Client{Transport: custom}})
+		t.Cleanup(func() { cCustom.Shutdown(context.Background()) })
+		if cCustom.ownTransport != nil || cCustom.http.Transport != custom {
+			t.Fatalf("expected custom Transport client to remain untouched, got own=%v transport=%v", cCustom.ownTransport, cCustom.http.Transport)
+		}
+	})
+
+	t.Run("falls back cleanly when http.DefaultTransport is wrapped", func(t *testing.T) {
+		orig := http.DefaultTransport
+		var called atomic.Int64
+		http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			called.Add(1)
+			return orig.RoundTrip(r)
+		})
+		t.Cleanup(func() { http.DefaultTransport = orig })
+
+		in := newIngestion(t)
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff})
+		t.Cleanup(func() { c.Shutdown(context.Background()) })
+		if c.ownTransport != nil || c.http.Transport != nil {
+			t.Fatalf("expected wrapped DefaultTransport not to be replaced, got own=%v transport=%v", c.ownTransport, c.http.Transport)
+		}
+		record(c, "wrapped", "ok")
+		if res := flush(t, c); res.Pending != 0 || res.Failed != 0 {
+			t.Fatalf("flush gave %+v", res)
+		}
+		if called.Load() != 1 {
+			t.Fatalf("wrapped DefaultTransport called %d times, want 1", called.Load())
+		}
+	})
 }

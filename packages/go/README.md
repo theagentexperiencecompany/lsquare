@@ -731,8 +731,11 @@ SDKs, and compare its events with the TypeScript SDK's on generated inputs.
 | `Logger` | standard error | `Info(string)` and `Warn(string)` |
 | `HTTPClient` | `http.Client{}` | Used through a copy: redirects are never followed, whatever its own policy, and its cookie jar isn't used |
 
-Events go to LSquare in batches of at most 100, and one that fails with a network error, a 429 or
-a 5xx is sent again, three times in all (`MaxAttempts`). Call `client.Shutdown(ctx)` before your process exits: it
+Events go to LSquare in batches of at most 100. A network error or a 5xx is sent again, three times
+in all (`MaxAttempts`). A 429 pauses sending across the client for `Retry-After` plus up to 50%
+jitter (capped at 30 seconds), or a short backoff without one, so queued events coalesce into
+larger batches; 429s have their own retry limit (10 retries by default when `MaxAttempts` is above
+1, never counted against `MaxAttempts`). Call `client.Shutdown(ctx)` before your process exits: it
 sends what's queued, waiting until `ctx`'s deadline, or 5 seconds (`FlushTimeout`, when that is
 longer), and drops events still waiting for `BeforeSend` or inside it. At its deadline `Flush`
 stops waiting for events, then gives `OnError` and the `Logger` up to 50 ms more to be told what

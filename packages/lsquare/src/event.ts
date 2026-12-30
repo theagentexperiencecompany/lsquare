@@ -133,6 +133,9 @@ export interface Draft {
   kind: LSquareEvent['kind']
   /** The event as `beforeSend` sees it, or as sent when there is none. */
   event: LSquareEvent
+  /** Cached compact JSON of `event` once final, and its UTF-8 byte length. */
+  json?: string
+  bytes?: number
   /** Keeps numbering across `beforeSend`. */
   redactor: Redactor
   /** Fields the hook can't change, restored from here. */
@@ -428,6 +431,9 @@ function finish(draft: Draft, final: boolean, context: Context): Built {
   // Diagnostics keep only a few small fields, whatever the full event's size.
   if (final && draft.diagnostics) {
     draft.event = diagnostics(draft)
+    const encoded = serialized(draft.event)
+    put(draft, 'json', encoded.json)
+    put(draft, 'bytes', encoded.bytes)
     return { ok: true, draft }
   }
   const event = draft.event as unknown as Record<string, unknown>
@@ -436,44 +442,50 @@ function finish(draft: Draft, final: boolean, context: Context): Built {
   if (final && Object.keys(redactor.counts).length > 0) put(event, 'redactions', { ...redactor.counts })
   if (Object.keys(notes.dropped).length > 0) put(event, 'dropped', { ...notes.dropped })
   if (notes.truncated.size > 0) put(event, 'truncated', [...notes.truncated])
-  const fits =
+  const encoded =
     draft.kind === 'tools'
       ? fitTools(draft.event as ToolsEvent, context.maxEventBytes, notes.truncated)
       : fit(event, context.maxEventBytes, draft.kind === 'turn' ? TURN_ORDER : draft.kind === 'tool_call' ? CALL_ORDER : [], notes.truncated)
   // A diagnostics event waiting for its hook is reduced after it, so its size doesn't count yet.
-  if (!fits && !draft.diagnostics) return { ok: false, code: 'too_large', paths: [] }
+  if (!encoded && !draft.diagnostics) return { ok: false, code: 'too_large', paths: [] }
+  if (encoded) {
+    put(draft, 'bytes', encoded.bytes)
+    if (final) put(draft, 'json', encoded.json)
+  }
   return { ok: true, draft }
 }
 
-/** Leaves parts out, in order, until the event's compact JSON fits. False if it never does. */
-function fit(event: Record<string, unknown>, maxBytes: number, order: string[][], truncated: Set<string>): boolean {
-  let bytes = byteSize(event)
+/** Leaves parts out, in order, until the event's compact JSON fits. Undefined if it never does. */
+function fit(event: Record<string, unknown>, maxBytes: number, order: string[][], truncated: Set<string>): { json: string; bytes: number } | undefined {
+  let encoded = serialized(event)
   for (const path of order) {
-    if (bytes <= maxBytes) return true
+    if (encoded.bytes <= maxBytes) return encoded
     const parent = path.length === 1 ? event : (event[path[0] as string] as Record<string, unknown> | undefined)
     const key = path[path.length - 1] as string
     if (!parent || !Object.prototype.hasOwnProperty.call(parent, key)) continue
     delete parent[key]
     truncated.add(path.join('.'))
     put(event, 'truncated', [...truncated])
-    bytes = byteSize(event)
+    encoded = serialized(event)
   }
-  return bytes <= maxBytes
+  return encoded.bytes <= maxBytes ? encoded : undefined
 }
 
-/** Leaves out the parameters' descriptions, then the parameters, until a list of tools fits. False if it never does. */
-function fitTools(event: ToolsEvent, maxBytes: number, truncated: Set<string>): boolean {
+/** Leaves out the parameters' descriptions, then the parameters, until a list of tools fits. Undefined if it never does. */
+function fitTools(event: ToolsEvent, maxBytes: number, truncated: Set<string>): { json: string; bytes: number } | undefined {
   const steps = [
     ['tools.parameters.description', (tool: ToolDefinition) => tool.parameters?.forEach((parameter) => delete parameter.description)],
     ['tools.parameters', (tool: ToolDefinition) => delete tool.parameters],
   ] as const
   for (const [path, leaveOut] of steps) {
-    if (byteSize(event) <= maxBytes) return true
+    const encoded = serialized(event)
+    if (encoded.bytes <= maxBytes) return encoded
     event.tools.forEach(leaveOut)
     truncated.add(path)
     put(event, 'truncated', [...truncated])
   }
-  return byteSize(event) <= maxBytes
+  const encoded = serialized(event)
+  return encoded.bytes <= maxBytes ? encoded : undefined
 }
 
 /** What a limited-diagnostics event keeps: what every event needs, and the call's outline. */
@@ -496,8 +508,13 @@ function diagnostics(draft: Draft): ToolCallEvent {
   return out
 }
 
+function serialized(value: unknown): { json: string; bytes: number } {
+  const json = JSON.stringify(value)
+  return { json, bytes: utf8.encode(json).length }
+}
+
 export function byteSize(value: unknown): number {
-  return utf8.encode(JSON.stringify(value)).length
+  return serialized(value).bytes
 }
 const utf8 = new TextEncoder()
 

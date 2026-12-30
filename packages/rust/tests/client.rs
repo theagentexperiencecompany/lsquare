@@ -945,3 +945,246 @@ fn a_hook_that_never_returns_holds_up_neither_shutdown_nor_the_runtimes_end() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn rate_limit_pauses_the_client_and_coalesces_events() {
+    let ingestion = Ingestion::start(|count, received| {
+        if count == 0 {
+            Reply::status(429).header("retry-after", "1")
+        } else {
+            Reply::accept(received)
+        }
+    })
+    .await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let mcp = connect(instrument(
+        Tools::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    echo(&mcp, 1).await;
+    until(|| ingestion.requests().len() == 1).await;
+
+    // A second call captured during the pause waits and leaves with the first call.
+    echo(&mcp, 1).await;
+    let started = Instant::now();
+    let flushed = lsquare.flush_within(Duration::from_millis(400)).await;
+    assert_eq!(flushed.pending, 2);
+    assert!(started.elapsed() < Duration::from_millis(350));
+    assert_eq!(ingestion.requests().len(), 1);
+
+    assert_eq!(lsquare.flush_within(Duration::from_secs(3)).await.sent, 2);
+    let requests = ingestion.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].events.len(), 2);
+    let waited = requests[1].at.duration_since(requests[0].at);
+    assert!(
+        waited >= Duration::from_millis(950) && waited < Duration::from_millis(2_500),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_has_its_own_retry_cap_and_respects_max_attempts_one() {
+    let mixed = Ingestion::start(|count, received| {
+        if count < 3 {
+            Reply::status(429).header("retry-after", "0")
+        } else if count == 3 {
+            Reply::status(500)
+        } else {
+            Reply::accept(received)
+        }
+    })
+    .await;
+    let (lsquare, _) = client(&mixed, |options| options.max_attempts(2));
+    let mcp = connect(instrument(
+        Tools::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    echo(&mcp, 1).await;
+    assert_eq!(lsquare.flush_within(Duration::from_secs(3)).await.sent, 1);
+    assert_eq!(mixed.requests().len(), 5);
+
+    let forever = Ingestion::start(|_, _| Reply::status(429).header("retry-after", "0")).await;
+    let (lsquare, seen) = client(&forever, |options| options);
+    let mcp = connect(instrument(
+        Tools::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    echo(&mcp, 1).await;
+    assert_eq!(lsquare.flush_within(Duration::from_secs(3)).await.failed, 1);
+    assert_eq!(forever.requests().len(), 11);
+    assert_eq!(seen.errors()[0].code, ErrorCode::SendFailed);
+    assert_eq!(seen.errors()[0].status, Some(429));
+    assert_eq!(
+        seen.errors()[0].message,
+        "LSquare answered 429 after 11 attempts."
+    );
+
+    let once = Ingestion::start(|_, _| Reply::status(429).header("retry-after", "0")).await;
+    let (lsquare, seen) = client(&once, |options| options.max_attempts(1));
+    let mcp = connect(instrument(
+        Tools::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    echo(&mcp, 1).await;
+    assert_eq!(lsquare.flush().await.failed, 1);
+    assert_eq!(once.requests().len(), 1);
+    assert_eq!(seen.errors()[0].code, ErrorCode::SendFailed);
+    assert_eq!(seen.errors()[0].status, Some(429));
+    assert_eq!(
+        seen.errors()[0].message,
+        "LSquare answered 429 after 1 attempts."
+    );
+}
+
+#[tokio::test]
+async fn shutdown_waits_out_429_pause_and_late_429_honors_retry_after() {
+    let ingestion = Ingestion::start(|count, received| {
+        if count == 0 {
+            Reply::status(429).header("retry-after", "1")
+        } else {
+            Reply::accept(received)
+        }
+    })
+    .await;
+    let (lsquare, _) = client(&ingestion, |options| options);
+    let mcp = connect(instrument(
+        Tools::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    echo(&mcp, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let result = lsquare.shutdown_within(Duration::from_secs(4)).await;
+    assert_eq!(result.sent, 1);
+    assert_eq!(result.failed, 0);
+    assert_eq!(ingestion.requests().len(), 2);
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate_clone = gate.clone();
+    let late = Ingestion::start(move |count, _| {
+        let gate = gate_clone.clone();
+        if count == 0 {
+            std::thread::sleep(Duration::from_millis(150));
+            gate.notify_waiters();
+        }
+        Reply::status(429).header("retry-after", "2")
+    })
+    .await;
+    let (lsquare2, _) = client(&late, |options| options);
+    let mcp2 = connect(instrument(
+        Tools::default(),
+        &lsquare2,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    echo(&mcp2, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let result2 = lsquare2.shutdown_within(Duration::from_millis(300)).await;
+    assert_eq!(result2.failed, 1);
+    assert_eq!(late.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn outage_breaker_protects_queue_and_recovers() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let down_clone = down.clone();
+    let ingestion = Ingestion::start(move |_, received| {
+        if down_clone.load(std::sync::atomic::Ordering::SeqCst) {
+            Reply::status(503).header("retry-after", "1")
+        } else {
+            Reply::accept(received)
+        }
+    })
+    .await;
+    let (lsquare, _) = client(&ingestion, |options| options.max_attempts(1));
+    let mcp = connect(instrument(
+        Tools::default(),
+        &lsquare,
+        InstrumentOptions::new(),
+    ))
+    .await;
+    for _ in 0..3 {
+        echo(&mcp, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(ingestion.requests().len(), 3);
+    echo(&mcp, 1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(ingestion.requests().len(), 3);
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let result = lsquare.shutdown_within(Duration::from_secs(4)).await;
+    assert_eq!(result.sent, 1);
+    assert_eq!(result.failed, 0);
+}
+
+#[tokio::test]
+async fn outage_trial_rotates_poison_event_and_handles_429_handoff() {
+    let healthy_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let healthy_clone = healthy_sent.clone();
+    let ingestion = Ingestion::start(move |count, received| {
+        if count < 4
+            && received
+                .events
+                .iter()
+                .any(|e| e.get("question").and_then(|v| v.as_str()) == Some("poison"))
+        {
+            Reply::status(500).header("retry-after", "0")
+        } else {
+            if received
+                .events
+                .iter()
+                .any(|e| e.get("question").and_then(|v| v.as_str()) == Some("healthy"))
+            {
+                healthy_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Reply::accept(received)
+        }
+    })
+    .await;
+    let (lsquare, _) = client(&ingestion, |options| options.max_attempts(4));
+    lsquare.capture(
+        lsquare::Turn::new()
+            .conversation_id("c1")
+            .turn_id("p")
+            .question("poison"),
+    );
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    lsquare.capture(
+        lsquare::Turn::new()
+            .conversation_id("c2")
+            .turn_id("h")
+            .question("healthy"),
+    );
+    lsquare.flush_within(Duration::from_secs(5)).await;
+    assert!(healthy_sent.load(std::sync::atomic::Ordering::SeqCst));
+    lsquare.shutdown_within(Duration::from_secs(1)).await;
+
+    let handoff = Ingestion::start(|count, received| {
+        if count < 3 {
+            Reply::status(503).header("retry-after", "0")
+        } else if count == 3 {
+            Reply::status(429).header("retry-after", "1")
+        } else {
+            Reply::accept(received)
+        }
+    })
+    .await;
+    let (lsquare2, _) = client(&handoff, |options| options.max_attempts(4));
+    lsquare2.capture(lsquare::Turn::new().conversation_id("c3").turn_id("1"));
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    lsquare2.capture(lsquare::Turn::new().conversation_id("c4").turn_id("2"));
+    let result = lsquare2.flush_within(Duration::from_secs(6)).await;
+    assert_eq!(result.pending, 0);
+    lsquare2.shutdown_within(Duration::from_secs(1)).await;
+}

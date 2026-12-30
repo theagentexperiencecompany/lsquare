@@ -394,3 +394,133 @@ def test_green_sockets_beside_a_kernel_selector_connect_one_address_after_anothe
     addresses = [(socket.AF_INET6, socket.SOCK_STREAM, 6, ("::1", ingestion.port, 0, 0)), (socket.AF_INET, socket.SOCK_STREAM, 6, ("127.0.0.1", ingestion.port))]
     exchange = Exchange(ingestion.url + "/v1/turns", KEY, "ua", _Fixed(addresses), lambda delay, fn: (lambda: None))
     assert exchange.post(b'{"events": []}', 5.0, Abort()).status == 200
+
+
+class _KeepAliveIngestion:
+    """HTTP/1.1 local server tracking accepted TCP connections for keep-alive tests."""
+
+    def __init__(self, drop_after_first_on_conn: bool = False, close_first: bool = False, close_idle_after_first: bool = False) -> None:
+        import http.server
+        import json
+
+        self.connections = 0
+        self.requests = 0
+        self.lock = threading.Lock()
+        outer = self
+
+        class CountingServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def process_request(self, request: Any, client_address: Any) -> None:
+                with outer.lock:
+                    outer.connections += 1
+                super().process_request(request, client_address)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            handled = 0
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                self.handled += 1
+                length = int(self.headers.get("content-length", "0"))
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode("utf-8"))
+                with outer.lock:
+                    outer.requests += 1
+                    req_no = outer.requests
+                if drop_after_first_on_conn and req_no == 2:
+                    self.connection.close()
+                    self.close_connection = True
+                    return
+                payload = json.dumps({"accepted": [e["eventId"] for e in body["events"]], "duplicates": [], "rejected": []}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                if close_first and req_no == 1:
+                    self.send_header("connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(payload)
+                if close_idle_after_first and req_no == 1:
+                    self.wfile.flush()
+                    self.close_connection = True
+
+        self.server = CountingServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_keep_alive_reuses_one_connection_and_close_clears_pool() -> None:
+    server = _KeepAliveIngestion()
+    try:
+        scheduler = Scheduler()
+        exchange = Exchange(server.url + "/v1/turns", KEY, "ua", Resolver(start_thread), scheduler.call_later)
+        for i in range(4):
+            reply = exchange.post(f'{{"events":[{{"eventId":"e{i}"}}]}}'.encode(), 5.0, Abort())
+            assert reply.status == 200
+            assert reply.body is not None and f"e{i}" in reply.body
+        assert server.requests == 4
+        assert server.connections == 1
+        assert len(exchange._idle) == 1
+        exchange.close()
+        assert exchange._idle == []
+        scheduler.stop()
+    finally:
+        server.close()
+
+
+def test_keep_alive_replaces_idle_closed_connection_before_sending() -> None:
+    server = _KeepAliveIngestion(close_idle_after_first=True)
+    try:
+        scheduler = Scheduler()
+        exchange = Exchange(server.url + "/v1/turns", KEY, "ua", Resolver(start_thread), scheduler.call_later)
+        assert exchange.post(b'{"events":[{"eventId":"e0"}]}', 5.0, Abort()).status == 200
+        # Give the handler thread a moment to close the idle socket before the next POST checks it.
+        time.sleep(0.05)
+        assert exchange.post(b'{"events":[{"eventId":"e1"}]}', 5.0, Abort()).status == 200
+        assert server.requests == 2
+        assert server.connections == 2
+        exchange.close()
+        scheduler.stop()
+    finally:
+        server.close()
+
+
+def test_keep_alive_does_not_replay_after_request_sent() -> None:
+    server = _KeepAliveIngestion(drop_after_first_on_conn=True)
+    try:
+        scheduler = Scheduler()
+        exchange = Exchange(server.url + "/v1/turns", KEY, "ua", Resolver(start_thread), scheduler.call_later)
+        assert exchange.post(b'{"events":[{"eventId":"e0"}]}', 5.0, Abort()).status == 200
+        with pytest.raises(NetworkError):
+            exchange.post(b'{"events":[{"eventId":"e1"}]}', 5.0, Abort())
+        assert server.requests == 2
+        assert server.connections == 1
+        exchange.close()
+        scheduler.stop()
+    finally:
+        server.close()
+
+
+def test_connection_close_header_is_not_reused() -> None:
+    server = _KeepAliveIngestion(close_first=True)
+    try:
+        scheduler = Scheduler()
+        exchange = Exchange(server.url + "/v1/turns", KEY, "ua", Resolver(start_thread), scheduler.call_later)
+        assert exchange.post(b'{"events":[{"eventId":"e0"}]}', 5.0, Abort()).status == 200
+        assert exchange.post(b'{"events":[{"eventId":"e1"}]}', 5.0, Abort()).status == 200
+        assert server.requests == 2
+        assert server.connections == 2
+        exchange.close()
+        scheduler.stop()
+    finally:
+        server.close()

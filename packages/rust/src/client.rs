@@ -75,6 +75,10 @@ const QUOTA_PROBE: Duration = Duration::from_secs(15 * 60);
 pub(crate) const RETRY_BASE_MS: u64 = 250;
 pub(crate) const RETRY_CAP_MS: u64 = 5_000;
 pub(crate) const RETRY_AFTER_CAP_MS: u64 = 30_000;
+pub(crate) const MAX_RATE_LIMIT_RETRIES: u32 = 10;
+pub(crate) const RATE_LIMIT_JITTER: f64 = 0.5;
+pub(crate) const OUTAGE_TRIP_FAILURES: u32 = 3;
+pub(crate) const OUTAGE_BACKOFF_STEPS_MS: [u64; 6] = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// How many reports can wait for `on_error` at once, as many as TypeScript holds callbacks: one
 /// past it is dropped.
@@ -486,6 +490,7 @@ const FAILED: u8 = 3;
 struct Tracker {
     event_id: String,
     outcome: AtomicU8,
+    queued: AtomicBool,
     /// When its next attempt is due, while it waits to retry.
     retry_at: Mutex<Option<Instant>>,
 }
@@ -495,10 +500,19 @@ impl Tracker {
         self.outcome.load(Ordering::Acquire)
     }
 
+    fn is_queued(&self) -> bool {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    fn set_queued(&self, queued: bool) {
+        self.queued.store(queued, Ordering::Release);
+    }
+
     fn new(event_id: &str) -> Arc<Tracker> {
         Arc::new(Tracker {
             event_id: event_id.to_owned(),
             outcome: AtomicU8::new(0),
+            queued: AtomicBool::new(false),
             retry_at: Mutex::new(None),
         })
     }
@@ -526,6 +540,8 @@ struct Entry {
     json: Arc<str>,
     stage: Stage,
     attempts: u32,
+    /// HTTP 429 answers received for this event, tracked apart from `attempts`.
+    rate_limits: u32,
     /// The request it is in, or the retry it waits for: an older one's end finds nothing to do.
     token: u64,
 }
@@ -562,6 +578,13 @@ struct State {
     entries: BTreeMap<u64, Entry>,
     /// Events ready to send, in the order they became ready.
     queued: VecDeque<u64>,
+    /// Until when sending is paused after a 429 or open outage breaker.
+    paused_until: Option<Instant>,
+    pause_token: u64,
+    pause_running: bool,
+    outage_failures: u32,
+    outage_level: usize,
+    trial: Option<u64>,
     /// What every tracked event weighs: those in `entries`, and those still being built.
     bytes: usize,
     /// Events still being built: after the tool replied, waiting for `identify` or `before_send`.
@@ -798,6 +821,52 @@ fn random() -> f64 {
     (hasher.finish() >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// Delay and base for a 429 response: `Retry-After` plus up to 50% jitter (capped at 30 s), or
+/// half-jittered backoff when `Retry-After` is absent.
+pub(crate) fn rate_limit_delay(
+    rate_limits: u32,
+    retry_after_ms: Option<u64>,
+    random: f64,
+) -> (Duration, Duration) {
+    if let Some(after) = retry_after_ms {
+        let base_ms = after.min(RETRY_AFTER_CAP_MS);
+        let jitter_ms = (random * base_ms as f64 * RATE_LIMIT_JITTER) as u64;
+        let delay_ms = base_ms.saturating_add(jitter_ms).min(RETRY_AFTER_CAP_MS);
+        return (
+            Duration::from_millis(delay_ms),
+            Duration::from_millis(base_ms),
+        );
+    }
+    let ceiling_ms = RETRY_BASE_MS
+        .saturating_mul(1u64 << rate_limits.max(1).saturating_sub(1).min(20))
+        .min(RETRY_CAP_MS);
+    let base_ms = ceiling_ms / 2;
+    let delay_ms = (ceiling_ms as f64 * (0.5 + 0.5 * random)) as u64;
+    (
+        Duration::from_millis(delay_ms),
+        Duration::from_millis(base_ms),
+    )
+}
+
+/// Delay and base for an open outage breaker: exponential backoff with half jitter, respecting
+/// `Retry-After` as a floor and capping at `RETRY_AFTER_CAP_MS`.
+pub(crate) fn outage_delay(
+    level: usize,
+    retry_after_ms: Option<u64>,
+    random: f64,
+) -> (Duration, Duration) {
+    let index = level.clamp(1, OUTAGE_BACKOFF_STEPS_MS.len()) - 1;
+    let step = OUTAGE_BACKOFF_STEPS_MS[index];
+    let after = retry_after_ms.unwrap_or(0);
+    let base_ms = (step / 2).max(after).min(RETRY_AFTER_CAP_MS);
+    let jittered = (step as f64 * (0.5 + 0.5 * random)) as u64;
+    let delay_ms = jittered.max(after).min(RETRY_AFTER_CAP_MS);
+    (
+        Duration::from_millis(delay_ms),
+        Duration::from_millis(base_ms),
+    )
+}
+
 /// How long to wait before a batch's next attempt: `Retry-After` when LSquare gave one, capped, or
 /// a random share of a delay that doubles with each attempt.
 pub(crate) fn retry_delay(attempts: u32, retry_after_ms: Option<u64>, random: f64) -> Duration {
@@ -970,7 +1039,8 @@ impl Client {
         let positive = |value: Option<usize>, default: usize| {
             value.filter(|value| *value > 0).unwrap_or(default)
         };
-        let max_event_bytes = positive(options.max_event_bytes, DEFAULT_MAX_EVENT_BYTES);
+        let max_event_bytes =
+            positive(options.max_event_bytes, DEFAULT_MAX_EVENT_BYTES).min(DEFAULT_MAX_EVENT_BYTES);
         let max_concurrent_hooks =
             positive(options.max_concurrent_hooks, DEFAULT_MAX_CONCURRENT_HOOKS);
         let patterns: Vec<Pattern> = ORDER
@@ -1226,6 +1296,12 @@ impl Client {
                     )),
                 );
             }
+            state.paused_until = None;
+            state.pause_token += 1;
+            state.pause_running = false;
+            state.trial = None;
+            state.outage_failures = 0;
+            state.outage_level = 0;
         }
         // Requests and retries still running have nothing left to do.
         inner.stop.notify_waiters();
@@ -1346,7 +1422,14 @@ impl State {
         let Some(entry) = self.entries.remove(&seq) else {
             return;
         };
-        self.queued.retain(|queued| *queued != seq);
+        entry.tracker.set_queued(false);
+        if entry.stage == Stage::Queued {
+            if self.queued.front() == Some(&seq) {
+                self.queued.pop_front();
+            } else {
+                self.queued.retain(|queued| *queued != seq);
+            }
+        }
         self.bytes = self.bytes.saturating_sub(entry.json.len());
         if let Some(holdback) = &mut self.holdback {
             if holdback.check == Some(seq) {
@@ -2270,6 +2353,7 @@ impl Inner {
         state.seq += 1;
         let seq = state.seq;
         state.bytes += json.len();
+        tracker.set_queued(true);
         state.entries.insert(
             seq,
             Entry {
@@ -2278,6 +2362,7 @@ impl Inner {
                 json,
                 stage: Stage::Queued,
                 attempts: 0,
+                rate_limits: 0,
                 token: 0,
             },
         );
@@ -2307,39 +2392,87 @@ impl Inner {
             return;
         };
         let mut batches = Vec::new();
+        let mut arm_pause = None;
         {
             let mut state = self.lock();
+            let now = Instant::now();
+            if state.paused_until.is_some_and(|until| now >= until) {
+                state.paused_until = None;
+            }
+            let paused = state.paused_until.is_some();
             let mut probe = None;
             if state.holdback.is_some() {
-                probe = Self::holding_back(&mut state);
+                probe = Self::holding_back(&mut state, paused);
             }
-            let held = state.holdback.is_some();
-            while state.active_requests < self.max_concurrent_requests {
-                let batch = match (held, probe.take()) {
-                    // While a daily limit holds, only its check goes, on its own.
-                    (true, Some(check)) => vec![check],
-                    (true, None) => break,
-                    (false, _) => Self::take_batch(&state),
-                };
-                if batch.is_empty() {
-                    break;
+            if let Some(until) = state.paused_until {
+                if !state.pause_running && !state.queued.is_empty() {
+                    state.pause_token += 1;
+                    let token = state.pause_token;
+                    state.pause_running = true;
+                    arm_pause = Some((token, until.saturating_duration_since(now)));
                 }
-                state.tokens += 1;
-                let token = state.tokens;
-                let mut sending = Vec::with_capacity(batch.len());
-                for seq in &batch {
-                    state.queued.retain(|queued| queued != seq);
-                    if let Some(entry) = state.entries.get_mut(seq) {
-                        entry.stage = Stage::Sending;
-                        entry.attempts += 1;
-                        entry.token = token;
-                        sending.push((*seq, entry.json.clone()));
+            } else {
+                let held = state.holdback.is_some();
+                while state.active_requests < self.max_concurrent_requests {
+                    let (batch, is_trial) = match (held, probe.take()) {
+                        // While a daily limit holds, only its check goes, on its own.
+                        (true, Some(check)) => {
+                            if state.trial.is_some() {
+                                break;
+                            }
+                            if state.queued.front() == Some(&check) {
+                                state.queued.pop_front();
+                            } else {
+                                state.queued.retain(|queued| *queued != check);
+                            }
+                            (vec![check], state.outage_level > 0)
+                        }
+                        (true, None) => break,
+                        (false, _) if state.outage_level > 0 => {
+                            if state.trial.is_some() {
+                                break;
+                            }
+                            let Some(seq) = state.queued.pop_front() else {
+                                break;
+                            };
+                            (vec![seq], true)
+                        }
+                        (false, _) => (Self::take_batch(&mut state), false),
+                    };
+                    if batch.is_empty() {
+                        break;
+                    }
+                    state.tokens += 1;
+                    let token = state.tokens;
+                    if is_trial {
+                        state.trial = Some(token);
+                    }
+                    let mut sending = Vec::with_capacity(batch.len());
+                    for seq in &batch {
+                        if let Some(entry) = state.entries.get_mut(seq) {
+                            entry.stage = Stage::Sending;
+                            entry.tracker.set_queued(false);
+                            entry.attempts += 1;
+                            entry.token = token;
+                            sending.push((*seq, entry.json.clone()));
+                        }
+                    }
+                    state.active_requests += 1;
+                    let holdback = state.holdback.as_ref().map(|holdback| holdback.id);
+                    batches.push((token, sending, holdback));
+                    if is_trial {
+                        break;
                     }
                 }
-                state.active_requests += 1;
-                let holdback = state.holdback.as_ref().map(|holdback| holdback.id);
-                batches.push((token, sending, holdback));
             }
+        }
+        if let Some((token, delay)) = arm_pause {
+            let pause = Pause {
+                inner: self.clone(),
+                token,
+                fired: false,
+            };
+            runtime.spawn(pause.run(delay));
         }
         // Spawned once the state is free: a task a finished runtime refuses is dropped at once,
         // and gives its events back as it goes.
@@ -2357,7 +2490,7 @@ impl Inner {
 
     /// While a daily limit holds, events that became ready are dropped and counted, and the check
     /// goes on its own: its sequence number, when it is ready to go.
-    fn holding_back(state: &mut State) -> Option<u64> {
+    fn holding_back(state: &mut State, paused: bool) -> Option<u64> {
         let until = state.holdback.as_ref()?.until;
         if now_ms() >= until {
             Self::end_holdback(state);
@@ -2376,18 +2509,22 @@ impl Inner {
             }
             state.finish(seq, FAILED, None);
         }
+        if paused {
+            return None;
+        }
         check.filter(|check| state.queued.contains(check))
     }
 
     /// The first event ready, then the others in order, within the ingestion's limits: 100 events,
     /// 1 MB of body, and an acknowledgement that stays under 60 KiB even if every event came back
     /// as `quota_exceeded`.
-    fn take_batch(state: &State) -> Vec<u64> {
+    fn take_batch(state: &mut State) -> Vec<u64> {
         let mut batch = Vec::new();
         let mut body = BATCH_OVERHEAD;
         let mut ack = ACK_OVERHEAD;
-        for seq in &state.queued {
-            let Some(entry) = state.entries.get(seq) else {
+        while let Some(&seq) = state.queued.front() {
+            let Some(entry) = state.entries.get(&seq) else {
+                state.queued.pop_front();
                 continue;
             };
             let event_ack = ack_bytes(&entry.tracker.event_id);
@@ -2398,7 +2535,8 @@ impl Inner {
             if !batch.is_empty() && !fits {
                 break;
             }
-            batch.push(*seq);
+            state.queued.pop_front();
+            batch.push(seq);
             body += entry.json.len() + 1;
             ack += event_ack;
         }
@@ -2473,8 +2611,13 @@ impl Inner {
         reply: Option<(u16, Option<u64>, Option<String>)>,
     ) {
         let mut retry = None;
+        let mut pause = None;
         {
             let mut state = self.lock();
+            let is_trial = state.trial == Some(token);
+            if is_trial {
+                state.trial = None;
+            }
             let live: Vec<u64> =
                 seqs.iter()
                     .copied()
@@ -2485,8 +2628,18 @@ impl Inner {
                     })
                     .collect();
             match reply {
-                None => retry = self.retry_or_fail(&mut state, &live, None, None),
+                None => {
+                    if !live.is_empty() {
+                        let (r, p) = self.outage_or_retry(&mut state, &live, None, None, is_trial);
+                        retry = r;
+                        pause = p;
+                    }
+                }
                 Some((status, _, body)) if (200..300).contains(&status) => {
+                    if is_trial || state.outage_level == 0 {
+                        state.outage_failures = 0;
+                        state.outage_level = 0;
+                    }
                     let acks = body.as_deref().and_then(acknowledgements);
                     let mut over_quota = Vec::new();
                     let mut resets_at: Option<String> = None;
@@ -2540,10 +2693,29 @@ impl Inner {
                         Self::end_holdback(&mut state);
                     }
                 }
-                Some((status, retry_after, _)) if status == 429 || status >= 500 => {
-                    retry = self.retry_or_fail(&mut state, &live, Some(status), retry_after)
+                Some((429, retry_after, _)) => {
+                    if is_trial || state.outage_level == 0 {
+                        state.outage_failures = 0;
+                        state.outage_level = 0;
+                    }
+                    pause = self.rate_limit_or_fail(&mut state, &live, retry_after);
+                }
+                Some((status, retry_after, _)) if status >= 500 => {
+                    let (r, p) = self.outage_or_retry(
+                        &mut state,
+                        &live,
+                        Some(status),
+                        retry_after,
+                        is_trial,
+                    );
+                    retry = r;
+                    pause = p;
                 }
                 Some((status, _, _)) => {
+                    if is_trial || state.outage_level == 0 {
+                        state.outage_failures = 0;
+                        state.outage_level = 0;
+                    }
                     for seq in live {
                         state.finish(
                             seq,
@@ -2558,6 +2730,19 @@ impl Inner {
                         );
                     }
                 }
+            }
+        }
+        if let Some((pause_token, delay)) = pause {
+            let task = Pause {
+                inner: self.clone(),
+                token: pause_token,
+                fired: false,
+            };
+            match self.runtime() {
+                Some(runtime) => {
+                    runtime.spawn(task.run(delay));
+                }
+                None => drop(task),
             }
         }
         if let Some((retry_token, delay, seqs)) = retry {
@@ -2602,6 +2787,190 @@ impl Inner {
             }
         }
         self.after();
+    }
+
+    /// Handles a 429 response: pauses sending across the client for `Retry-After` plus jitter (or
+    /// bounded backoff without one), puts the batch back at the front of the queue to coalesce with
+    /// newer events, and counts 429s separately from `max_attempts`.
+    fn rate_limit_or_fail(
+        &self,
+        state: &mut State,
+        live: &[u64],
+        retry_after_ms: Option<u64>,
+    ) -> Option<(u64, Duration)> {
+        if live.is_empty() {
+            return None;
+        }
+        let cap = if self.max_attempts <= 1 {
+            0
+        } else {
+            MAX_RATE_LIMIT_RETRIES.max(self.max_attempts - 1)
+        };
+        let mut retrying = Vec::new();
+        let mut failed_rate_limits = 0u32;
+        for seq in live {
+            let Some((attempts, rate_limits)) = state.entries.get_mut(seq).map(|entry| {
+                entry.attempts = entry.attempts.saturating_sub(1);
+                entry.rate_limits += 1;
+                (entry.attempts, entry.rate_limits)
+            }) else {
+                continue;
+            };
+            if rate_limits <= cap {
+                retrying.push(*seq);
+                continue;
+            }
+            failed_rate_limits = failed_rate_limits.max(rate_limits);
+            state.finish(
+                *seq,
+                FAILED,
+                Some(
+                    Error::new(
+                        ErrorCode::SendFailed,
+                        format!(
+                            "LSquare answered 429 after {} attempts.",
+                            attempts + rate_limits
+                        ),
+                    )
+                    .status(Some(429)),
+                ),
+            );
+        }
+        for seq in retrying.iter().rev() {
+            if let Some(entry) = state.entries.get_mut(seq) {
+                entry.stage = Stage::Queued;
+                entry.tracker.set_queued(true);
+                state.queued.push_front(*seq);
+            }
+        }
+        if state.closed && state.entries.is_empty() {
+            return None;
+        }
+        let attempts = if retrying.is_empty() {
+            failed_rate_limits.max(1)
+        } else {
+            retrying
+                .iter()
+                .filter_map(|seq| state.entries.get(seq).map(|entry| entry.rate_limits))
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        };
+        let (delay, base) = rate_limit_delay(attempts, retry_after_ms, random());
+        if delay.is_zero() {
+            return None;
+        }
+        let now = Instant::now();
+        if state.paused_until.is_some_and(|until| now + base <= until) {
+            return None;
+        }
+        state.paused_until = Some(now + delay);
+        state.pause_token += 1;
+        state.pause_running = true;
+        Some((state.pause_token, delay))
+    }
+
+    /// Handles 5xx and network failures with a single-probe outage circuit breaker that shares
+    /// `paused_until` with 429 pauses. Failures below the trip threshold keep normal retry behavior.
+    #[allow(clippy::type_complexity)]
+    fn outage_or_retry(
+        &self,
+        state: &mut State,
+        live: &[u64],
+        status: Option<u16>,
+        retry_after_ms: Option<u64>,
+        is_trial: bool,
+    ) -> (Option<(u64, Duration, Vec<u64>)>, Option<(u64, Duration)>) {
+        let requeue_or_fail = |state: &mut State, front: bool| {
+            let mut retrying = Vec::new();
+            for seq in live {
+                let Some(tried) = state.entries.get(seq).map(|entry| entry.attempts) else {
+                    continue;
+                };
+                if tried < self.max_attempts {
+                    retrying.push(*seq);
+                    continue;
+                }
+                let message = match status {
+                    None => format!("Network error after {tried} attempts."),
+                    Some(status) => format!("LSquare answered {status} after {tried} attempts."),
+                };
+                state.finish(
+                    *seq,
+                    FAILED,
+                    Some(Error::new(ErrorCode::SendFailed, message).status(status)),
+                );
+            }
+            if front {
+                for seq in retrying.iter().rev() {
+                    if let Some(entry) = state.entries.get_mut(seq) {
+                        entry.stage = Stage::Queued;
+                        entry.tracker.set_queued(true);
+                        *entry
+                            .tracker
+                            .retry_at
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = None;
+                        state.queued.push_front(*seq);
+                    }
+                }
+            } else {
+                for seq in retrying {
+                    if let Some(entry) = state.entries.get_mut(&seq) {
+                        entry.stage = Stage::Queued;
+                        entry.tracker.set_queued(true);
+                        *entry
+                            .tracker
+                            .retry_at
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = None;
+                        state.queued.push_back(seq);
+                    }
+                }
+            }
+        };
+
+        let arm = |state: &mut State, level: usize| -> Option<(u64, Duration)> {
+            if state.closed && state.entries.is_empty() {
+                return None;
+            }
+            let (delay, base) = outage_delay(level, retry_after_ms, random());
+            if delay.is_zero() {
+                return None;
+            }
+            let now = Instant::now();
+            if state.paused_until.is_some_and(|until| now + base <= until) {
+                return None;
+            }
+            state.paused_until = Some(now + delay);
+            state.pause_token += 1;
+            state.pause_running = true;
+            Some((state.pause_token, delay))
+        };
+
+        if is_trial {
+            state.outage_level = (state.outage_level + 1).min(OUTAGE_BACKOFF_STEPS_MS.len());
+            state.outage_failures = OUTAGE_TRIP_FAILURES;
+            requeue_or_fail(state, false);
+            return (None, arm(state, state.outage_level));
+        }
+
+        if state.outage_level > 0 {
+            requeue_or_fail(state, true);
+            return (None, None);
+        }
+
+        state.outage_failures += 1;
+        if state.outage_failures >= OUTAGE_TRIP_FAILURES {
+            state.outage_level = 1;
+            requeue_or_fail(state, true);
+            return (None, arm(state, 1));
+        }
+
+        (
+            self.retry_or_fail(state, live, status, retry_after_ms),
+            None,
+        )
     }
 
     /// Each event retries on its own count; one delay for the batch, so its events go out together again.
@@ -2663,6 +3032,7 @@ impl Inner {
             if let Some(entry) = state.entries.get_mut(seq) {
                 if entry.stage == from && entry.token == token {
                     entry.stage = Stage::Queued;
+                    entry.tracker.set_queued(true);
                     if front {
                         // Its request never ran: the attempt doesn't count.
                         entry.attempts = entry.attempts.saturating_sub(1);
@@ -2705,14 +3075,35 @@ impl Inner {
             self.pump();
             // In dry run nothing is sent, and a report still has to be started on its way.
             self.after();
+            let (paused_past, undelivered) = {
+                let mut state = self.lock();
+                if state
+                    .paused_until
+                    .is_some_and(|until| Instant::now() >= until)
+                {
+                    state.paused_until = None;
+                }
+                (
+                    state.paused_until.is_some_and(|until| until >= deadline),
+                    reports && state.reporting.undelivered(),
+                )
+            };
             let waiting = targets.iter().any(|tracker| {
-                tracker.outcome() == 0
-                    && !tracker
-                        .retry_at
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .is_some_and(|retry_at| retry_at > deadline)
-            }) || (reports && self.lock().reporting.undelivered());
+                if tracker.outcome() != 0 {
+                    return false;
+                }
+                let retry_at = *tracker
+                    .retry_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if retry_at.is_some_and(|retry_at| retry_at > deadline) {
+                    return false;
+                }
+                if paused_past && (tracker.is_queued() || retry_at.is_some()) {
+                    return false;
+                }
+                true
+            }) || undelivered;
             if !waiting || Instant::now() >= deadline {
                 return;
             }
@@ -2796,6 +3187,12 @@ impl Request {
                 .iter()
                 .all(|seq| !inner.lock().entries.contains_key(seq))
         {
+            {
+                let mut state = inner.lock();
+                if state.trial == Some(self.token) {
+                    state.trial = None;
+                }
+            }
             self.end();
             return;
         }
@@ -2803,6 +3200,12 @@ impl Request {
         let reply = tokio::select! {
             reply = tokio::time::timeout(inner.request_timeout, inner.exchange(body)) => reply.ok().flatten(),
             () = &mut stopped => {
+                {
+                    let mut state = inner.lock();
+                    if state.trial == Some(self.token) {
+                        state.trial = None;
+                    }
+                }
                 self.end();
                 return;
             }
@@ -2836,9 +3239,61 @@ impl Drop for Request {
             return;
         }
         self.end();
+        {
+            let mut state = self.inner.lock();
+            if state.trial == Some(self.token) {
+                state.trial = None;
+            }
+        }
         self.inner
             .requeue(self.token, &self.seqs, Stage::Sending, true);
         self.inner.changed.notify_waiters();
+    }
+}
+
+/// A client-wide pause after a 429 response. Dropped before it fires (its runtime ended), it
+/// clears `pause_running` so the next `pump()` on a live runtime can re-arm it.
+struct Pause {
+    inner: Arc<Inner>,
+    token: u64,
+    fired: bool,
+}
+
+impl Pause {
+    async fn run(mut self, delay: Duration) {
+        let inner = self.inner.clone();
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = inner.stop.notified() => {}
+        }
+        self.fire();
+        inner.pump();
+    }
+
+    fn fire(&mut self) {
+        if !self.fired {
+            self.fired = true;
+            {
+                let mut state = self.inner.lock();
+                if state.pause_token == self.token {
+                    state.pause_running = false;
+                    if (state.closed && state.entries.is_empty())
+                        || state
+                            .paused_until
+                            .is_none_or(|until| Instant::now() >= until)
+                    {
+                        state.paused_until = None;
+                    }
+                }
+            }
+            self.inner.changed.notify_waiters();
+        }
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.fire();
     }
 }
 
@@ -2960,6 +3415,45 @@ mod tests {
         );
         assert_eq!(parse_retry_after(Some("soon")), None);
         assert!((0.0..1.0).contains(&random()));
+    }
+
+    #[test]
+    fn rate_limit_delay_adds_jitter_and_caps() {
+        assert_eq!(
+            rate_limit_delay(1, Some(0), 0.9),
+            (Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(
+            rate_limit_delay(1, Some(1_000), 0.0),
+            (Duration::from_millis(1_000), Duration::from_millis(1_000))
+        );
+        assert_eq!(
+            rate_limit_delay(1, Some(1_000), 1.0),
+            (Duration::from_millis(1_500), Duration::from_millis(1_000))
+        );
+        assert_eq!(
+            rate_limit_delay(1, Some(10_000), 0.5),
+            (Duration::from_millis(12_500), Duration::from_millis(10_000))
+        );
+        assert_eq!(
+            rate_limit_delay(1, Some(120_000), 0.8),
+            (
+                Duration::from_millis(RETRY_AFTER_CAP_MS),
+                Duration::from_millis(RETRY_AFTER_CAP_MS)
+            )
+        );
+        assert_eq!(
+            rate_limit_delay(1, None, 0.0),
+            (Duration::from_millis(125), Duration::from_millis(125))
+        );
+        assert_eq!(
+            rate_limit_delay(1, None, 1.0),
+            (Duration::from_millis(250), Duration::from_millis(125))
+        );
+        assert_eq!(
+            rate_limit_delay(6, None, 0.5),
+            (Duration::from_millis(3_750), Duration::from_millis(2_500))
+        );
     }
 
     #[test]
@@ -3203,5 +3697,88 @@ mod tests {
         let state = inner.lock();
         let now = state.holdback.as_ref().expect("the limit holds");
         assert!(now.check.is_some() && now.checking.is_none());
+    }
+
+    #[test]
+    fn outage_delay_uses_retry_after_as_floor_and_caps() {
+        assert_eq!(
+            outage_delay(1, None, 0.0),
+            (Duration::from_millis(500), Duration::from_millis(500))
+        );
+        assert_eq!(
+            outage_delay(1, None, 1.0),
+            (Duration::from_millis(1_000), Duration::from_millis(500))
+        );
+        assert_eq!(
+            outage_delay(1, Some(0), 0.0),
+            (Duration::from_millis(500), Duration::from_millis(500))
+        );
+        assert_eq!(
+            outage_delay(3, Some(1_000), 0.0),
+            (Duration::from_millis(2_000), Duration::from_millis(2_000))
+        );
+        assert_eq!(
+            outage_delay(3, Some(1_000), 1.0),
+            (Duration::from_millis(4_000), Duration::from_millis(2_000))
+        );
+        assert_eq!(
+            outage_delay(1, Some(10_000), 0.5),
+            (Duration::from_millis(10_000), Duration::from_millis(10_000))
+        );
+        assert_eq!(
+            outage_delay(6, Some(120_000), 1.0),
+            (
+                Duration::from_millis(RETRY_AFTER_CAP_MS),
+                Duration::from_millis(RETRY_AFTER_CAP_MS)
+            )
+        );
+    }
+
+    #[test]
+    fn max_event_bytes_is_clamped_to_default() {
+        let clamped = Client::new(
+            Options::new()
+                .dry_run(true)
+                .max_event_bytes(512 * 1024)
+                .logger(|_, _| {}),
+        );
+        assert_eq!(clamped.inner().max_event_bytes, DEFAULT_MAX_EVENT_BYTES);
+        let smaller = Client::new(
+            Options::new()
+                .dry_run(true)
+                .max_event_bytes(1024)
+                .logger(|_, _| {}),
+        );
+        assert_eq!(smaller.inner().max_event_bytes, 1024);
+    }
+
+    #[test]
+    fn take_batch_pops_fifo_across_multiple_batches() {
+        let client = Client::new(
+            Options::new()
+                .api_key("lsq_test_key".to_owned())
+                .endpoint("http://127.0.0.1:9")
+                .dry_run(false)
+                .logger(|_, _| {}),
+        );
+        let inner = client.inner();
+        let mut expected = Vec::new();
+        for i in 0..105u64 {
+            let mut building = inner.admit(&format!("call-{i}"), 10).expect("admitted");
+            let mut event = Map::new();
+            event.insert("eventId".into(), format!("call-{i}").into());
+            inner.enqueue(&mut building, Event(event));
+            drop(building);
+            expected.push(i + 1);
+        }
+        let mut state = inner.lock();
+        let first = Inner::take_batch(&mut state);
+        let second = Inner::take_batch(&mut state);
+        assert_eq!(first.len(), MAX_BATCH_EVENTS);
+        assert_eq!(second.len(), 5);
+        assert!(state.queued.is_empty());
+        let mut drained = first;
+        drained.extend(second);
+        assert_eq!(drained, expected);
     }
 }

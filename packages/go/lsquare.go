@@ -145,7 +145,9 @@ type Options struct {
 	// RequestTimeout is how long one request may take: 10 seconds by default.
 	RequestTimeout time.Duration
 	// HTTPClient sends the requests, through a copy of it: redirects are never followed, whatever
-	// its own policy, and its cookie jar isn't used.
+	// its own policy, and its cookie jar isn't used. When nil and http.DefaultTransport is an
+	// *http.Transport, New clones it so idle connections per host match MaxConcurrentRequests,
+	// and Shutdown closes those idle connections.
 	HTTPClient *http.Client
 }
 

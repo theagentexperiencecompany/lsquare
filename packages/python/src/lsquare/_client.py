@@ -78,6 +78,10 @@ QUOTA_PROBE_MS = 15 * 60_000
 RETRY_BASE_MS = 250
 RETRY_CAP_MS = 5_000
 RETRY_AFTER_CAP_MS = 30_000
+MAX_RATE_LIMIT_RETRIES = 10
+RATE_LIMIT_JITTER = 0.5
+OUTAGE_TRIP_FAILURES = 3
+OUTAGE_BACKOFF_STEPS_MS = (1_000, 2_000, 4_000, 8_000, 16_000, 30_000)
 ERROR_LOG_INTERVAL_MS = 60_000
 MAX_CALLBACK_DEPTH = 2
 #: At interpreter exit, how long the lines the exit flush handed to the callback thread may take to
@@ -357,6 +361,17 @@ class _Batch:
     holdback: _Holdback | None
     #: The client's generation when it went out: a reply after a fork or shutdown is ignored.
     generation: int
+    #: Sent as the single-event trial while the outage breaker is open.
+    trial: bool = False
+
+
+@dataclass(eq=False)
+class _RetryGroup:
+    """One timer shared by the events of a retried batch, so they re-queue and go out together."""
+
+    entries: list[_Entry]
+    waiting: int
+    cancel: Callable[[], None] | None = None
 
 
 @dataclass(eq=False)
@@ -379,6 +394,8 @@ class _Entry:
     #: Captured on a loop that isn't asyncio's (trio): an async hook can't run for it.
     other_loop: bool = False
     attempts: int = 0
+    #: HTTP 429 answers received for this event, tracked apart from `attempts`.
+    rate_limits: int = 0
     #: Monotonic seconds of the next attempt while waiting to retry.
     retry_at: float | None = None
     outcome: Outcome | None = None
@@ -391,6 +408,7 @@ class _Entry:
     hook_cancel: Callable[[], None] | None = None
     batch: _Batch | None = None
     timer: Callable[[], None] | None = None
+    retry_group: _RetryGroup | None = None
     ignored_fields: dict[str, int] = field(default_factory=dict)
     ignored_tool_call_fields: dict[str, int] = field(default_factory=dict)
     #: Its `before_send` run, from the hook's start until its slot comes back (see _HookRun).
@@ -1040,7 +1058,7 @@ class LSquare:
             self._max_concurrent_requests = _positive_int(max_concurrent_requests, DEFAULTS["max_concurrent_requests"])
             self._max_queue_events = _positive_int(max_queue_events, DEFAULTS["max_queue_events"])
             self._max_queue_bytes = _positive_int(max_queue_bytes, DEFAULTS["max_queue_bytes"])
-            self._max_event_bytes = _positive_int(max_event_bytes, DEFAULTS["max_event_bytes"])
+            self._max_event_bytes = min(_positive_int(max_event_bytes, DEFAULTS["max_event_bytes"]), DEFAULTS["max_event_bytes"])
             self._max_attempts = _positive_int(_max_attempts, DEFAULTS["max_attempts"])
             self._request_timeout_ms = _duration(_request_timeout_ms, DEFAULTS["request_timeout_ms"])
             if callable(before_send):
@@ -1094,6 +1112,7 @@ class LSquare:
                 self._resolver,
                 self._scheduler.call_later,
                 self._clock,
+                max_idle=self._max_concurrent_requests,
             )
             self._arm_exit()
         except Exception:
@@ -1115,6 +1134,9 @@ class LSquare:
     def _reset_state(self) -> None:
         self._live: dict[int, _Entry] = {}
         self._live_bytes = 0
+        self._waiting: dict[_Entry, None] = {}
+        self._hooked: set[_Entry] = set()
+        self._by_event_id: dict[str, dict[_Entry, None]] = {}
         self._zombies = 0
         self._zombie_bytes = 0
         #: The zombies, watched until their hook settles: one whose async hook an app's loop held
@@ -1131,6 +1153,12 @@ class LSquare:
         #: and nothing is queued after it; a fork resets both.
         self._repump: Callable[[], None] | None = None
         self._repump_ms: float = RETRY_BASE_MS
+        self._paused_until: float | None = None
+        self._pause_timer: Callable[[], None] | None = None
+        self._pause_token = 0
+        self._outage_failures = 0
+        self._outage_level = 0
+        self._trial: _Batch | None = None
         self._holdback: _Holdback | None = None
         self._waits: set[_Wait] = set()
         self._seq = 0
@@ -1276,6 +1304,8 @@ class LSquare:
         self._signals.reset()
         self._private_loop.reset()
         self._resolver.reset()
+        if self._exchange is not None:
+            self._exchange.reset()
         # A new variable: the child's inherited current call belongs to the parent.
         self._calls = contextvars.ContextVar("lsquare_call", default=None)
         if self._internal_api is not None:
@@ -1664,6 +1694,10 @@ class LSquare:
         with self._lock:
             for entry in list(self._live.values()):
                 self._finish(entry, "failed", LSquareError("shutdown", "shutdown() ended before the event was sent."))
+            self._trial = None
+            self._outage_failures = 0
+            self._outage_level = 0
+            self._clear_pause()
             for entry in targets:
                 outcome = entry.outcome or "failed"
                 setattr(result, outcome, getattr(result, outcome) + 1)
@@ -1695,6 +1729,8 @@ class LSquare:
         self._callbacks.stop()
         self._signals.stop()
         self._resolver.stop()
+        if self._exchange is not None:
+            self._exchange.close()
         self._private_loop.stop()
 
     def _add_calls(self, targets: list[_Entry], calls: list[_FinishingCall]) -> tuple[list[_FinishingCall], int]:
@@ -1717,10 +1753,9 @@ class LSquare:
         future: concurrent.futures.Future[None] = concurrent.futures.Future()
         with self._lock:
             pending: set[_Entry] = set()
-            for entry in self._live.values():
-                if entry.event_id == event_id:
-                    pending.add(entry)
-                    break
+            same_id = self._by_event_id.get(event_id)
+            if same_id:
+                pending.add(next(iter(same_id)))
             # Read under the lock that fills and empties a call's turns: those still queued.
             for entry in turns:
                 if self._live.get(entry.seq) is entry:
@@ -1981,6 +2016,9 @@ class LSquare:
             )
             try:
                 self._live[entry.seq] = entry
+                self._by_event_id.setdefault(entry.event_id, {})[entry] = None
+                if hook:
+                    self._waiting[entry] = None
                 self._live_bytes += size
                 if kind == "tool_call":
                     call = self._finishing_calls.get(entry.event_id)
@@ -2027,10 +2065,10 @@ class LSquare:
                 return
             # First, hooks whose loop closed under them fail, and give their slots back (parity-5).
             self._reclaim_hooks()
-            for entry in list(self._live.values()):
+            for entry in [*self._waiting, *self._hooked]:
                 if entry.stage in ("waiting", "hook") and self._past_deadline(entry):
                     self._expire(entry)
-            for entry in list(self._live.values()):
+            for entry in list(self._waiting):
                 if self._active_hooks >= self._max_concurrent_hooks:
                     break
                 if entry.stage == "waiting":
@@ -2049,7 +2087,9 @@ class LSquare:
         assert before_send is not None
         signal = Signal()
         run = _HookRun(signal._lock, source=[entry.event])
+        self._waiting.pop(entry, None)
         entry.stage = "hook"
+        self._hooked.add(entry)
         self._active_hooks += 1
         entry.hook_signal = signal
         entry.run = run
@@ -2320,6 +2360,7 @@ class LSquare:
         if entry.outcome is not None:
             self._pump()
             return
+        self._hooked.discard(entry)
         entry.stage = "ready"
         self._clear_timer(entry)
         # When it returned, not now: the client's own reading and rebuilding never counts against
@@ -2395,6 +2436,11 @@ class LSquare:
         events ready together go together."""
         entry.stage = "queued"
         self._queued[entry] = None
+        if self._active_pause() is not None:
+            self._release(entry)
+        self._schedule_pump()
+
+    def _schedule_pump(self) -> None:
         if self._pump_scheduled:
             return
         self._pump_scheduled = True
@@ -2409,8 +2455,17 @@ class LSquare:
         try:
             if self._holdback is not None and not self._holding_back():
                 return
+            if self._active_pause() is not None:
+                return
+            if self._outage_level > 0:
+                if self._trial is not None or not self._queued or self._active_requests >= self._max_concurrent_requests:
+                    return
+                first = next(iter(self._queued))
+                del self._queued[first]
+                self._send_batch([first], False, True)
+                return
             while self._active_requests < self._max_concurrent_requests and self._queued:
-                if not self._send_batch(self._take_batch(), False):
+                if not self._send_batch(self._take_batch(), False, False):
                     # Back at the head of the queue: no sending thread can take another now.
                     break
         except Exception:
@@ -2460,9 +2515,15 @@ class LSquare:
             holdback.dropped += 1
             self._finish(entry, "failed")
         check = holdback.check
-        if isinstance(check, _Entry) and check in self._queued and self._active_requests < self._max_concurrent_requests:
+        if (
+            isinstance(check, _Entry)
+            and check in self._queued
+            and self._active_requests < self._max_concurrent_requests
+            and self._active_pause() is None
+            and self._trial is None
+        ):
             del self._queued[check]
-            self._send_batch([check], True)
+            self._send_batch([check], True, self._outage_level > 0)
         return False
 
     def _start_holdback(self, resets_at: str | None) -> bool:
@@ -2515,7 +2576,7 @@ class LSquare:
             del self._queued[entry]
         return batch
 
-    def _send_batch(self, entries: list[_Entry], probe: bool) -> bool:
+    def _send_batch(self, entries: list[_Entry], probe: bool, trial: bool = False) -> bool:
         """False when no sending thread could take the batch: it is queued again (see below)."""
         batch = _Batch(
             live=len(entries),
@@ -2523,7 +2584,10 @@ class LSquare:
             probe=probe,
             holdback=self._holdback if probe else None,
             generation=self._generation,
+            trial=trial,
         )
+        if trial:
+            self._trial = batch
         for entry in entries:
             entry.stage = "sending"
             entry.batch = batch
@@ -2580,6 +2644,8 @@ class LSquare:
         # moment (a container's process limit) doesn't leave it waiting for the next capture. With
         # no scheduler thread either, that pump waits for the exit flush, which sends the queue.
         self._active_requests -= 1
+        if self._trial is batch:
+            self._trial = None
         for entry in entries:
             entry.stage = "queued"
             entry.batch = None
@@ -2604,12 +2670,20 @@ class LSquare:
             for entry in entries:
                 if entry.batch is batch:
                     entry.batch = None
+            is_trial = self._trial is batch
+            if is_trial:
+                self._trial = None
             live = [entry for entry in entries if entry.outcome is None]
             if reply is None:
-                self._retry_or_fail(live, None, None)
+                if not live:
+                    return
+                self._outage_or_retry(live, None, None, is_trial)
                 return
             status = reply.status
             if 200 <= status < 300:
+                if is_trial or self._outage_level == 0:
+                    self._outage_failures = 0
+                    self._outage_level = 0
                 acks = _acknowledgements(reply.body) if reply.body is not None else None
                 over_quota: list[_Entry] = []
                 resets_at: str | None = None
@@ -2637,17 +2711,148 @@ class LSquare:
                             self._finish(entry, "failed", LSquareError("rejected", "LSquare rejected the event: quota_exceeded."))
                 elif batch.probe and accepted > 0 and self._holdback is not None and self._holdback is batch.holdback:
                     self._end_holdback()
-            elif status == 429 or status >= 500:
-                self._retry_or_fail(live, status, _parse_retry_after(reply.retry_after, self._now()))
+            elif status == 429:
+                if is_trial or self._outage_level == 0:
+                    self._outage_failures = 0
+                    self._outage_level = 0
+                self._rate_limit_or_fail(live, _parse_retry_after(reply.retry_after, self._now()))
+            elif status >= 500:
+                self._outage_or_retry(live, status, _parse_retry_after(reply.retry_after, self._now()), is_trial)
             else:
+                if is_trial or self._outage_level == 0:
+                    self._outage_failures = 0
+                    self._outage_level = 0
                 for entry in live:
                     self._finish(entry, "failed", LSquareError("send_failed", f"LSquare answered {status}; not retried.", status=status))
         except Exception:
+            if self._trial is batch:
+                self._trial = None
             for entry in entries:
                 if entry.outcome is None:
                     self._finish(entry, "failed", LSquareError("internal_error", "Sending failed unexpectedly."))
         finally:
             self._pump_requests()
+
+    def _rate_limit_or_fail(self, entries: list[_Entry], retry_after_ms: float | None) -> None:
+        """Handles a 429 response: pauses sending across the client for Retry-After plus jitter (or
+        bounded backoff without one), puts the batch back at the front of the queue to coalesce with
+        newer events, and counts 429s separately from `max_attempts`."""
+        if not entries:
+            return
+        cap = 0 if self._max_attempts <= 1 else max(MAX_RATE_LIMIT_RETRIES, self._max_attempts - 1)
+        retrying: list[_Entry] = []
+        for entry in entries:
+            entry.attempts = max(0, entry.attempts - 1)
+            entry.rate_limits += 1
+            if entry.rate_limits <= cap:
+                retrying.append(entry)
+                continue
+            self._finish(
+                entry,
+                "failed",
+                LSquareError("send_failed", f"LSquare answered 429 after {entry.attempts + entry.rate_limits} attempts.", status=429),
+            )
+        if retrying:
+            for entry in retrying:
+                entry.stage = "queued"
+                entry.retry_at = None
+            self._queued = {**dict.fromkeys(retrying), **self._queued}
+        if not self._closed or self._live:
+            source = retrying or entries
+            attempts = max(1, max(entry.rate_limits for entry in source))
+            delay, base = _rate_limit_delay(attempts, retry_after_ms, self._random())
+            if delay > 0:
+                self._set_pause(delay, base)
+        if self._active_pause() is not None:
+            self._release_all()
+
+    def _outage_or_retry(self, entries: list[_Entry], status: int | None, retry_after_ms: float | None, is_trial: bool) -> None:
+        """Handles 5xx and network failures with a single-probe outage circuit breaker that shares
+        `_paused_until` with 429 pauses. Failures below the trip threshold keep normal retry behavior."""
+
+        def requeue_or_fail(front: bool) -> None:
+            retrying: list[_Entry] = []
+            for entry in entries:
+                if entry.attempts < self._max_attempts:
+                    retrying.append(entry)
+                    continue
+                message = (
+                    f"Network error after {entry.attempts} attempts."
+                    if status is None
+                    else f"LSquare answered {status} after {entry.attempts} attempts."
+                )
+                self._finish(entry, "failed", LSquareError("send_failed", message, status=status))
+            if retrying:
+                for entry in retrying:
+                    entry.stage = "queued"
+                    entry.retry_at = None
+                if front:
+                    self._queued = {**dict.fromkeys(retrying), **self._queued}
+                else:
+                    for entry in retrying:
+                        self._queued[entry] = None
+
+        if is_trial:
+            self._outage_level = min(self._outage_level + 1, len(OUTAGE_BACKOFF_STEPS_MS))
+            self._outage_failures = OUTAGE_TRIP_FAILURES
+            requeue_or_fail(False)
+            if not self._closed or self._live:
+                delay, base = _outage_delay(self._outage_level, retry_after_ms, self._random())
+                if delay > 0:
+                    self._set_pause(delay, base)
+            if self._active_pause() is not None:
+                self._release_all()
+            return
+
+        if self._outage_level > 0:
+            requeue_or_fail(True)
+            if self._active_pause() is not None:
+                self._release_all()
+            return
+
+        self._outage_failures += 1
+        if self._outage_failures >= OUTAGE_TRIP_FAILURES:
+            self._outage_level = 1
+            requeue_or_fail(True)
+            if not self._closed or self._live:
+                delay, base = _outage_delay(1, retry_after_ms, self._random())
+                if delay > 0:
+                    self._set_pause(delay, base)
+            if self._active_pause() is not None:
+                self._release_all()
+            return
+
+        self._retry_or_fail(entries, status, retry_after_ms)
+
+    def _set_pause(self, delay_ms: float, base_ms: float) -> None:
+        now = self._clock()
+        if self._paused_until is not None and now + base_ms / 1000 <= self._paused_until:
+            return
+        self._clear_pause()
+        self._pause_token += 1
+        token = self._pause_token
+        self._paused_until = now + delay_ms / 1000
+        self._pause_timer = self._scheduler.call_later(delay_ms / 1000, lambda: self._locked(lambda: self._resume_after_pause(token)))
+
+    def _resume_after_pause(self, token: int) -> None:
+        if self._pause_token != token:
+            return
+        self._clear_pause()
+        if self._closed and not self._live:
+            return
+        self._pump_requests()
+
+    def _clear_pause(self) -> None:
+        self._pause_token += 1
+        self._paused_until = None
+        if self._pause_timer is not None:
+            self._pause_timer()
+            self._pause_timer = None
+
+    def _active_pause(self) -> float | None:
+        if self._paused_until is not None and self._clock() >= self._paused_until:
+            self._clear_pause()
+        return self._paused_until
 
     def _retry_or_fail(self, entries: list[_Entry], status: int | None, retry_after_ms: float | None) -> None:
         """Each event retries on its own count; one delay for the batch, so its events go together again."""
@@ -2667,22 +2872,37 @@ class LSquare:
         attempts = max(entry.attempts for entry in retrying)
         backoff = self._random() * min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** (attempts - 1))
         delay = backoff if retry_after_ms is None else min(retry_after_ms, RETRY_AFTER_CAP_MS)
+        retry_at = self._clock() + delay / 1000
+        group = _RetryGroup(entries=retrying, waiting=len(retrying))
         for entry in retrying:
             entry.stage = "retry"
-            entry.retry_at = self._clock() + delay / 1000
-
-            def again(entry: _Entry = entry) -> None:
-                entry.timer = None
-                entry.retry_at = None
-                if entry.outcome is None:
-                    self._dispatch(entry)
-
-            def fire(again: Callable[[], None] = again) -> None:
-                self._locked(again)
-
-            entry.timer = self._scheduler.call_later(delay / 1000, fire)
+            entry.retry_at = retry_at
+            entry.retry_group = group
             # A flush whose deadline comes first can't see this event finish: it stops waiting for it.
             self._release(entry)
+
+        def again() -> None:
+            due, group.entries = group.entries, []
+            group.waiting = 0
+            group.cancel = None
+            requeued = False
+            paused = self._active_pause() is not None
+            for entry in due:
+                if entry.retry_group is not group or entry.outcome is not None:
+                    continue
+                entry.retry_group = None
+                entry.retry_at = None
+                entry.stage = "queued"
+                self._queued[entry] = None
+                if paused:
+                    self._release(entry)
+                requeued = True
+            if requeued:
+                self._schedule_pump()
+
+        cancel = self._scheduler.call_later(delay / 1000, lambda: self._locked(again))
+        if group.waiting > 0:
+            group.cancel = cancel
 
     def _past_deadline(self, entry: _Entry) -> bool:
         return (self._clock() - entry.created_at) * 1000 >= self._before_send_timeout_ms
@@ -2748,9 +2968,11 @@ class LSquare:
         result a hook thread is reading: that thread gives the slot back as it publishes. Checked
         as an event is captured, as hooks are started and at each hook deadline. True when a slot
         came back. Never raises."""
+        if not self._hooked and not self._hung:
+            return False
         changed = False
         try:
-            for entry in list(self._live.values()):
+            for entry in list(self._hooked):
                 run = entry.run
                 if entry.stage != "hook" or run is None:
                     continue
@@ -2790,13 +3012,18 @@ class LSquare:
         """What eviction can't free: expired hooks still running, and events inside a running hook."""
         count = self._zombies
         size = self._zombie_bytes
-        for entry in self._live.values():
-            if entry.stage == "hook" and entry is not except_:
+        for entry in self._hooked:
+            if entry is not except_:
                 count += 1
                 size += entry.bytes
         return count, size
 
     def _make_room(self, size: int) -> bool:
+        if (
+            len(self._live) + self._zombies + 1 <= self._max_queue_events
+            and self._live_bytes + self._zombie_bytes + size <= self._max_queue_bytes
+        ):
+            return True
         count, pinned = self._pinned()
         if count + 1 > self._max_queue_events or pinned + size > self._max_queue_bytes:
             return False
@@ -2806,6 +3033,8 @@ class LSquare:
         )
 
     def _fits_after_growth(self, grown: _Entry) -> bool:
+        if self._live_bytes + self._zombie_bytes <= self._max_queue_bytes:
+            return True
         if grown.bytes + self._pinned(grown)[1] > self._max_queue_bytes:
             return False
         return self._evict_until(lambda: self._live_bytes + self._zombie_bytes <= self._max_queue_bytes, grown)
@@ -2887,7 +3116,14 @@ class LSquare:
             entry.hook_signal = None
             entry.hook_cancel = None
         self._live.pop(entry.seq, None)
+        self._waiting.pop(entry, None)
+        self._hooked.discard(entry)
         self._queued.pop(entry, None)
+        same_id = self._by_event_id.get(entry.event_id)
+        if same_id is not None:
+            same_id.pop(entry, None)
+            if not same_id:
+                del self._by_event_id[entry.event_id]
         self._live_bytes -= entry.bytes
         if self._holdback is not None and self._holdback.check is entry:
             self._holdback.check = None
@@ -2913,7 +3149,8 @@ class LSquare:
 
     def _wait_for(self, entries: list[_Entry], timeout_ms: float) -> _Wait | None:
         deadline = self._clock() + timeout_ms / 1000
-        wait = _Wait(deadline=deadline, pending={entry for entry in entries if not _settled_by(entry, deadline)})
+        paused_until = self._active_pause()
+        wait = _Wait(deadline=deadline, pending={entry for entry in entries if not _settled_by(entry, deadline, paused_until)})
         if not wait.pending:
             return None
         self._waits.add(wait)
@@ -2925,10 +3162,21 @@ class LSquare:
         wait.end()
 
     def _release(self, entry: _Entry) -> None:
+        paused_until = self._active_pause()
         for wait in list(self._waits):
-            if entry not in wait.pending or not _settled_by(entry, wait.deadline):
+            if entry not in wait.pending or not _settled_by(entry, wait.deadline, paused_until):
                 continue
             wait.pending.discard(entry)
+            if not wait.pending:
+                self._waits.discard(wait)
+                wait.end()
+
+    def _release_all(self) -> None:
+        paused_until = self._active_pause()
+        for wait in list(self._waits):
+            for entry in list(wait.pending):
+                if _settled_by(entry, wait.deadline, paused_until):
+                    wait.pending.discard(entry)
             if not wait.pending:
                 self._waits.discard(wait)
                 wait.end()
@@ -2943,6 +3191,15 @@ class LSquare:
         if entry.timer is not None:
             entry.timer()
         entry.timer = None
+        group = entry.retry_group
+        if group is not None:
+            entry.retry_group = None
+            group.waiting -= 1
+            if group.waiting <= 0:
+                if group.cancel is not None:
+                    group.cancel()
+                    group.cancel = None
+                group.entries.clear()
 
     # -- Reports and logs ------------------------------------------------------------------------
 
@@ -3395,9 +3652,34 @@ def _accepts(fn: Callable[..., Any], count: int) -> bool:
     return positional >= count
 
 
-def _settled_by(entry: _Entry, deadline: float) -> bool:
+def _rate_limit_delay(rate_limits: int, retry_after_ms: float | None, random_value: float) -> tuple[float, float]:
+    """Delay (ms) and base (ms) for a 429 response: Retry-After plus up to 50% jitter (capped at 30 s), or half-jittered backoff."""
+    if retry_after_ms is not None:
+        base = min(retry_after_ms, RETRY_AFTER_CAP_MS)
+        delay = min(base + random_value * base * RATE_LIMIT_JITTER, RETRY_AFTER_CAP_MS)
+        return delay, base
+    ceiling = min(RETRY_CAP_MS, RETRY_BASE_MS * (2 ** min(max(rate_limits, 1) - 1, 20)))
+    base = ceiling * 0.5
+    return ceiling * (0.5 + 0.5 * random_value), base
+
+
+def _outage_delay(level: int, retry_after_ms: float | None, random_value: float) -> tuple[float, float]:
+    """Delay (ms) and base (ms) for an open outage breaker: exponential backoff with half jitter, Retry-After as floor."""
+    index = min(max(level, 1), len(OUTAGE_BACKOFF_STEPS_MS)) - 1
+    step = OUTAGE_BACKOFF_STEPS_MS[index]
+    after = 0.0 if retry_after_ms is None else max(0.0, retry_after_ms)
+    base = min(RETRY_AFTER_CAP_MS, max(step * 0.5, after))
+    delay = min(RETRY_AFTER_CAP_MS, max(step * (0.5 + 0.5 * random_value), after))
+    return delay, base
+
+
+def _settled_by(entry: _Entry, deadline: float, paused_until: float | None = None) -> bool:
     """Finished, or not due to try again before `deadline`."""
-    return entry.outcome is not None or (entry.retry_at is not None and entry.retry_at >= deadline)
+    return (
+        entry.outcome is not None
+        or (entry.retry_at is not None and entry.retry_at >= deadline)
+        or (entry.stage in ("queued", "retry") and paused_until is not None and paused_until >= deadline)
+    )
 
 
 def _wait_futures(futures: list[concurrent.futures.Future[None]], timeout_ms: float, clock: Callable[[], float]) -> float:
