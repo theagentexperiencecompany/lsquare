@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import selectors
 import socket
+import ssl
 import threading
 import time
 import types
@@ -394,6 +395,18 @@ def test_green_sockets_beside_a_kernel_selector_connect_one_address_after_anothe
     addresses = [(socket.AF_INET6, socket.SOCK_STREAM, 6, ("::1", ingestion.port, 0, 0)), (socket.AF_INET, socket.SOCK_STREAM, 6, ("127.0.0.1", ingestion.port))]
     exchange = Exchange(ingestion.url + "/v1/turns", KEY, "ua", _Fixed(addresses), lambda delay, fn: (lambda: None))
     assert exchange.post(b'{"events": []}', 5.0, Abort()).status == 200
+
+
+@pytest.mark.parametrize("minimum", [ssl.TLSVersion.MINIMUM_SUPPORTED, ssl.TLSVersion.TLSv1_3])
+def test_tls_context_enforces_a_floor_and_preserves_stricter_defaults(minimum: ssl.TLSVersion, monkeypatch: pytest.MonkeyPatch) -> None:
+    default = ssl.create_default_context()
+    default.minimum_version = minimum
+    monkeypatch.setattr(ssl, "create_default_context", lambda: default)
+    monkeypatch.setattr(_sending, "_tls_context", None)
+    context = _sending.tls_context()
+    assert context.minimum_version == max(minimum, ssl.TLSVersion.TLSv1_2)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
 
 
 class _KeepAliveIngestion:

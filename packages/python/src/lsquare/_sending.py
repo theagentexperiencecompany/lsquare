@@ -356,6 +356,11 @@ def tls_context() -> ssl.SSLContext:
     with _tls_lock:
         if _tls_context is None:
             context = ssl.create_default_context()
+            # Set an explicit floor before sharing the context, preserving stricter defaults.
+            default_minimum = context.minimum_version
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            if default_minimum > ssl.TLSVersion.TLSv1_2:
+                context.minimum_version = default_minimum
             context.sslsocket_class = _DeadlineSSLSocket
             try:
                 if context.cert_store_stats().get("x509_ca", 0) == 0:
@@ -431,7 +436,7 @@ class Exchange:
 
     def _release(self, sock: socket.socket) -> None:
         if hasattr(sock, "deadline"):
-            sock.deadline = None  # type: ignore[attr-defined]
+            sock.deadline = None
         to_close: list[socket.socket] = []
         with self._pool_lock:
             if self._closed or self._max_idle <= 0:
@@ -478,7 +483,7 @@ class Exchange:
             sock = self._acquire()
             if sock is not None:
                 if hasattr(sock, "deadline"):
-                    sock.deadline = self._deadline_wall(deadline)  # type: ignore[attr-defined]
+                    sock.deadline = self._deadline_wall(deadline)
                 abort._attach(sock)
             else:
                 addresses = self._resolver.resolve(self._host, self._port, left())
@@ -504,7 +509,10 @@ class Exchange:
             text: str | None = ""
             if 200 <= status < 300:
                 text = self._read(response, sock, left)
-                reusable = text is not None and not response.will_close and response.isclosed()
+                # On Python 3.10, read1() leaves the response open after the last
+                # Content-Length byte. For chunked replies, wait for the final chunk.
+                complete = response.length == 0 or response.isclosed()
+                reusable = text is not None and not response.will_close and complete
             return Reply(status=status, retry_after=retry_after, body=text)
         except NetworkError:
             raise

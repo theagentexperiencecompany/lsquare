@@ -42,7 +42,7 @@ const (
 	// are started: Go can't stop them, so their number is bounded instead.
 	maxAbandonedRequests = 16
 	// While a daily limit holds, one batch is sent this often to check whether it was raised.
-	quotaProbe    = 15 * time.Minute
+	quotaProbe          = 15 * time.Minute
 	retryBase           = 250 * time.Millisecond
 	retryCap            = 5 * time.Second
 	retryAfterCap       = 30 * time.Second
@@ -119,12 +119,12 @@ type entry struct {
 	bytes int
 	stage stage
 	// Built-in redaction has run on the event.
-	redacted  bool
+	redacted   bool
 	attempts   int
 	rateLimits int
 	retryAt    time.Time
-	createdAt time.Time
-	outcome   outcome
+	createdAt  time.Time
+	outcome    outcome
 	// Its outcome is set: read without the lock.
 	done atomic.Bool
 	// Finished while its hook was still running: keeps its slot and bytes until the hook returns.
