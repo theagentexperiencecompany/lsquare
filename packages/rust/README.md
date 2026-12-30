@@ -39,7 +39,7 @@ folder.
    has ([before 3.15](#on-rmcp-before-315), keep its `Cargo.lock` too). `lsquare` is a beta: its
    only version on crates.io is a pre-release, which `cargo add` picks while there is no stable
    one. A requirement written by hand needs the version in full, as `cargo add` writes it
-   (`lsquare = "0.2.0-beta.8"`): one such as `"0.2"` doesn't match a pre-release.
+   (`lsquare = "0.2.0-beta.9"`): one such as `"0.2"` doesn't match a pre-release.
 
 2. **Instrument the server:**
 
