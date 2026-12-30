@@ -299,6 +299,12 @@ from the TypeScript server only, are in that package's README.
 
 ## What leaves your process
 
+The SDK records up to 32 KiB (32,768 bytes) of compact UTF-8 JSON per tool result before
+redaction. It keeps the error flag, then the first content blocks that fit. Structured data
+uses the remaining space in order. If the SDK leaves anything out to fit, it adds `result`
+to the event's `truncated` list. Redaction can change the final byte count. This limit applies
+only to the recorded copy. The tool's caller receives the full reply.
+
 - Python values become JSON as the TypeScript SDK's would: pydantic models by their fields (as
   `model_dump(by_alias=True)` names them, with no serializer run), dataclasses by their fields, UUIDs
   and pydantic URLs as strings, enums as their values, aware datetimes in UTC. Bytes, naive

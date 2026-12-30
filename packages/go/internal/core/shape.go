@@ -85,6 +85,7 @@ func isNotJSON(value any) bool {
 
 // state is what shaping one event shares across its fields.
 type state struct {
+	resultBudget *resultBudget // Only while shaping structuredContent.
 	// What is left of the scan budget.
 	remaining int
 	// Something was cut, left out at a limit, or replaced by a size.
@@ -387,7 +388,10 @@ func secretValue(value jsonv.Value, limit int, st *state, level int) any {
 	st.shortened, st.lossy = false, false
 	// Read as a whole: secret key names inside it don't matter.
 	st.secretKey = nil
+	budget := st.resultBudget
+	st.resultBudget = nil // Only the placeholder is recorded.
 	converted := convert(value, limit, st, level)
+	st.resultBudget = budget
 	exact := !st.shortened && !st.lossy
 	st.shortened, st.lossy, st.secretKey = shortened, lossy, secretKey
 	if isNotJSON(converted) {
@@ -449,7 +453,38 @@ func spend(st *state, cost int) bool {
 	return true
 }
 
+// Charge a structured container's delimiters with its first entry, then commas.
+// Each leaf is measured once. Stop at the first overflow, even inside a nested field.
+type resultBudget struct {
+	remaining int
+	stopped   bool
+}
+
+func (b *resultBudget) take(size int) bool {
+	if b.stopped || size > b.remaining {
+		b.stopped = true
+		return false
+	}
+	b.remaining -= size
+	return true
+}
+
+func (b *resultBudget) keep(value any, row bool) bool {
+	switch v := value.(type) {
+	case []any:
+		if len(v) > 0 {
+			return !row || !b.stopped
+		}
+	case *jsonv.Object:
+		if v.Len() > 0 {
+			return !row || !b.stopped
+		}
+	}
+	return b.take(jsonv.Size(plain(value)))
+}
+
 func convert(value jsonv.Value, limit int, st *state, level int) any {
+	budget := st.resultBudget
 	switch v := value.(type) {
 	case nil:
 		return nil
@@ -479,13 +514,24 @@ func convert(value jsonv.Value, limit int, st *state, level int) any {
 			if !spend(st, 1) {
 				break
 			}
+			if budget != nil {
+				cost := 1
+				if index == 0 {
+					cost = 2
+				}
+				if !budget.take(cost) {
+					break
+				}
+			}
 			converted := convert(v[index], limit, st, level+1)
 			if isNotJSON(converted) {
 				st.lossy = true
-				out = append(out, nil)
-			} else {
-				out = append(out, converted)
+				converted = nil
 			}
+			if budget != nil && !budget.keep(converted, true) {
+				break
+			}
+			out = append(out, converted)
 		}
 		return out
 	case *jsonv.Object:
@@ -515,6 +561,17 @@ func convert(value jsonv.Value, limit int, st *state, level int) any {
 				st.lossy = true
 				continue
 			}
+			var before int
+			if budget != nil {
+				before = budget.remaining
+				cost := jsonv.Size(key) + 2 // comma and colon
+				if kept == 0 {
+					cost++ // braces instead of a comma
+				}
+				if !budget.take(cost) {
+					break
+				}
+			}
 			var converted any
 			if st.secretKey != nil && st.secretKey(key) {
 				converted = secretValue(item, limit, st, level+1)
@@ -522,11 +579,20 @@ func convert(value jsonv.Value, limit int, st *state, level int) any {
 				converted = convert(item, limit, st, level+1)
 			}
 			if isNotJSON(converted) {
+				if budget != nil {
+					budget.remaining = before
+				}
 				st.lossy = true
 				continue
 			}
+			if budget != nil && !budget.keep(converted, false) {
+				break
+			}
 			out.Set(key, converted)
 			kept++
+			if budget != nil && budget.stopped {
+				break
+			}
 		}
 		return out
 	default:

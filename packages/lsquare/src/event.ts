@@ -24,7 +24,7 @@ import {
 } from './normalize.js'
 import { JSON_FIELD, Redactor, TEXT_FIELD } from './redact.js'
 import { isParameterName, MAX_PARAMETERS } from './parameters.js'
-import { decodedSize, LIMITS, MAX_ENTRIES, newState, SCAN_BUDGET, type Shaped, type ShapeState, secretString, shapeString, spend } from './shape.js'
+import { decodedSize, jsonBytes, LIMITS, MAX_ENTRIES, newState, plain, RESULT_BYTES, ResultBudget, SCAN_BUDGET, type Shaped, type ShapeState, secretString, shapeString, spend } from './shape.js'
 import { finishTools, shapeTools } from './tools.js'
 import type {
   ConnectionEvent,
@@ -541,7 +541,7 @@ function turnEvent(
 const RESULT_KEYS = ['content', 'structuredContent', 'isError']
 const BLOCK_KEYS = ['type', 'text', 'data', 'mimeType', 'uri', 'name', 'resource', 'bytes']
 
-interface ShapedBlock {
+type ShapedBlock = {
   type: string
   text?: Shaped
   uri?: Shaped
@@ -831,7 +831,11 @@ function shapeResult(value: unknown, state: ShapeState, notes: Notes, sized: boo
   }
   const fields = readFields(value, RESULT_KEYS, true)
   const out: NonNullable<ShapedCall['result']> = blank()
-  if (Array.isArray(fields.content)) {
+  // Reserve the flag and the empty content list before selecting whole blocks.
+  const hasContent = Array.isArray(fields.content)
+  const flag = typeof fields.isError === 'boolean' ? fields.isError : undefined
+  let remaining = RESULT_BYTES - jsonBytes({ content: hasContent ? [] : undefined, isError: flag })
+  if (hasContent) {
     const content = fields.content as unknown[]
     if (content.length > MAX_ENTRIES) state.shortened = true
     const blocks: ShapedBlock[] = []
@@ -839,18 +843,38 @@ function shapeResult(value: unknown, state: ShapeState, notes: Notes, sized: boo
       // One per block, as for any list: past the budget, no more blocks are taken.
       if (!spend(state, 1)) break
       const block = shapeBlock(content[index], state, sized)
-      if (block) blocks.push(block)
-      else notes.dropped[`result.content[${index}]`] = 'wrong_type'
+      if (!block) {
+        notes.dropped[`result.content[${index}]`] = 'wrong_type'
+        continue
+      }
+      // The common text block needs only one string measured, without copying the block.
+      const size = block.type === 'text' && typeof block.text === 'string'
+        ? '{"type":"text","text":}'.length + jsonBytes(block.text)
+        : jsonBytes(plain(block))
+      const bytes = size + (blocks.length ? 1 : 0)
+      if (bytes > remaining) {
+        state.shortened = true
+        break
+      }
+      remaining -= bytes
+      blocks.push(block)
     }
     out.content = blocks
   } else if (fields.content !== undefined) {
     notes.dropped['result.content'] = 'wrong_type'
   }
   if (fields.structuredContent !== undefined) {
-    const structured = shapeAny(fields.structuredContent, LIMITS.result, state, notes, 'result.structuredContent', true)
-    if (structured !== undefined) out.structuredContent = structured
+    remaining -= '"structuredContent":'.length + (hasContent || flag !== undefined ? 1 : 0)
+    const budget = new ResultBudget(remaining)
+    if (remaining > 0) {
+      state.resultBudget = budget
+      const structured = shapeAny(fields.structuredContent, LIMITS.result, state, notes, 'result.structuredContent', true)
+      state.resultBudget = undefined
+      if (structured !== undefined && budget.keep(structured)) out.structuredContent = structured
+    }
+    if (remaining <= 0 || budget.stopped) state.shortened = true
   }
-  if (typeof fields.isError === 'boolean') out.isError = fields.isError
+  if (flag !== undefined) out.isError = flag
   return out
 }
 

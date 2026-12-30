@@ -278,6 +278,12 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
 
 ## What leaves your process
 
+The SDK records up to 32 KiB (32,768 bytes) of compact UTF-8 JSON per tool result before
+redaction. It keeps the error flag, then the first content blocks that fit. Structured data
+uses the remaining space in order. If the SDK leaves anything out to fit, it adds `result`
+to the event's `truncated` list. Redaction can change the final byte count. This limit applies
+only to the recorded copy. The tool's caller receives the full reply.
+
 - Strings in a call's `input` and `agent`, and in a turn, are cut at 16,000 characters, results at
   4,000, a server's instructions at 2,000, a tool's description at 1,000 and `intent` at 500; a cut string ends with `…[+N chars]`, or `…[cut]` once an event's work
   budget for reading strings is spent. Lists and objects keep their first

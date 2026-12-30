@@ -118,6 +118,7 @@ Shaped = Union[str, int, float, bool, None, Cut, Binary, TooDeep, Secret, List["
 @dataclass
 class ShapeState:
     scan: Scan
+    result_budget: ResultBudget | None = None
     #: Something was cut, left out at a limit, or replaced by a size.
     shortened: bool = False
     #: Something couldn't be encoded as JSON and was removed (0.1's `not_json`).
@@ -370,7 +371,9 @@ def _secret_value(value: object, limit: int, state: ShapeState, ancestors: set[i
     state.lossy = False
     # Read as a whole, as 0.1 did: secret key names inside it don't matter.
     state.secret_key = None
+    budget, state.result_budget = state.result_budget, None  # Only the placeholder is recorded.
     converted = _convert(value, limit, state, ancestors, level)
+    state.result_budget = budget
     exact = not state.shortened and not state.lossy
     state.shortened, state.lossy, state.secret_key = shortened, lossy, secret_key
     if converted is NOT_JSON:
@@ -391,6 +394,37 @@ def secret_string(value: str, limit: int, state: ShapeState) -> Shaped:
     end, passed = advance(joined, 0, count)
     state.scan.remaining -= passed
     return Secret(joined if end == len(joined) and whole else None)
+
+
+RESULT_BYTES: Final = 32 * 1024
+
+
+def json_bytes(value: object) -> int:
+    """Compact JSON as written by the SDK, including escapes."""
+    return len(dumps(value).encode("utf-8"))
+
+
+@dataclass
+class ResultBudget:
+    """Charge a container's delimiters with its first entry, then commas. Measure each leaf once."""
+
+    remaining: int
+    stopped: bool = False
+
+    def take(self, size: int) -> bool:
+        if self.stopped or size > self.remaining:
+            self.stopped = True
+            return False
+        self.remaining -= size
+        return True
+
+    def keep(self, value: Shaped, *, row: bool = False) -> bool:
+        if isinstance(value, (list, dict)):
+            if self.stopped and row:
+                return False  # Never keep part of a record in a list.
+            if value:
+                return True  # Its children paid for it.
+        return self.take(json_bytes(plain(value)))
 
 
 def shape_json(value: object, limit: int, state: ShapeState) -> Shaped | NotJson:
@@ -492,6 +526,7 @@ def _convert_value(value: object, limit: int, state: ShapeState, ancestors: set[
             if len(value) > MAX_ENTRIES:
                 state.shortened = True
             scan = state.scan
+            budget = state.result_budget
             for index in range(min(len(value), MAX_ENTRIES)):
                 # Each slot costs one (`spend`, inlined).
                 if scan.remaining < 1:
@@ -499,17 +534,20 @@ def _convert_value(value: object, limit: int, state: ShapeState, ancestors: set[
                     state.shortened = True
                     break
                 scan.remaining -= 1
+                if budget and not budget.take(1 if index else 2):
+                    break
                 item = value[index]
-                if type(item) is int and -MAX_SAFE_INTEGER <= item <= MAX_SAFE_INTEGER:
+                if not budget and type(item) is int and -MAX_SAFE_INTEGER <= item <= MAX_SAFE_INTEGER:
                     # What `_convert` makes of it.
                     items.append(item)
                     continue
                 converted = _convert(item, limit, state, ancestors, level + 1)
                 if converted is NOT_JSON:
                     state.lossy = True
-                    items.append(None)
-                else:
-                    items.append(converted)
+                    converted = None
+                if budget and not budget.keep(converted, row=True):
+                    break
+                items.append(converted)
             return items
         assert source is not None
         return _convert_object(source, limit, state, ancestors, level)
@@ -536,6 +574,7 @@ def _convert_object(source: Mapping[Any, Any], limit: int, state: ShapeState, an
     scan = state.scan
     # Restored by `_secret_value` before it returns, so the same for every entry.
     secret_key = state.secret_key
+    budget = state.result_budget
     for raw in keys.names:
         if kept >= MAX_ENTRIES:
             state.shortened = True
@@ -562,7 +601,11 @@ def _convert_object(source: Mapping[Any, Any], limit: int, state: ShapeState, an
             state.lossy = True
             continue
         hidden = secret_key is not None and secret_key(key)
-        if not hidden and type(item) is int and -MAX_SAFE_INTEGER <= item <= MAX_SAFE_INTEGER:
+        if budget:
+            before = budget.remaining
+            if not budget.take((1 if kept else 2) + json_bytes(key) + 1):
+                break
+        if not budget and not hidden and type(item) is int and -MAX_SAFE_INTEGER <= item <= MAX_SAFE_INTEGER:
             # What `_convert` makes of it.
             out[key] = item
             kept += 1
@@ -571,10 +614,16 @@ def _convert_object(source: Mapping[Any, Any], limit: int, state: ShapeState, an
             _secret_value(item, limit, state, ancestors, level + 1) if hidden else _convert(item, limit, state, ancestors, level + 1)
         )
         if converted is NOT_JSON:
+            if budget:
+                budget.remaining = before
             state.lossy = True
             continue
+        if budget and not budget.keep(converted):
+            break
         out[key] = converted
         kept += 1
+        if budget and budget.stopped:
+            break
     return out
 
 
@@ -592,6 +641,9 @@ __all__ = [
     "MAX_LEVELS",
     "NOT_JSON",
     "SCAN_BUDGET",
+    "RESULT_BYTES",
+    "ResultBudget",
+    "json_bytes",
     "Binary",
     "Cut",
     "Scan",

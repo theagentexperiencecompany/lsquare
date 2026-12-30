@@ -206,6 +206,31 @@ describe('limited diagnostics', () => {
 })
 
 describe('beforeSend', () => {
+  it('bounds results added by the hook, without changing the reply or redacting discarded entries', () => {
+    const pending = call({}, true)
+    const content = Array.from({ length: 100 }, (_, i) => ({ type: 'text', text: i === 0 ? 'buyer@example.org' : prose(4_000) }))
+    content[9]!.text = 'other@example.org ' + prose(3_980)
+    const finished = afterHook({ ...pending.event, result: { content, isError: true } }, pending, context)
+    if (!finished.ok) throw new Error(finished.code)
+    expect(finished.draft.event).toMatchObject({
+      result: { content: [{ type: 'text', text: '[EMAIL_1]' }, ...content.slice(1, 9)], isError: true },
+      redactions: { email: 1 },
+      truncated: ['result'],
+    })
+    expect(content[0]?.text).toBe('buyer@example.org')
+    expect(content).toHaveLength(100)
+  })
+
+  it('stops reading structured data once a nested list runs out of space', () => {
+    let reads = 0
+    const rows = Array.from({ length: 100 }, () => ({ get text() { reads++; return prose(4_000) } }))
+    const structuredContent = { rows, get later() { throw new Error('past the budget') } }
+    const event = call({ result: { value: { structuredContent } } }).event as ToolCallEvent
+    expect(reads).toBe(9)
+    expect(event.result).toEqual({ structuredContent: { rows: Array(8).fill({ text: prose(4_000) }) } })
+    expect(event.truncated).toEqual(['result'])
+  })
+
   it("can't change a call's identity or outline, but can change or remove its content and the client's name", () => {
     const pending = buildCall(
       record({ ids: { orgId: 'org_1', userId: 'u_1' }, client: { name: 'laptop' }, input: { value: { q: 'jane@acme.io' } }, intent: 'x' }),

@@ -11,7 +11,7 @@ import enum
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Final, Literal, TypedDict, TypeVar, Union
+from typing import Any, Final, Literal, TypedDict, TypeVar, Union, cast
 
 from ._jsjson import Budget, dumps, read_fields, size_within
 from ._normalize import (
@@ -48,12 +48,16 @@ from ._shape import (
     LIMITS,
     MAX_ENTRIES,
     MAX_KEYS,
+    RESULT_BYTES,
     SCAN_BUDGET,
+    ResultBudget,
     Shaped,
     ShapeState,
     decoded_size,
     js_length,
+    json_bytes,
     new_state,
+    plain,
     secret_string,
     shape_string,
     spend,
@@ -1013,28 +1017,48 @@ def _shape_result(value: object, state: ShapeState, notes: Notes, sized: bool) -
     fields = read_fields(found, RESULT_KEYS)
     out: ShapedResult = {}
     content = fields.get("content", MISSING)
+    # Reserve the error flag and the empty content list before selecting whole blocks.
+    if type(fields.get("isError")) is bool:
+        out["isError"] = fields["isError"]
+    if isinstance(content, (list, tuple)):
+        out["content"] = []
+    remaining = RESULT_BYTES - json_bytes(out)
     if isinstance(content, (list, tuple)):
         if len(content) > MAX_ENTRIES:
             state.shortened = True
-        blocks: list[ShapedBlock] = []
+        blocks = out["content"]
         for index in range(min(len(content), MAX_ENTRIES)):
             # One per block, as for any list: past the budget, no more blocks are taken.
             if not spend(state, 1):
                 break
             block = _shape_block(content[index], state, sized)
             if block is not None:
+                # Measure ordinary text without copying the block.
+                if block["type"] == "text" and isinstance(block.get("text"), str):
+                    size = len('{"type":"text","text":}') + json_bytes(block["text"])
+                else:
+                    size = json_bytes(plain(cast(Shaped, block)))
+                size += bool(blocks)
+                if size > remaining:
+                    state.shortened = True
+                    break
+                remaining -= size
                 blocks.append(block)
             else:
                 notes.dropped[f"result.content[{index}]"] = "wrong_type"
-        out["content"] = blocks
     elif content is not MISSING:
         notes.dropped["result.content"] = "wrong_type"
     if "structuredContent" in fields:
-        structured = shape_any(fields["structuredContent"], LIMITS.result, state, notes, "result.structuredContent", True)
-        if structured is not MISSING:
-            out["structuredContent"] = structured
-    if type(fields.get("isError")) is bool:
-        out["isError"] = fields["isError"]
+        remaining -= len('"structuredContent":') + bool(out)
+        budget = ResultBudget(remaining)
+        if remaining > 0:
+            state.result_budget = budget
+            structured = shape_any(fields["structuredContent"], LIMITS.result, state, notes, "result.structuredContent", True)
+            state.result_budget = None
+            if structured is not MISSING and budget.keep(structured):
+                out["structuredContent"] = structured
+        if remaining <= 0 or budget.stopped:
+            state.shortened = True
     return out
 
 

@@ -1116,5 +1116,261 @@
         "task": "wrong_type"
       }
     }
+  },
+  {
+    "name": "a result of exactly 32 KiB keeps all its blocks and the error flag",
+    "call": {
+      "result": {
+        "content": [
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$prose": 662}}
+        ],
+        "isError": true
+      }
+    },
+    "event": {
+      "eventId": "case-call",
+      "schemaVersion": 2,
+      "source": "live",
+      "kind": "tool_call",
+      "callId": "case-call",
+      "toolName": "search_orders",
+      "status": "completed",
+      "durationMs": 1,
+      "result": {
+        "content": [
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$prose": 662}}
+        ],
+        "isError": true
+      }
+    }
+  },
+  {
+    "name": "one byte over the result budget stops at the last complete block before the hook",
+    "call": {
+      "result": {
+        "content": [
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$prose": 663}},
+          {"type": "text", "text": "smaller but later"}
+        ],
+        "isError": true
+      }
+    },
+    "event": {
+      "eventId": "case-call",
+      "schemaVersion": 2,
+      "source": "live",
+      "kind": "tool_call",
+      "callId": "case-call",
+      "toolName": "search_orders",
+      "status": "completed",
+      "durationMs": 1,
+      "result": {
+        "content": [
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}}
+        ],
+        "isError": true
+      },
+      "truncated": ["result"]
+    },
+    "hook": {
+      "seen": {
+        "result": {
+          "content": [
+            {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+            {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}}
+          ],
+          "isError": true
+        }
+      }
+    }
+  },
+  {
+    "name": "escaped JSON in structured rows shares the block budget and leaves no partial row",
+    "call": {
+      "result": {
+        "content": [{"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}}],
+        "structuredContent": {
+          "rows": [
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}}
+          ],
+          "later": "later"
+        },
+        "isError": false
+      }
+    },
+    "event": {
+      "eventId": "case-call",
+      "schemaVersion": 2,
+      "source": "live",
+      "kind": "tool_call",
+      "callId": "case-call",
+      "toolName": "search_orders",
+      "status": "completed",
+      "durationMs": 1,
+      "result": {
+        "content": [{"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}}],
+        "structuredContent": {
+          "rows": [
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}},
+            {"note": {"$repeat": ["\"", 1000]}}
+          ]
+        },
+        "isError": false
+      },
+      "truncated": ["result"]
+    }
+  },
+  {
+    "name": "deep structured results keep the first records and redact only those kept",
+    "call": {
+      "result": {
+        "structuredContent": {
+          "items": [
+            {"text": {"$repeat": ["\ud83d\ude00", 4000]}},
+            {"text": {"$repeat": ["\ud83d\ude00", 4000]}},
+            {"text": {"$prose": 1000}, "email": "ignored@example.org"}
+          ]
+        }
+      }
+    },
+    "event": {
+      "eventId": "case-call",
+      "schemaVersion": 2,
+      "source": "live",
+      "kind": "tool_call",
+      "callId": "case-call",
+      "toolName": "search_orders",
+      "status": "completed",
+      "durationMs": 1,
+      "result": {
+        "structuredContent": {
+          "items": [{"text": {"$repeat": ["\ud83d\ude00", 4000]}}, {"text": {"$repeat": ["\ud83d\ude00", 4000]}}]
+        }
+      },
+      "truncated": ["result"]
+    }
+  },
+  {
+    "name": "a cut counts its marker but not the lookahead used by redaction",
+    "call": {
+      "result": {
+        "content": [
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 8000]}},
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$prose": 900}}
+        ]
+      }
+    },
+    "event": {
+      "eventId": "case-call",
+      "schemaVersion": 2,
+      "source": "live",
+      "kind": "tool_call",
+      "callId": "case-call",
+      "toolName": "search_orders",
+      "status": "completed",
+      "durationMs": 1,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": {"$concat": [{"$repeat": ["\ud83d\ude00", 4000]}, "\u2026[+4000 chars]"]}
+          },
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}}
+        ]
+      },
+      "truncated": ["result"]
+    }
+  },
+  {
+    "name": "structured content that cannot fit does not displace the content or error flag",
+    "call": {
+      "result": {
+        "content": [
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$prose": 662}}
+        ],
+        "isError": true,
+        "structuredContent": {"ok": true}
+      }
+    },
+    "event": {
+      "eventId": "case-call",
+      "schemaVersion": 2,
+      "source": "live",
+      "kind": "tool_call",
+      "callId": "case-call",
+      "toolName": "search_orders",
+      "status": "completed",
+      "durationMs": 1,
+      "result": {
+        "content": [
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$repeat": ["\ud83d\ude00", 4000]}},
+          {"type": "text", "text": {"$prose": 662}}
+        ],
+        "isError": true
+      },
+      "truncated": ["result"]
+    }
+  },
+  {
+    "name": "hidden values count only as placeholders and omitted values do not affect redaction",
+    "call": {
+      "result": {
+        "structuredContent": {
+          "token": [{"$repeat": ["\ud83d\ude00", 4000]}, {"$repeat": ["\ud83d\ude00", 4000]}, {"$prose": 1000}],
+          "email": "buyer@example.org",
+          "rows": [
+            {"$repeat": ["\ud83d\ude00", 4000]},
+            {"$repeat": ["\ud83d\ude00", 4000]},
+            {"$repeat": ["\ud83d\ude00", 4000]}
+          ],
+          "later": "other@example.org"
+        }
+      }
+    },
+    "event": {
+      "eventId": "case-call",
+      "schemaVersion": 2,
+      "source": "live",
+      "kind": "tool_call",
+      "callId": "case-call",
+      "toolName": "search_orders",
+      "status": "completed",
+      "durationMs": 1,
+      "result": {
+        "structuredContent": {
+          "token": "[SECRET_1]",
+          "email": "[EMAIL_1]",
+          "rows": [{"$repeat": ["\ud83d\ude00", 4000]}, {"$repeat": ["\ud83d\ude00", 4000]}]
+        }
+      },
+      "redactions": {"secret": 1, "email": 1},
+      "truncated": ["result"]
+    }
   }
 ]

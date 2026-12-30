@@ -660,6 +660,12 @@ mcp.AddTool(server, ask, func(ctx context.Context, request *mcp.CallToolRequest,
 
 ## What leaves your process
 
+The SDK records up to 32 KiB (32,768 bytes) of compact UTF-8 JSON per tool result before
+redaction. It keeps the error flag, then the first content blocks that fit. Structured data
+uses the remaining space in order. If the SDK leaves anything out to fit, it adds `result`
+to the event's `truncated` list. Redaction can change the final byte count. This limit applies
+only to the recorded copy. The tool's caller receives the full reply.
+
 - Strings in a call's `input` are cut at 16,000 characters, in its result at 4,000, the server's
   instructions at 2,000, a tool's description at 1,000 and a call's `intent` at 500; a cut string ends with `…[+N chars]`, or `…[cut]` once an event's work
   budget for reading strings is spent. In a `tools` event, a tool's title and a parameter's

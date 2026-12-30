@@ -66,6 +66,7 @@ export type Shaped = string | number | boolean | null | Cut | Binary | TooDeep |
 
 export interface ShapeState {
   scan: Scan
+  resultBudget: ResultBudget | undefined
   /** Something was cut, left out at a limit, or replaced by a size. */
   shortened: boolean
   /** Something couldn't be encoded as JSON and was removed (0.1's `not_json`). */
@@ -89,6 +90,7 @@ export function newState(
   const { budget, afterHook, cuts, secretKeys } = blank(options)
   return {
     scan: { remaining: budget ?? SCAN_BUDGET },
+    resultBudget: undefined,
     shortened: false,
     lossy: false,
     afterHook: afterHook ?? false,
@@ -278,14 +280,15 @@ export function plain(value: Shaped): Json {
 function secretValue(value: unknown, limit: number, state: ShapeState, ancestors: Set<object>, level: number): Shaped | typeof NOT_JSON {
   if (value === null || typeof value === 'boolean' || value === '') return value
   if (typeof value === 'string') return secretString(value, limit, state)
-  const { shortened, lossy, secretKey } = state
+  const { shortened, lossy, secretKey, resultBudget } = state
   state.shortened = false
   state.lossy = false
   // Read as a whole, as 0.1 did: secret key names inside it don't matter.
   state.secretKey = undefined
+  state.resultBudget = undefined // Only the placeholder is recorded.
   const converted = convert(value, limit, state, ancestors, level)
   const exact = !state.shortened && !state.lossy
-  Object.assign(state, { shortened, lossy, secretKey })
+  Object.assign(state, { shortened, lossy, secretKey, resultBudget })
   if (converted === NOT_JSON) return NOT_JSON
   const container = Array.isArray(converted) || (typeof converted === 'object' && converted !== null && Object.getPrototypeOf(converted) === Object.prototype)
   // Empty as it was given, not made empty by the budget or by leaving out what JSON can't hold.
@@ -326,6 +329,33 @@ export function spend(state: ShapeState, cost: number): boolean {
   }
   state.scan.remaining -= cost
   return true
+}
+
+/** Compact UTF-8 JSON of the shaped result, before redaction. A cut's lookahead is never sent. */
+export const RESULT_BYTES = 32 * 1024
+const encoder = new TextEncoder()
+export const jsonBytes = (value: unknown): number => encoder.encode(JSON.stringify(value)).length
+
+/** Charge a structured container's delimiters with its first entry, then commas.
+ * Each leaf is measured once. Stop at the first overflow, even inside a nested field. */
+export class ResultBudget {
+  stopped = false
+  constructor(public remaining: number) {}
+
+  take(bytes: number): boolean {
+    if (bytes > this.remaining) this.stopped = true
+    if (this.stopped) return false
+    this.remaining -= bytes
+    return true
+  }
+
+  keep(value: Shaped, row = false): boolean {
+    if (Array.isArray(value) || isPlainObject(value)) {
+      if (this.stopped && row) return false // Never keep part of a record in a list.
+      if (Object.keys(value).length) return true // Its children paid for it.
+    }
+    return this.take(jsonBytes(plain(value)))
+  }
 }
 
 function convert(value: unknown, limit: number, state: ShapeState, ancestors: Set<object>, level: number): Shaped | typeof NOT_JSON {
@@ -377,6 +407,7 @@ function convert(value: unknown, limit: number, state: ShapeState, ancestors: Se
     return new TooDeep()
   }
 
+  const budget = state.resultBudget
   ancestors.add(value)
   try {
     if (Array.isArray(value)) {
@@ -385,15 +416,14 @@ function convert(value: unknown, limit: number, state: ShapeState, ancestors: Se
       const end = Math.min(value.length, MAX_ENTRIES)
       // Index loop: holes and undefined items cost a visit too, and become null, as in JSON.
       for (let index = 0; index < end; index++) {
+        if (budget && !budget.take(index ? 1 : 2)) break
         if (!spend(state, 1)) break
         const item: unknown = value[index]
         const converted = item === undefined ? NOT_JSON : convert(item, limit, state, ancestors, level + 1)
-        if (converted === NOT_JSON) {
-          state.lossy = true
-          out.push(null)
-        } else {
-          out.push(converted)
-        }
+        if (converted === NOT_JSON) state.lossy = true
+        const entry = converted === NOT_JSON ? null : converted
+        if (budget && !budget.keep(entry, true)) break
+        out.push(entry)
       }
       return out
     }
@@ -420,16 +450,21 @@ function convert(value: unknown, limit: number, state: ShapeState, ancestors: Se
         state.lossy = true
         continue
       }
+      const before = budget?.remaining
+      if (budget && !budget.take((kept ? 1 : 2) + jsonBytes(key) + 1)) break
       const hidden = state.secretKey?.(key) === true
       const converted = hidden ? secretValue(item, limit, state, ancestors, level + 1) : convert(item, limit, state, ancestors, level + 1)
       if (converted === NOT_JSON) {
+        if (budget && before !== undefined) budget.remaining = before
         state.lossy = true
         continue
       }
+      if (budget && !budget.keep(converted)) break
       // Added as a literal adds it (see put()): the app's own key names, which a polluted
       // Object.prototype may hold too.
       put(out, key, converted)
       kept++
+      if (budget?.stopped) break
     }
     return out
   } finally {

@@ -549,6 +549,12 @@ to the call's own event:
 
 ## What leaves your process
 
+The SDK records up to 32 KiB (32,768 bytes) of compact UTF-8 JSON per tool result before
+redaction. It keeps the error flag, then the first content blocks that fit. Structured data
+uses the remaining space in order. If the SDK leaves anything out to fit, it adds `result`
+to the event's `truncated` list. Redaction can change the final byte count. This limit applies
+only to the recorded copy. The tool's caller receives the full reply.
+
 The same as from the [TypeScript](../lsquare/README.md#what-leaves-your-process) and Python SDKs,
 by the same rules ([`packages/contract/REDACTION.md`](../contract/REDACTION.md)): emails, phone
 numbers, card numbers, known formats of API keys and tokens, credentials in URLs, private keys and

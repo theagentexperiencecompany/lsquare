@@ -12,7 +12,7 @@ use regex::Regex;
 use serde_json::{Map, Number, Value};
 
 use crate::catalog::Passed;
-use crate::json::utf16_len;
+use crate::json::{json_size, utf16_len};
 use crate::normalize::{
     connection_id, count, finish_metadata, finish_turn_fields, id_value, metadata_size,
     metadata_value, named, reserve_turn_fields, shape_any, shape_field, shape_text,
@@ -20,9 +20,9 @@ use crate::normalize::{
 };
 use crate::redact::{Pattern, Redactor, JSON_FIELD};
 use crate::shape::{
-    decoded_size, secret_string, shape_object, shape_string, spend, weight, KeyNames, ShapeState,
-    Shaped, LIMIT_DESCRIPTION, LIMIT_INPUT, LIMIT_INSTRUCTIONS, LIMIT_INTENT, LIMIT_RESULT,
-    LIMIT_USER_AGENT, MAX_ENTRIES, SCAN_BUDGET,
+    decoded_size, plain, secret_string, shape_object, shape_string, spend, weight, KeyNames,
+    ResultBudget, ShapeState, Shaped, LIMIT_DESCRIPTION, LIMIT_INPUT, LIMIT_INSTRUCTIONS,
+    LIMIT_INTENT, LIMIT_RESULT, LIMIT_USER_AGENT, MAX_ENTRIES, SCAN_BUDGET,
 };
 use crate::tools::{
     finish_name, finish_tools, is_parameter_name, reserve_tools, shape_tools, ShapedTool,
@@ -1459,6 +1459,41 @@ fn reshape_call(
     Some(shaped)
 }
 
+const RESULT_BYTES: usize = 32 * 1024;
+
+impl ShapedBlock {
+    // The same fields go into the pre-redaction budget and the event.
+    fn json(&self, mut text: impl FnMut(&Shaped) -> Value) -> Value {
+        let mut out = Map::new();
+        out.insert("type".into(), text(&Shaped::String(self.kind.clone())));
+        for (key, value) in [
+            ("uri", &self.uri),
+            ("name", &self.name),
+            ("mimeType", &self.mime_type),
+            ("text", &self.text),
+        ] {
+            if let Some(value) = value {
+                out.insert(key.into(), text(value));
+            }
+        }
+        if let Some(bytes) = &self.bytes {
+            out.insert("bytes".into(), Value::Number(bytes.clone()));
+        }
+        Value::Object(out)
+    }
+}
+
+fn result_remaining(flag: Option<bool>, content: bool) -> usize {
+    let mut remaining = RESULT_BYTES - 2; // outer braces
+    if let Some(flag) = flag {
+        remaining -= r#""isError":"#.len() + json_size(&flag);
+    }
+    if content {
+        remaining -= r#""content":[]"#.len() + usize::from(flag.is_some());
+    }
+    remaining
+}
+
 /// MCP's result without anything binary: files become their size, text is shortened. `sized`:
 /// `before_send`'s output, whose files may already be only their size.
 fn shape_result(
@@ -1491,7 +1526,14 @@ fn shape_result(
                     if other.is_some() {
                         notes.drop("result.content", "wrong_type");
                     }
-                    return finish_result(out, None, fields.get("structuredContent"), state, notes);
+                    let remaining = result_remaining(out.is_error, false);
+                    return finish_result(
+                        out,
+                        remaining,
+                        fields.get("structuredContent"),
+                        state,
+                        notes,
+                    );
                 }
             }
         }
@@ -1531,6 +1573,7 @@ fn shape_blocks<'a, 'b: 'a>(
     if total > MAX_ENTRIES {
         state.shortened = true;
     }
+    let mut remaining = result_remaining(out.is_error, true);
     let mut shaped = Vec::new();
     for (index, block) in blocks.take(MAX_ENTRIES).enumerate() {
         // One per block, as for any list: past the budget, no more blocks are taken.
@@ -1538,30 +1581,63 @@ fn shape_blocks<'a, 'b: 'a>(
             break;
         }
         match block.and_then(|block| shape_block(block, state, sized)) {
-            Some(block) => shaped.push(block),
+            Some(block) => {
+                // Measure ordinary text without copying the block.
+                let size = match &block.text {
+                    Some(Shaped::String(text)) if block.kind == "text" => {
+                        r#"{"type":"text","text":}"#.len() + json_size(text)
+                    }
+                    _ => json_size(&block.json(plain)),
+                } + usize::from(!shaped.is_empty());
+                if size > remaining {
+                    state.shortened = true;
+                    break;
+                }
+                remaining -= size;
+                shaped.push(block);
+            }
             None => notes.drop(format!("result.content[{index}]"), "wrong_type"),
         }
     }
-    finish_result(out, Some(shaped), structured, state, notes)
+    let mut out = out;
+    out.content = Some(shaped);
+    finish_result(out, remaining, structured, state, notes)
 }
 
 fn finish_result(
     mut out: ShapedResult,
-    content: Option<Vec<ShapedBlock>>,
+    remaining: usize,
     structured: Option<&Value>,
     state: &mut ShapeState,
     notes: &mut Notes,
 ) -> Option<ShapedResult> {
-    out.content = content;
     if let Some(structured) = structured {
-        out.structured = Some(shape_any(
+        let prefix = r#""structuredContent":"#.len()
+            + usize::from(out.content.is_some() || out.is_error.is_some());
+        if remaining <= prefix {
+            state.shortened = true;
+            return Some(out);
+        }
+        state.result_budget = Some(ResultBudget {
+            remaining: remaining - prefix,
+            stopped: false,
+        });
+        let value = shape_any(
             structured,
             LIMIT_RESULT,
             state,
             notes,
             "result.structuredContent",
             true,
-        ));
+        );
+        let mut budget = state
+            .result_budget
+            .take()
+            .expect("structured result budget");
+        if budget.keep(&value, false) {
+            out.structured = Some(value);
+        }
+        state.shortened |= budget.stopped;
     }
     Some(out)
 }
@@ -1747,29 +1823,7 @@ fn call_event(
         if let Some(content) = &shaped.content {
             let blocks: Vec<Value> = content
                 .iter()
-                .map(|block| {
-                    let mut out = Map::new();
-                    out.insert(
-                        "type".into(),
-                        redactor
-                            .finalize_text(&Shaped::String(block.kind.clone()), all)
-                            .into(),
-                    );
-                    for (key, value) in [
-                        ("uri", &block.uri),
-                        ("name", &block.name),
-                        ("mimeType", &block.mime_type),
-                        ("text", &block.text),
-                    ] {
-                        if let Some(value) = value {
-                            out.insert(key.into(), redactor.finalize_text(value, all).into());
-                        }
-                    }
-                    if let Some(bytes) = &block.bytes {
-                        out.insert("bytes".into(), Value::Number(bytes.clone()));
-                    }
-                    Value::Object(out)
-                })
+                .map(|block| block.json(|value| redactor.finalize_text(value, all).into()))
                 .collect();
             result.insert("content".into(), Value::Array(blocks));
         }

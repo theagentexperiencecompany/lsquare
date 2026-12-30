@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 
-use crate::json::{advance, js_entries, js_held, stringify, utf16_len};
+use crate::json::{advance, js_entries, js_held, json_size, stringify, utf16_len};
 
 /// Characters (code points) read per event, plus one per value visited, across all its fields.
 pub(crate) const SCAN_BUDGET: usize = 1_000_000;
@@ -101,6 +101,7 @@ pub(crate) fn normalize_key(key: &str) -> String {
 }
 
 pub(crate) struct ShapeState<'a> {
+    pub result_budget: Option<ResultBudget>,
     /// What is left of the scan budget.
     pub remaining: usize,
     /// Something was cut, left out at a limit, or replaced by a size.
@@ -121,6 +122,7 @@ impl<'a> ShapeState<'a> {
     pub(crate) fn new(secret_keys: Option<&'a KeyNames>) -> Self {
         ShapeState {
             remaining: SCAN_BUDGET,
+            result_budget: None,
             shortened: false,
             lossy: false,
             after_hook: false,
@@ -422,7 +424,9 @@ fn secret_value(value: &Value, limit: usize, state: &mut ShapeState, level: usiz
     state.lossy = false;
     // Read as a whole: secret key names inside it don't matter.
     state.secret_key = false;
+    let budget = state.result_budget.take(); // Only the placeholder is recorded.
     let converted = convert(value, limit, state, level);
+    state.result_budget = budget;
     let exact = !state.shortened && !state.lossy;
     state.shortened = shortened;
     state.lossy = lossy;
@@ -458,6 +462,32 @@ pub(crate) fn shape_json(value: &Value, limit: usize, state: &mut ShapeState) ->
     convert(value, limit, state, 0)
 }
 
+/// Charge a structured container's delimiters with its first entry, then commas.
+/// Each leaf is measured once. Stop at the first overflow, even inside a nested field.
+pub(crate) struct ResultBudget {
+    pub remaining: usize,
+    pub stopped: bool,
+}
+
+impl ResultBudget {
+    fn take(&mut self, size: usize) -> bool {
+        if self.stopped || size > self.remaining {
+            self.stopped = true;
+            return false;
+        }
+        self.remaining -= size;
+        true
+    }
+
+    pub fn keep(&mut self, value: &Shaped, row: bool) -> bool {
+        match value {
+            Shaped::Array(items) if !items.is_empty() => !row || !self.stopped,
+            Shaped::Object(entries) if !entries.is_empty() => !row || !self.stopped,
+            _ => self.take(json_size(&plain(value))),
+        }
+    }
+}
+
 fn convert(value: &Value, limit: usize, state: &mut ShapeState, level: usize) -> Shaped {
     match value {
         Value::Null => Shaped::Null,
@@ -477,7 +507,20 @@ fn convert(value: &Value, limit: usize, state: &mut ShapeState, level: usize) ->
                 if !spend(state, 1) {
                     break;
                 }
-                out.push(convert(item, limit, state, level + 1));
+                if let Some(budget) = &mut state.result_budget {
+                    if !budget.take(if out.is_empty() { 2 } else { 1 }) {
+                        break;
+                    }
+                }
+                let entry = convert(item, limit, state, level + 1);
+                if state
+                    .result_budget
+                    .as_mut()
+                    .is_some_and(|b| !b.keep(&entry, true))
+                {
+                    break;
+                }
+                out.push(entry);
             }
             Shaped::Array(out)
         }
@@ -522,12 +565,28 @@ fn convert_entries(
             state.lossy = true;
             continue;
         }
+        if let Some(budget) = &mut state.result_budget {
+            let prefix = if out.is_empty() { 2 } else { 1 };
+            if !budget.take(prefix + json_size(key) + 1) {
+                break;
+            }
+        }
         let converted = if state.hides(key) {
             secret_value(item, limit, state, level + 1)
         } else {
             convert(item, limit, state, level + 1)
         };
+        if state
+            .result_budget
+            .as_mut()
+            .is_some_and(|b| !b.keep(&converted, false))
+        {
+            break;
+        }
         out.push((key.clone(), converted));
+        if state.result_budget.as_ref().is_some_and(|b| b.stopped) {
+            break;
+        }
     }
     Shaped::Object(out)
 }
