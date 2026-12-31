@@ -27,6 +27,10 @@ from urllib.parse import urlsplit
 from ._threads import interrupts
 
 MAX_RESPONSE_BYTES = 64 * 1024
+#: How long an idle keep-alive connection may sit before being discarded.
+IDLE_CONNECTION_TTL_S = 30.0
+#: Default number of idle keep-alive connections kept per Exchange.
+DEFAULT_MAX_IDLE_CONNECTIONS = 4
 #: How long a resolved address is kept.
 ADDRESS_TTL_S = 60.0
 #: How long the resolver thread waits for a lookup before it exits.
@@ -99,6 +103,30 @@ def _shut(sock: socket.socket | None) -> None:
         pass
 
 
+def _close_quietly(sock: socket.socket) -> None:
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _is_stale(sock: socket.socket) -> bool:
+    try:
+        if sock.fileno() < 0:
+            return True
+        if isinstance(sock, ssl.SSLSocket):
+            # Do not run selectors.select(0) on TLS sockets: TLS 1.3 NewSessionTicket
+            # post-handshake messages make the fd readable on healthy idle connections.
+            return bool(sock.pending())
+        if _green_sockets_beside_a_kernel_selector():
+            return False
+        with selectors.DefaultSelector() as selector:
+            selector.register(sock, selectors.EVENT_READ)
+            return bool(selector.select(0))
+    except Exception:
+        return True
+
+
 class Resolver:
     """One thread per client resolves host names, one at a time, for every request waiting on one.
 
@@ -106,9 +134,13 @@ class Resolver:
     returns, so a hung resolver never costs more than this one thread.
     """
 
-    def __init__(self, start_thread: StartThread, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, start_thread: StartThread, clock: Callable[[], float] = time.monotonic,
+        pending: Callable[[], bool] | None = None,
+    ) -> None:
         self._start_thread = start_thread
         self._clock = clock
+        self._pending = pending
         #: Reentrant: shutdown() from a signal handler can stop it on a thread inside resolve().
         self._lock = threading.RLock()
         self._cache: dict[tuple[str, int], tuple[float, list[Address]]] = {}
@@ -124,6 +156,17 @@ class Resolver:
             hit = self._cache.get((host, port))
             return hit[1] if hit is not None and hit[0] > self._clock() else None
 
+    def prepare(self) -> None:
+        """Have a worker ready before Python can refuse thread starts at exit. No lookup yet."""
+        with self._lock:
+            if self._stopping or self._owner:
+                return
+        try:
+            self._ensure_thread()
+        except NetworkError:
+            # A temporary refusal needn't fail capture. The send will try again.
+            pass
+
     def resolve(self, host: str, port: int, timeout: float) -> list[Address]:
         if _is_ip(host):
             return _getaddrinfo(host, port)
@@ -138,6 +181,14 @@ class Resolver:
                 self._waiting[key] = lookup
                 self._queue.append(key)
                 self._wake.notify()
+        self._ensure_thread()
+        if not lookup.done.wait(max(0.0, timeout)):
+            raise NetworkError("Resolving the host took longer than the request's deadline.")
+        if lookup.error is not None or lookup.addresses is None:
+            raise NetworkError("The host could not be resolved.")
+        return lookup.addresses
+
+    def _ensure_thread(self) -> None:
         token = object()
         try:
             if self._owner.setdefault("thread", token) is token:
@@ -151,11 +202,6 @@ class Resolver:
             if not isinstance(error, Exception):
                 raise
             raise NetworkError("The resolver thread could not start.") from None
-        if not lookup.done.wait(max(0.0, timeout)):
-            raise NetworkError("Resolving the host took longer than the request's deadline.")
-        if lookup.error is not None or lookup.addresses is None:
-            raise NetworkError("The host could not be resolved.")
-        return lookup.addresses
 
     def reset(self) -> None:
         """After a fork: the child has none of the parent's threads."""
@@ -184,7 +230,10 @@ class Resolver:
         while True:
             with self._lock:
                 while not self._queue:
-                    if self._stopping or (not self._wake.wait(IDLE_S) and not self._queue):
+                    if self._stopping or (
+                        not self._wake.wait(IDLE_S) and not self._queue
+                        and not (self._pending and self._pending())
+                    ):
                         self._owner.pop("thread", None)
                         return
                 key = self._queue.pop(0)
@@ -328,6 +377,11 @@ def tls_context() -> ssl.SSLContext:
     with _tls_lock:
         if _tls_context is None:
             context = ssl.create_default_context()
+            # Set an explicit floor before sharing the context, preserving stricter defaults.
+            default_minimum = context.minimum_version
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            if default_minimum > ssl.TLSVersion.TLSv1_2:
+                context.minimum_version = default_minimum
             context.sslsocket_class = _DeadlineSSLSocket
             try:
                 if context.cert_store_stats().get("x509_ca", 0) == 0:
@@ -359,10 +413,12 @@ class Exchange:
         resolver: Resolver,
         schedule: Schedule,
         clock: Callable[[], float] = time.monotonic,
+        max_idle: int = DEFAULT_MAX_IDLE_CONNECTIONS,
     ) -> None:
         parts = urlsplit(url)
         self._https = parts.scheme == "https"
         self._host = parts.hostname or ""
+        self._needs_dns = not _is_ip(self._host)
         # Port 0 is the one written, as fetch reads it (which then can't connect), not the default.
         self._port = parts.port if parts.port is not None else (443 if self._https else 80)
         self._path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
@@ -374,6 +430,67 @@ class Exchange:
         self._resolver = resolver
         self._schedule = schedule
         self._clock = clock
+        self._pool_lock = threading.RLock()
+        self._idle: list[tuple[float, socket.socket]] = []
+        self._max_idle = max(0, max_idle)
+        self._closed = False
+
+    def prepare(self) -> None:
+        if self._needs_dns:
+            self._resolver.prepare()
+
+    def _acquire(self) -> socket.socket | None:
+        while True:
+            expired: list[socket.socket] = []
+            candidate: socket.socket | None = None
+            now = self._clock()
+            with self._pool_lock:
+                while self._idle:
+                    returned_at, sock = self._idle.pop()
+                    if now - returned_at < IDLE_CONNECTION_TTL_S:
+                        candidate = sock
+                        break
+                    expired.append(sock)
+            for sock in expired:
+                _close_quietly(sock)
+            if candidate is None:
+                return None
+            if _is_stale(candidate):
+                _close_quietly(candidate)
+                continue
+            return candidate
+
+    def _release(self, sock: socket.socket) -> None:
+        if hasattr(sock, "deadline"):
+            sock.deadline = None
+        to_close: list[socket.socket] = []
+        with self._pool_lock:
+            if self._closed or self._max_idle <= 0:
+                to_close.append(sock)
+            else:
+                self._idle.append((self._clock(), sock))
+                while len(self._idle) > self._max_idle:
+                    _, oldest = self._idle.pop(0)
+                    to_close.append(oldest)
+        for old in to_close:
+            _close_quietly(old)
+
+    def close(self) -> None:
+        with self._pool_lock:
+            self._closed = True
+            idle = [sock for _, sock in self._idle]
+            self._idle.clear()
+        for sock in idle:
+            _close_quietly(sock)
+
+    def reset(self) -> None:
+        """After a fork: close the child's inherited socket copies without shutting them down."""
+        idle = [sock for _, sock in self._idle]
+        self._pool_lock = threading.RLock()
+        self._idle = []
+        self._closed = False
+        for sock in idle:
+            _close_quietly(sock)
 
     def post(self, body: bytes, timeout_s: float, abort: Abort) -> Reply:
         deadline = self._clock() + timeout_s
@@ -386,16 +503,24 @@ class Exchange:
 
         cancel_watchdog = self._schedule(timeout_s, abort.abort)
         sock: socket.socket | None = None
+        response: http.client.HTTPResponse | None = None
+        reusable = False
         try:
-            addresses = self._resolver.resolve(self._host, self._port, left())
-            sock = self._connect(addresses, left, deadline)
-            abort._attach(sock)
-            if self._https:
-                sock.settimeout(left())
-                sock = tls_context().wrap_socket(sock, server_hostname=self._host)
-                if isinstance(sock, _DeadlineSSLSocket):
+            sock = self._acquire()
+            if sock is not None:
+                if hasattr(sock, "deadline"):
                     sock.deadline = self._deadline_wall(deadline)
                 abort._attach(sock)
+            else:
+                addresses = self._resolver.resolve(self._host, self._port, left())
+                sock = self._connect(addresses, left, deadline)
+                abort._attach(sock)
+                if self._https:
+                    sock.settimeout(left())
+                    sock = tls_context().wrap_socket(sock, server_hostname=self._host)
+                    if isinstance(sock, _DeadlineSSLSocket):
+                        sock.deadline = self._deadline_wall(deadline)
+                    abort._attach(sock)
             connection = _Connection(self._host, self._port, timeout=left())
             connection.sock = sock
             sock.settimeout(left())
@@ -410,6 +535,10 @@ class Exchange:
             text: str | None = ""
             if 200 <= status < 300:
                 text = self._read(response, sock, left)
+                # On Python 3.10, read1() leaves the response open after the last
+                # Content-Length byte. For chunked replies, wait for the final chunk.
+                complete = response.length == 0 or response.isclosed()
+                reusable = text is not None and not response.will_close and complete
             return Reply(status=status, retry_after=retry_after, body=text)
         except NetworkError:
             raise
@@ -418,11 +547,16 @@ class Exchange:
         finally:
             cancel_watchdog()
             abort._attach(None)
-            if sock is not None:
+            if response is not None:
                 try:
-                    sock.close()
-                except OSError:
+                    response.close()
+                except Exception:
                     pass
+            if sock is not None:
+                if reusable and not abort.aborted:
+                    self._release(sock)
+                else:
+                    _close_quietly(sock)
 
     def _deadline_wall(self, deadline: float) -> float:
         """The deadline on `time.monotonic()`, which the sockets read (the exchange's clock may be a test's)."""

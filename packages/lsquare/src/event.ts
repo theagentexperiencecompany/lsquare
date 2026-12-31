@@ -24,7 +24,7 @@ import {
 } from './normalize.js'
 import { JSON_FIELD, Redactor, TEXT_FIELD } from './redact.js'
 import { isParameterName, MAX_PARAMETERS } from './parameters.js'
-import { decodedSize, LIMITS, MAX_ENTRIES, newState, SCAN_BUDGET, type Shaped, type ShapeState, secretString, shapeString, spend } from './shape.js'
+import { decodedSize, jsonBytes, LIMITS, MAX_ENTRIES, newState, plain, RESULT_BYTES, ResultBudget, SCAN_BUDGET, type Shaped, type ShapeState, secretString, shapeString, spend } from './shape.js'
 import { finishTools, shapeTools } from './tools.js'
 import type {
   ConnectionEvent,
@@ -133,6 +133,9 @@ export interface Draft {
   kind: LSquareEvent['kind']
   /** The event as `beforeSend` sees it, or as sent when there is none. */
   event: LSquareEvent
+  /** Cached compact JSON of `event` once final, and its UTF-8 byte length. */
+  json?: string
+  bytes?: number
   /** Keeps numbering across `beforeSend`. */
   redactor: Redactor
   /** Fields the hook can't change, restored from here. */
@@ -428,6 +431,9 @@ function finish(draft: Draft, final: boolean, context: Context): Built {
   // Diagnostics keep only a few small fields, whatever the full event's size.
   if (final && draft.diagnostics) {
     draft.event = diagnostics(draft)
+    const encoded = serialized(draft.event)
+    put(draft, 'json', encoded.json)
+    put(draft, 'bytes', encoded.bytes)
     return { ok: true, draft }
   }
   const event = draft.event as unknown as Record<string, unknown>
@@ -436,44 +442,50 @@ function finish(draft: Draft, final: boolean, context: Context): Built {
   if (final && Object.keys(redactor.counts).length > 0) put(event, 'redactions', { ...redactor.counts })
   if (Object.keys(notes.dropped).length > 0) put(event, 'dropped', { ...notes.dropped })
   if (notes.truncated.size > 0) put(event, 'truncated', [...notes.truncated])
-  const fits =
+  const encoded =
     draft.kind === 'tools'
       ? fitTools(draft.event as ToolsEvent, context.maxEventBytes, notes.truncated)
       : fit(event, context.maxEventBytes, draft.kind === 'turn' ? TURN_ORDER : draft.kind === 'tool_call' ? CALL_ORDER : [], notes.truncated)
   // A diagnostics event waiting for its hook is reduced after it, so its size doesn't count yet.
-  if (!fits && !draft.diagnostics) return { ok: false, code: 'too_large', paths: [] }
+  if (!encoded && !draft.diagnostics) return { ok: false, code: 'too_large', paths: [] }
+  if (encoded) {
+    put(draft, 'bytes', encoded.bytes)
+    if (final) put(draft, 'json', encoded.json)
+  }
   return { ok: true, draft }
 }
 
-/** Leaves parts out, in order, until the event's compact JSON fits. False if it never does. */
-function fit(event: Record<string, unknown>, maxBytes: number, order: string[][], truncated: Set<string>): boolean {
-  let bytes = byteSize(event)
+/** Leaves parts out, in order, until the event's compact JSON fits. Undefined if it never does. */
+function fit(event: Record<string, unknown>, maxBytes: number, order: string[][], truncated: Set<string>): { json: string; bytes: number } | undefined {
+  let encoded = serialized(event)
   for (const path of order) {
-    if (bytes <= maxBytes) return true
+    if (encoded.bytes <= maxBytes) return encoded
     const parent = path.length === 1 ? event : (event[path[0] as string] as Record<string, unknown> | undefined)
     const key = path[path.length - 1] as string
     if (!parent || !Object.prototype.hasOwnProperty.call(parent, key)) continue
     delete parent[key]
     truncated.add(path.join('.'))
     put(event, 'truncated', [...truncated])
-    bytes = byteSize(event)
+    encoded = serialized(event)
   }
-  return bytes <= maxBytes
+  return encoded.bytes <= maxBytes ? encoded : undefined
 }
 
-/** Leaves out the parameters' descriptions, then the parameters, until a list of tools fits. False if it never does. */
-function fitTools(event: ToolsEvent, maxBytes: number, truncated: Set<string>): boolean {
+/** Leaves out the parameters' descriptions, then the parameters, until a list of tools fits. Undefined if it never does. */
+function fitTools(event: ToolsEvent, maxBytes: number, truncated: Set<string>): { json: string; bytes: number } | undefined {
   const steps = [
     ['tools.parameters.description', (tool: ToolDefinition) => tool.parameters?.forEach((parameter) => delete parameter.description)],
     ['tools.parameters', (tool: ToolDefinition) => delete tool.parameters],
   ] as const
   for (const [path, leaveOut] of steps) {
-    if (byteSize(event) <= maxBytes) return true
+    const encoded = serialized(event)
+    if (encoded.bytes <= maxBytes) return encoded
     event.tools.forEach(leaveOut)
     truncated.add(path)
     put(event, 'truncated', [...truncated])
   }
-  return byteSize(event) <= maxBytes
+  const encoded = serialized(event)
+  return encoded.bytes <= maxBytes ? encoded : undefined
 }
 
 /** What a limited-diagnostics event keeps: what every event needs, and the call's outline. */
@@ -496,8 +508,13 @@ function diagnostics(draft: Draft): ToolCallEvent {
   return out
 }
 
+function serialized(value: unknown): { json: string; bytes: number } {
+  const json = JSON.stringify(value)
+  return { json, bytes: utf8.encode(json).length }
+}
+
 export function byteSize(value: unknown): number {
-  return utf8.encode(JSON.stringify(value)).length
+  return serialized(value).bytes
 }
 const utf8 = new TextEncoder()
 
@@ -524,7 +541,7 @@ function turnEvent(
 const RESULT_KEYS = ['content', 'structuredContent', 'isError']
 const BLOCK_KEYS = ['type', 'text', 'data', 'mimeType', 'uri', 'name', 'resource', 'bytes']
 
-interface ShapedBlock {
+type ShapedBlock = {
   type: string
   text?: Shaped
   uri?: Shaped
@@ -814,7 +831,11 @@ function shapeResult(value: unknown, state: ShapeState, notes: Notes, sized: boo
   }
   const fields = readFields(value, RESULT_KEYS, true)
   const out: NonNullable<ShapedCall['result']> = blank()
-  if (Array.isArray(fields.content)) {
+  // Reserve the flag and the empty content list before selecting whole blocks.
+  const hasContent = Array.isArray(fields.content)
+  const flag = typeof fields.isError === 'boolean' ? fields.isError : undefined
+  let remaining = RESULT_BYTES - jsonBytes({ content: hasContent ? [] : undefined, isError: flag })
+  if (hasContent) {
     const content = fields.content as unknown[]
     if (content.length > MAX_ENTRIES) state.shortened = true
     const blocks: ShapedBlock[] = []
@@ -822,18 +843,38 @@ function shapeResult(value: unknown, state: ShapeState, notes: Notes, sized: boo
       // One per block, as for any list: past the budget, no more blocks are taken.
       if (!spend(state, 1)) break
       const block = shapeBlock(content[index], state, sized)
-      if (block) blocks.push(block)
-      else notes.dropped[`result.content[${index}]`] = 'wrong_type'
+      if (!block) {
+        notes.dropped[`result.content[${index}]`] = 'wrong_type'
+        continue
+      }
+      // The common text block needs only one string measured, without copying the block.
+      const size = block.type === 'text' && typeof block.text === 'string'
+        ? '{"type":"text","text":}'.length + jsonBytes(block.text)
+        : jsonBytes(plain(block))
+      const bytes = size + (blocks.length ? 1 : 0)
+      if (bytes > remaining) {
+        state.shortened = true
+        break
+      }
+      remaining -= bytes
+      blocks.push(block)
     }
     out.content = blocks
   } else if (fields.content !== undefined) {
     notes.dropped['result.content'] = 'wrong_type'
   }
   if (fields.structuredContent !== undefined) {
-    const structured = shapeAny(fields.structuredContent, LIMITS.result, state, notes, 'result.structuredContent', true)
-    if (structured !== undefined) out.structuredContent = structured
+    remaining -= '"structuredContent":'.length + (hasContent || flag !== undefined ? 1 : 0)
+    const budget = new ResultBudget(remaining)
+    if (remaining > 0) {
+      state.resultBudget = budget
+      const structured = shapeAny(fields.structuredContent, LIMITS.result, state, notes, 'result.structuredContent', true)
+      state.resultBudget = undefined
+      if (structured !== undefined && budget.keep(structured)) out.structuredContent = structured
+    }
+    if (remaining <= 0 || budget.stopped) state.shortened = true
   }
-  if (typeof fields.isError === 'boolean') out.isError = fields.isError
+  if (flag !== undefined) out.isError = flag
   return out
 }
 

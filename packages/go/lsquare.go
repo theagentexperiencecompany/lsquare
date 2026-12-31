@@ -103,6 +103,9 @@ type Options struct {
 	// MaxConcurrentHooks is how many BeforeSend calls, and how many Identify calls, run at once:
 	// 16 by default. Tool lists take at most half of the Identify calls, so calls always have some.
 	MaxConcurrentHooks int
+	// BatchInterval is how long a partial batch waits, 5 seconds by default.
+	// A negative duration sends ready events without waiting.
+	BatchInterval time.Duration
 	// MaxConcurrentRequests is how many requests to LSquare are in flight at once: 4 by default.
 	// Other events wait, and go in batches. A request still unanswered at RequestTimeout is
 	// given up and no longer counts, though a transport that ignores its context may still be
@@ -140,12 +143,14 @@ type Options struct {
 	// and never more. An event of limited diagnostics, which is a few hundred bytes, is sent
 	// whatever this says.
 	MaxEventBytes int
-	// MaxAttempts is how many times an event is sent before it fails: 3 by default.
+	// MaxAttempts counts the initial send and retries after network errors or 5xx responses. Defaults to 5.
 	MaxAttempts int
 	// RequestTimeout is how long one request may take: 10 seconds by default.
 	RequestTimeout time.Duration
 	// HTTPClient sends the requests, through a copy of it: redirects are never followed, whatever
-	// its own policy, and its cookie jar isn't used.
+	// its own policy, and its cookie jar isn't used. When nil and http.DefaultTransport is an
+	// *http.Transport, New clones it so idle connections per host match MaxConcurrentRequests,
+	// and Shutdown closes those idle connections.
 	HTTPClient *http.Client
 }
 

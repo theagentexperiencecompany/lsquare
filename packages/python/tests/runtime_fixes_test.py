@@ -405,7 +405,7 @@ def shutting_down(lsquare: LSquare, form: str) -> tuple[threading.Thread, list[F
 @pytest.mark.parametrize("form", ["sync", "async"])
 def test_shutdown_counts_an_event_outstanding_when_it_was_called_though_it_was_sent_while_it_waited_for_a_call(form: str) -> None:
     held = Held()
-    lsquare = client(held)
+    lsquare = client(held, batch_interval_ms=0)
     # A call on an instrumented server whose event is still being built.
     finishing: concurrent.futures.Future[None] = concurrent.futures.Future()
     lsquare._lsquare_internal().track("call", finishing)
@@ -426,7 +426,7 @@ def test_shutdown_still_waits_for_and_counts_a_capture_made_while_it_waited_for_
     # A guard: what it finds live as it closes is counted, as before.
     held = Held()
     recorder = Recorder()
-    lsquare = client(held, recorder)
+    lsquare = client(held, recorder, batch_interval_ms=0)
     finishing: concurrent.futures.Future[None] = concurrent.futures.Future()
     lsquare._lsquare_internal().track("call", finishing)
     thread, results = shutting_down(lsquare, form)
@@ -653,7 +653,7 @@ def test_a_timeout_too_large_for_a_double_waits_the_default(form: str) -> None:
     # for the event in flight, sends it and reports nothing.
     held = Held()
     recorder = Recorder()
-    lsquare = client(held, recorder)
+    lsquare = client(held, recorder, batch_interval_ms=0)
     lsquare.capture(turn(1))
     assert held.entered.wait(5)
 
@@ -690,11 +690,11 @@ def test_a_retry_after_too_large_for_a_double_waits_the_cap_as_in_typescript(ret
 
     transport = FakeTransport(respond)
     recorder = Recorder()
-    lsquare = client(transport, recorder, _clock=lambda: now[0])
+    lsquare = client(transport, recorder, _clock=lambda: now[0], batch_interval_ms=0)
     lsquare.capture(turn(1))
-    assert eventually(lambda: [entry.stage for entry in list(lsquare._live.values())] == ["retry"])
+    assert eventually(lambda: lsquare._paused_until == now[0] + RETRY_AFTER_CAP_MS / 1000)
     (entry,) = lsquare._live.values()
-    assert entry.retry_at == now[0] + RETRY_AFTER_CAP_MS / 1000
+    assert entry.stage == "queued"
     assert len(transport.requests) == 1
     # The client's clock reaches the cap: its scheduler, woken, sends the retry.
     now[0] += RETRY_AFTER_CAP_MS / 1000

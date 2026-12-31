@@ -62,6 +62,31 @@ afterEach(() => {
 })
 
 describe('batches', () => {
+  it('sends five seconds after the oldest ready event, even when more arrive', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const { client, requests } = setup()
+    client.capture(turn(1))
+    await vi.advanceTimersByTimeAsync(4_999)
+    client.capture(turn(2))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(requests).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(requests.map((request) => request.events.length)).toEqual([2])
+    client.capture(turn(3))
+    expect((await client.flush()).sent).toBe(1)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(requests.map((request) => request.events.length)).toEqual([2, 1])
+  })
+
+  it('sends a full batch without waiting for the configured interval', async () => {
+    const { client, requests } = setup(ack, { batchIntervalMs: 60_000 })
+    for (let i = 0; i < 101; i++) client.capture(turn(i))
+    await tick()
+    expect(requests.map((request) => request.events.length)).toEqual([100])
+    expect((await client.shutdown()).sent).toBe(1)
+    expect(requests.map((request) => request.events.length)).toEqual([100, 1])
+  })
+
   it('carry every event ready when a slot frees up, at most 100', async () => {
     const { client, requests } = setup()
     for (let i = 0; i < 250; i++) client.capture(turn(i))
@@ -105,6 +130,7 @@ describe('batches', () => {
             resolve(ack(request, n, signal) as Response)
           })
         }),
+      { batchIntervalMs: 0 },
     )
     for (let i = 0; i < 10; i++) {
       client.capture(turn(i))
@@ -142,7 +168,7 @@ describe('batches', () => {
     const { client, requests, errors } = setup((_request, n, signal) => {
       signal?.addEventListener('abort', () => aborted.push(n))
       return new Promise(() => {})
-    }, { maxQueueEvents: 2 })
+    }, { batchIntervalMs: 0, maxQueueEvents: 2 })
     client.capture(turn(1))
     client.capture(turn(2))
     await until(() => requests.length === 1)
@@ -280,7 +306,7 @@ describe('daily limits', () => {
     // The first request is answered 15 hours on: its timeout is longer still.
     const { client, requests, errors } = setup(
       (request, n) => (n === 1 ? new Promise((resolve) => (answer = resolve)) : ack(request, n, undefined)),
-      { requestTimeoutMs: 20 * 3_600_000 },
+      { batchIntervalMs: 0, requestTimeoutMs: 20 * 3_600_000 },
     )
     client.capture(turn(1))
     await until(() => requests.length === 1)
@@ -304,7 +330,7 @@ describe('daily limits', () => {
         if (n === 2) return new Promise(() => {})
         return ack(request, n, undefined)
       },
-      { requestTimeoutMs: 20 * 3_600_000 },
+      { batchIntervalMs: 0, requestTimeoutMs: 20 * 3_600_000 },
     )
     client.capture(turn(1))
     await client.flush()
@@ -430,7 +456,7 @@ describe('what a request that ended left behind', () => {
         most = Math.max(most, ++inFlight)
         return sleep(20).then(() => (inFlight--, ack(request, n, undefined)))
       },
-      { maxConcurrentRequests: 1 },
+      { batchIntervalMs: 0, maxConcurrentRequests: 1 },
     )
     client.capture(turn(1))
     await until(() => requests.length === 1)
@@ -465,7 +491,7 @@ describe('what a request that ended left behind', () => {
         at.push(Date.now())
         return n <= 2 ? new Response(null, { status: 503, headers: { 'retry-after': String(n + 1) } }) : ack(request, n, undefined)
       },
-      { maxConcurrentRequests: 1 },
+      { batchIntervalMs: 0, maxConcurrentRequests: 1 },
     )
     try {
       client.capture(turn(1))

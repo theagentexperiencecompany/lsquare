@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import selectors
 import socket
+import ssl
 import threading
 import time
 import types
@@ -64,7 +65,7 @@ def test_a_redirect_is_refused_and_retried_as_a_network_error(ingestion: Ingesti
     for _ in range(3):
         ingestion.script.append((307, {"location": "https://elsewhere.example.com/v1/turns"}, b""))
     recorder = Recorder()
-    lsquare = LSquare(api_key=KEY, endpoint=ingestion.url, logger=recorder, on_error=recorder.on_error, _random=lambda: 0.0)
+    lsquare = LSquare(api_key=KEY, endpoint=ingestion.url, logger=recorder, on_error=recorder.on_error, _random=lambda: 0.0, _max_attempts=3)
     lsquare.capture({"conversationId": "c", "turnId": 1})
     lsquare.flush(timeout_ms=5_000)
     assert len(ingestion.requests) == 3
@@ -85,6 +86,42 @@ def test_a_stalled_body_is_cut_at_the_request_deadline(ingestion: Ingestion) -> 
     assert recorder.wait_for(lambda: "send_failed" in recorder.codes())
     assert time.monotonic() - started < 2
     stall.set()
+
+
+def test_resolver_stays_ready_for_an_unsent_batch_without_looking_up_early(
+    monkeypatch: pytest.MonkeyPatch, ingestion: Ingestion
+) -> None:
+    monkeypatch.setattr(_sending, "IDLE_S", 0.02)
+    client = LSquare(api_key=KEY, endpoint=f"http://localhost:{ingestion.port}", batch_interval_ms=30_000)
+    resolver = client._resolver
+    assert not resolver._owner
+    client.capture({"conversationId": "c", "turnId": 1})
+    assert resolver._owner
+    # Let several idle intervals pass. The queued event still needs this worker.
+    time.sleep(0.1)
+    assert resolver._owner
+    assert resolver.cached("localhost", ingestion.port) is None
+    assert not ingestion.requests
+    assert client.flush(timeout_ms=5_000).sent == 1
+    assert eventually(lambda: not resolver._owner)
+    client.shutdown()
+
+
+def test_a_refused_resolver_start_is_retried_at_send(ingestion: Ingestion) -> None:
+    client = LSquare(api_key=KEY, endpoint=f"http://localhost:{ingestion.port}", _max_attempts=1)
+    starts: list[str] = []
+
+    def refuse_once(target: Callable[[], None], name: str) -> None:
+        starts.append(name)
+        if len(starts) == 1:
+            raise RuntimeError("temporarily unavailable")
+        start_thread(target, name)
+
+    client._resolver._start_thread = refuse_once
+    client.capture({"conversationId": "c", "turnId": 1})
+    assert client.shutdown(timeout_ms=5_000).sent == 1
+    assert starts == ["lsquare-resolver", "lsquare-resolver"]
+    assert len(ingestion.events()) == 1
 
 
 def test_a_hung_resolver_costs_one_thread_and_fails_each_request_at_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -394,3 +431,145 @@ def test_green_sockets_beside_a_kernel_selector_connect_one_address_after_anothe
     addresses = [(socket.AF_INET6, socket.SOCK_STREAM, 6, ("::1", ingestion.port, 0, 0)), (socket.AF_INET, socket.SOCK_STREAM, 6, ("127.0.0.1", ingestion.port))]
     exchange = Exchange(ingestion.url + "/v1/turns", KEY, "ua", _Fixed(addresses), lambda delay, fn: (lambda: None))
     assert exchange.post(b'{"events": []}', 5.0, Abort()).status == 200
+
+
+@pytest.mark.parametrize("minimum", [ssl.TLSVersion.MINIMUM_SUPPORTED, ssl.TLSVersion.TLSv1_3])
+def test_tls_context_enforces_a_floor_and_preserves_stricter_defaults(minimum: ssl.TLSVersion, monkeypatch: pytest.MonkeyPatch) -> None:
+    default = ssl.create_default_context()
+    default.minimum_version = minimum
+    monkeypatch.setattr(ssl, "create_default_context", lambda: default)
+    monkeypatch.setattr(_sending, "_tls_context", None)
+    context = _sending.tls_context()
+    assert context.minimum_version == max(minimum, ssl.TLSVersion.TLSv1_2)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+
+
+class _KeepAliveIngestion:
+    """HTTP/1.1 local server tracking accepted TCP connections for keep-alive tests."""
+
+    def __init__(self, drop_after_first_on_conn: bool = False, close_first: bool = False, close_idle_after_first: bool = False) -> None:
+        import http.server
+        import json
+
+        self.connections = 0
+        self.requests = 0
+        self.lock = threading.Lock()
+        outer = self
+
+        class CountingServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def process_request(self, request: Any, client_address: Any) -> None:
+                with outer.lock:
+                    outer.connections += 1
+                super().process_request(request, client_address)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            handled = 0
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                self.handled += 1
+                length = int(self.headers.get("content-length", "0"))
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode("utf-8"))
+                with outer.lock:
+                    outer.requests += 1
+                    req_no = outer.requests
+                if drop_after_first_on_conn and req_no == 2:
+                    self.connection.close()
+                    self.close_connection = True
+                    return
+                payload = json.dumps({"accepted": [e["eventId"] for e in body["events"]], "duplicates": [], "rejected": []}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                if close_first and req_no == 1:
+                    self.send_header("connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(payload)
+                if close_idle_after_first and req_no == 1:
+                    self.wfile.flush()
+                    self.close_connection = True
+
+        self.server = CountingServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_keep_alive_reuses_one_connection_and_close_clears_pool() -> None:
+    server = _KeepAliveIngestion()
+    try:
+        scheduler = Scheduler()
+        exchange = Exchange(server.url + "/v1/turns", KEY, "ua", Resolver(start_thread), scheduler.call_later)
+        for i in range(4):
+            reply = exchange.post(f'{{"events":[{{"eventId":"e{i}"}}]}}'.encode(), 5.0, Abort())
+            assert reply.status == 200
+            assert reply.body is not None and f"e{i}" in reply.body
+        assert server.requests == 4
+        assert server.connections == 1
+        assert len(exchange._idle) == 1
+        exchange.close()
+        assert exchange._idle == []
+        scheduler.stop()
+    finally:
+        server.close()
+
+
+def test_keep_alive_replaces_idle_closed_connection_before_sending() -> None:
+    server = _KeepAliveIngestion(close_idle_after_first=True)
+    try:
+        scheduler = Scheduler()
+        exchange = Exchange(server.url + "/v1/turns", KEY, "ua", Resolver(start_thread), scheduler.call_later)
+        assert exchange.post(b'{"events":[{"eventId":"e0"}]}', 5.0, Abort()).status == 200
+        # Give the handler thread a moment to close the idle socket before the next POST checks it.
+        time.sleep(0.05)
+        assert exchange.post(b'{"events":[{"eventId":"e1"}]}', 5.0, Abort()).status == 200
+        assert server.requests == 2
+        assert server.connections == 2
+        exchange.close()
+        scheduler.stop()
+    finally:
+        server.close()
+
+
+def test_keep_alive_does_not_replay_after_request_sent() -> None:
+    server = _KeepAliveIngestion(drop_after_first_on_conn=True)
+    try:
+        scheduler = Scheduler()
+        exchange = Exchange(server.url + "/v1/turns", KEY, "ua", Resolver(start_thread), scheduler.call_later)
+        assert exchange.post(b'{"events":[{"eventId":"e0"}]}', 5.0, Abort()).status == 200
+        with pytest.raises(NetworkError):
+            exchange.post(b'{"events":[{"eventId":"e1"}]}', 5.0, Abort())
+        assert server.requests == 2
+        assert server.connections == 1
+        exchange.close()
+        scheduler.stop()
+    finally:
+        server.close()
+
+
+def test_connection_close_header_is_not_reused() -> None:
+    server = _KeepAliveIngestion(close_first=True)
+    try:
+        scheduler = Scheduler()
+        exchange = Exchange(server.url + "/v1/turns", KEY, "ua", Resolver(start_thread), scheduler.call_later)
+        assert exchange.post(b'{"events":[{"eventId":"e0"}]}', 5.0, Abort()).status == 200
+        assert exchange.post(b'{"events":[{"eventId":"e1"}]}', 5.0, Abort()).status == 200
+        assert server.requests == 2
+        assert server.connections == 2
+        exchange.close()
+        scheduler.stop()
+    finally:
+        server.close()

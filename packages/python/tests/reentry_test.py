@@ -200,7 +200,7 @@ def stalled() -> tuple[FakeTransport, threading.Event, threading.Event]:
 
 def make(transport: FakeTransport, recorder: Recorder | None = None) -> LSquare:
     recorder = recorder or Recorder()
-    return LSquare(api_key=KEY, endpoint="https://ingest.example", _transport=transport, logger=recorder, on_error=recorder.on_error)
+    return LSquare(api_key=KEY, endpoint="https://ingest.example", _transport=transport, logger=recorder, on_error=recorder.on_error, batch_interval_ms=0)
 
 
 def interrupted_start(monkeypatch: pytest.MonkeyPatch, name: str, after: bool) -> Callable[[Callable[[], None], str], None]:
@@ -949,7 +949,7 @@ def test_flush_called_back_inside_a_client_step_counts_what_is_left_as_pending_a
 def test_a_request_built_as_a_shutdown_lands_is_never_posted(ingestion: Ingestion, monkeypatch: pytest.MonkeyPatch) -> None:
     # The shutdown lands (a finalizer's, on the scheduler's thread, inside the step) before the
     # batch's events are marked as sending, so it can't abort the request: its generation stops it.
-    client = LSquare(api_key=KEY, endpoint=ingestion.url)
+    client = LSquare(batch_interval_ms=0, api_key=KEY, endpoint=ingestion.url)
     results: list[Any] = []
     real_batch = _client._Batch
     # Only a batch this client's _send_batch builds: a client an earlier test left can build one
@@ -1086,7 +1086,7 @@ def test_the_exit_flush_spends_one_timeout_on_the_requests_it_resumes_and_its_fl
         return time.monotonic() + taken[0]
 
     monkeypatch.setattr(_threads, "start_thread", start)
-    client = LSquare(api_key=KEY, endpoint="https://ingest.example", _transport=slow, logger=Recorder(),
+    client = LSquare(batch_interval_ms=0, api_key=KEY, endpoint="https://ingest.example", _transport=slow, logger=Recorder(),
                      flush_timeout_ms=budget_ms, _clock=clock)
     try:
         with pytest.raises(SystemExit):

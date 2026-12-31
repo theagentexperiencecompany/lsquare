@@ -549,6 +549,12 @@ to the call's own event:
 
 ## What leaves your process
 
+The SDK records up to 32 KiB (32,768 bytes) of compact UTF-8 JSON per tool result before
+redaction. It keeps the error flag, then the first content blocks that fit. Structured data
+uses the remaining space in order. If the SDK leaves anything out to fit, it adds `result`
+to the event's `truncated` list. Redaction can change the final byte count. This limit applies
+only to the recorded copy. The tool's caller receives the full reply.
+
 The same as from the [TypeScript](../lsquare/README.md#what-leaves-your-process) and Python SDKs,
 by the same rules ([`packages/contract/REDACTION.md`](../contract/REDACTION.md)): emails, phone
 numbers, card numbers, known formats of API keys and tokens, credentials in URLs, private keys and
@@ -603,6 +609,7 @@ written as JavaScript writes them; one too large for a double is then sent as `n
 | `before_send` | none | Gets every event before the patterns run; returns it, changed or not, or `None` to drop it. Runs on a thread of its own, never on the tool's path nor on your runtime |
 | `before_send_timeout` | the flush timeout | An event whose hook returns later is dropped (`hook_timeout`) |
 | `max_concurrent_hooks` | 16 | `before_send` hooks, and `identify` hooks, running at once. `identify` runs for a `tools/list` only while fewer than half of its hooks do |
+| `batch_interval` | 5 s | How long the oldest ready event waits for a batch to fill. Use `Duration::ZERO` to skip the delay |
 | `max_concurrent_requests` | 4 | Requests to LSquare in flight; other events wait, and go in batches of up to 100 |
 | `redact`, `redact_pattern` | all on | `redact(false)` turns built-in redaction off; `redact_pattern(Pattern::Ip, false)` one pattern |
 | `redact_keys` | none | More key names whose values are replaced whole, matched by their end as `password` is |
@@ -610,11 +617,23 @@ written as JavaScript writes them; one too large for a double is then sent as `n
 | `logger` | standard error | Where the SDK's own lines go. But for the lines `Client::new` and `instrument()` write as you call them, it is called from the thread `on_error` has, never on a tool's path |
 | `max_queue_events`, `max_queue_bytes` | 10,000 and 10 MB | Past either, the oldest events not yet in a request are dropped (`queue_full`) |
 
-An event is sent up to 3 times: a network error, a 429 or a 5xx is retried after a random share of
-a delay that doubles (250 ms, 500 ms, capped at 5 s), or after `Retry-After`, up to 30 s. Any other
-status isn't retried, and a redirect is never followed, so the key can't go elsewhere. When the
-project's daily limit is reached, the client reports it once (`quota_exceeded`), drops events until
-the limit resets, and checks every 15 minutes whether it was raised.
+The first ready event starts the batch timer. Later events join without resetting it. A full
+batch, `flush()`, `shutdown()` or a wrapper waiting for delivery sends it earlier. Await
+`shutdown()` before stopping the runtime so events still in memory can be sent.
+
+After the first network error or HTTP 5xx response, the client pauses new requests and
+tries one queued event at a time until the service responds successfully. The first pause
+lasts 0.5–1 second. The delay doubles with each failed check, with some randomness and a
+30-second cap. The client respects a longer `Retry-After` up to that cap. By default, each
+event gets up to five attempts (`max_attempts`), including the initial send. A shutdown deadline
+can end retries sooner.
+
+A 429 pauses sending across the client for `Retry-After` plus up to 50% jitter (capped at 30 s), or a
+short backoff without one, so queued events coalesce into larger batches; 429s have their own retry
+limit (10 retries by default when `max_attempts` is above 1, never counted against `max_attempts`).
+Any other status isn't retried, and a redirect is never followed, so the key can't go elsewhere.
+When the project's daily limit is reached, the client reports it once (`quota_exceeded`), drops
+events until the limit resets, and checks every 15 minutes whether it was raised.
 
 ## Not yet supported
 

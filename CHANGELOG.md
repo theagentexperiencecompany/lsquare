@@ -3,6 +3,25 @@
 What each release changes, newest first: `lsquare` on npm, `lsquare` on PyPI, and `@lsquare/node`,
 the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Rust's 0.2.0-beta.7.
 
+## Unreleased
+
+The Python SDK now prepares its DNS worker when it queues the first event. This fixes a
+case where a short script could exit normally and lose its first batch because Python
+would no longer start a thread to look up the server. On Python 3.12 the SDK also prepares
+the worker that reports events still pending at exit.
+
+The TypeScript, Python, Go and Rust clients now pause after the first network error or HTTP
+5xx response and try one queued event at a time before resuming normal batches. Each event
+gets up to five attempts by default, including the first send. This can delay delivery after
+a brief error. HTTP 429 retry limits and shutdown deadlines are unchanged.
+
+The TypeScript, Python, Go and Rust clients now group ready events for up to five seconds.
+A full batch goes out earlier. Flush or shut down the client before a short-lived process
+exits. An abrupt stop can lose events still in memory.
+
+To send without the new delay, set `batchIntervalMs: 0` in TypeScript, `batch_interval_ms=0`
+in Python, `BatchInterval: -1` in Go or `.batch_interval(Duration::ZERO)` in Rust.
+
 ## `lsquare` 0.2.6 on npm, 0.2.0b13 on PyPI, 0.1.0-beta.3 for Go, 0.2.0-beta.9 on crates.io
 
 **Before you upgrade:** servers now also record who connects and which tools they list. To keep

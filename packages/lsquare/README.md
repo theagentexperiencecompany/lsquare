@@ -278,6 +278,12 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
 
 ## What leaves your process
 
+The SDK records up to 32 KiB (32,768 bytes) of compact UTF-8 JSON per tool result before
+redaction. It keeps the error flag, then the first content blocks that fit. Structured data
+uses the remaining space in order. If the SDK leaves anything out to fit, it adds `result`
+to the event's `truncated` list. Redaction can change the final byte count. This limit applies
+only to the recorded copy. The tool's caller receives the full reply.
+
 - Strings in a call's `input` and `agent`, and in a turn, are cut at 16,000 characters, results at
   4,000, a server's instructions at 2,000, a tool's description at 1,000 and `intent` at 500; a cut string ends with `…[+N chars]`, or `…[cut]` once an event's work
   budget for reading strings is spent. Lists and objects keep their first
@@ -368,6 +374,13 @@ conversation). Cursor, Claude desktop and ChatGPT aren't checked yet, and nothin
 | `redactKeys` | | More key names whose values are replaced whole |
 | `onError` | logs codes, once a minute | `(error, event?) => void`. Receives a redacted copy, or none while earlier reports' copies hold `maxQueueBytes` |
 | `logger` | standard error | `{ info, warn }`. Don't pass `console` on a stdio server: its `info` writes to stdout |
+
+After the first network error or HTTP 5xx response, the client pauses new requests and
+tries one queued event at a time until the service responds successfully. The first pause
+lasts 0.5–1 second. The delay doubles with each failed check, with some randomness and a
+30-second cap. The client respects a longer `Retry-After` up to that cap. By default, each
+event gets up to five attempts (`maxAttempts`), including the initial send. A shutdown deadline
+can end retries sooner. HTTP 429 responses have a separate retry limit.
 
 In a script or a test, call `await lsquare.shutdown()` before exiting. It sends what's queued,
 waiting up to 5 s by default (`shutdown({ timeoutMs })` to change that).

@@ -45,7 +45,7 @@ def anyio_backend() -> str:
 async def test_a_mounted_server_records_each_call_and_the_lifespans_ashutdown_sends_them_before_it_ends(
     stateless: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    lsquare, ingestion = client()
+    lsquare, ingestion = client(batch_interval_ms=50)
     flushes = counting_flushes(lsquare, monkeypatch)
     seen: list[dict[str, Any]] = []
 

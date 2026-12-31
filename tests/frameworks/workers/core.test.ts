@@ -70,18 +70,15 @@ describe('a module-level client on a stateless Worker', () => {
     expect(await flush('hooked', 'status', 0)).toMatchObject({ pending: 0 })
   })
 
-  it('takes back the slot of a request that ended before its answer, and its event goes with a later one', async () => {
+  it('takes back the slot of a request that ended before its answer, and retries its event before the next one', async () => {
     await ingest('/test/set?delay=1000&slow=1')
     await turn('short', 'lost', 100)
     // Past the lost request's deadline: the next request's own pump takes its slot back.
     await sleep(500)
     await turn('short', 'next', 3_000)
     await allSent('next')
-    // The lost event, queued again once its retry is due (at most 250 ms on), can only go with a
-    // batch a living request starts.
-    await sleep(400)
-    await turn('short', 'later', 3_000)
-    await allSent('lost', 'later')
+    // A living request sends the lost event as its probe before draining its own event.
+    await allSent('lost', 'next')
   })
 
   it("sends a retry whose timer went with the request that ended, with the next request's", async () => {

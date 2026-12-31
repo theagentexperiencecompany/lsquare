@@ -393,16 +393,24 @@ describe('sending', () => {
     expect(a?.dropped).toBeUndefined()
   })
 
-  it('retries 5xx and network errors, then succeeds', async () => {
-    const { client, calls } = setup((call, signal, n) => {
-      if (n === 1) return new Response('', { status: 503 })
-      if (n === 2) throw new Error('ECONNRESET')
-      return ack(call, signal, n)
-    })
-    client.capture(input())
-    expect(await client.flush({ timeoutMs: 3000 })).toMatchObject({ sent: 1 })
-    await tick()
-    expect(calls).toHaveLength(3)
+  it('allows five attempts for one event by default, keeping its ID across 5xx and network errors', async () => {
+    vi.useFakeTimers()
+    try {
+      const { client, calls } = setup((call, signal, n) => {
+        if (n === 1) return new Response('', { status: 503 })
+        if (n < 5) throw new Error('ECONNRESET')
+        return ack(call, signal, n)
+      })
+      client.capture(input())
+      const flushed = client.flush({ timeoutMs: 20_000 })
+      await vi.advanceTimersByTimeAsync(16_000)
+      expect(await flushed).toMatchObject({ sent: 1 })
+      expect(calls).toHaveLength(5)
+      expect(new Set(calls.map((call) => call.events[0]?.eventId)).size).toBe(1)
+      await client.shutdown({ timeoutMs: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('honours Retry-After on 429', async () => {
@@ -480,20 +488,126 @@ describe('sending', () => {
   })
 
   it("doesn't wait for a retry due after the deadline, in that flush or in later ones", async () => {
-    // As the ingestion answers when rate-limited: one 429 with Retry-After: 10, then healthy.
+    // One 503 with Retry-After: 10 pauses the whole client until the first probe.
     const { client, calls } = setup((call, signal, n) =>
-      n === 1 ? new Response('', { status: 429, headers: { 'retry-after': '10' } }) : ack(call, signal, n),
+      n === 1 ? new Response('', { status: 503, headers: { 'retry-after': '10' } }) : ack(call, signal, n),
     )
-    client.capture(input({ question: 'rate limited' }))
+    client.capture(input({ question: 'retried later' }))
     let started = performance.now()
     expect(await client.flush()).toMatchObject({ sent: 0, pending: 1 })
     expect(performance.now() - started).toBeLessThan(500)
     client.capture(input({ question: 'next request' }))
     started = performance.now()
-    expect(await client.flush()).toMatchObject({ sent: 1, pending: 1 })
+    expect(await client.flush()).toMatchObject({ sent: 0, pending: 2 })
     expect(performance.now() - started).toBeLessThan(500)
-    expect(calls).toHaveLength(2)
+    expect(calls).toHaveLength(1)
     await client.shutdown({ timeoutMs: 0 })
+  })
+
+  it('429 pauses the whole client and coalesces events into one batch after Retry-After plus jitter', async () => {
+    vi.useFakeTimers()
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    try {
+      const { client, calls } = setup((call, signal, n) =>
+        n === 1 ? new Response('', { status: 429, headers: { 'retry-after': '10' } }) : ack(call, signal, n),
+        { batchIntervalMs: 0 },
+      )
+      client.capture(input({ turnId: 't1', question: 'first' }))
+      await vi.advanceTimersByTimeAsync(10)
+      expect(calls).toHaveLength(1)
+
+      // Captured during the pause: held back and flush() returns promptly.
+      client.capture(input({ turnId: 't2', question: 'second' }))
+      expect(await client.flush({ timeoutMs: 2_000 })).toMatchObject({ sent: 0, pending: 2 })
+      await vi.advanceTimersByTimeAsync(12_400)
+      expect(calls).toHaveLength(1)
+
+      // 10 s + 0.5 * 50% jitter = 12.5 s: both events leave together in one batch.
+      await vi.advanceTimersByTimeAsync(200)
+      expect(calls).toHaveLength(2)
+      expect(calls[1]?.events.map((e) => e.question)).toEqual(['first', 'second'])
+      expect(await client.flush()).toMatchObject({ sent: 0, pending: 0 })
+      await client.shutdown({ timeoutMs: 0 })
+    } finally {
+      random.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('429 pauses with capped Retry-After and bounded backoff when Retry-After is absent', async () => {
+    vi.useFakeTimers()
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    try {
+      // Capped at 30 s even when Retry-After is 120 s.
+      const capped = setup((call, signal, n) =>
+        n === 1 ? new Response('', { status: 429, headers: { 'retry-after': '120' } }) : ack(call, signal, n),
+        { batchIntervalMs: 0 },
+      )
+      capped.client.capture(input({ turnId: 'c1' }))
+      await vi.advanceTimersByTimeAsync(10)
+      expect(capped.calls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(29_900)
+      expect(capped.calls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(capped.calls).toHaveLength(2)
+      await capped.client.shutdown({ timeoutMs: 0 })
+
+      // Without Retry-After: ceiling=250 ms on first 429 -> 250 * (0.5 + 0.5 * 0.5) = 187.5 ms.
+      const backoff = setup((call, signal, n) =>
+        n === 1 ? new Response('', { status: 429 }) : ack(call, signal, n),
+        { batchIntervalMs: 0 },
+      )
+      backoff.client.capture(input({ turnId: 'b1' }))
+      await vi.advanceTimersByTimeAsync(10)
+      expect(backoff.calls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(150)
+      expect(backoff.calls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(backoff.calls).toHaveLength(2)
+      await backoff.client.shutdown({ timeoutMs: 0 })
+    } finally {
+      random.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('429 does not consume maxAttempts, has a safety cap, and respects maxAttempts: 1', async () => {
+    const first = setup(
+      (call, signal, n) => {
+        if (n <= 3) return new Response('', { status: 429, headers: { 'retry-after': '0' } })
+        if (n === 4) return new Response('', { status: 500 })
+        return ack(call, signal, n)
+      },
+      { maxAttempts: 2 },
+    )
+    first.client.capture(input({ turnId: 'ok' }))
+    expect(await first.client.flush({ timeoutMs: 3_000 })).toMatchObject({ sent: 1 })
+    expect(first.calls).toHaveLength(5)
+    await first.client.shutdown({ timeoutMs: 0 })
+
+    const forever = setup(() => new Response('', { status: 429, headers: { 'retry-after': '0' } }))
+    forever.client.capture(input({ turnId: 'cap' }))
+    expect(await forever.client.flush({ timeoutMs: 3_000 })).toMatchObject({ failed: 1 })
+    await tick()
+    expect(forever.calls).toHaveLength(11)
+    expect(forever.errors[0]?.error).toMatchObject({
+      code: 'send_failed',
+      status: 429,
+      message: 'LSquare answered 429 after 11 attempts.',
+    })
+    await forever.client.shutdown({ timeoutMs: 0 })
+
+    const once = setup(() => new Response('', { status: 429, headers: { 'retry-after': '0' } }), { maxAttempts: 1 })
+    once.client.capture(input({ turnId: 'once' }))
+    expect(await once.client.flush()).toMatchObject({ failed: 1 })
+    await tick()
+    expect(once.calls).toHaveLength(1)
+    expect(once.errors[0]?.error).toMatchObject({
+      code: 'send_failed',
+      status: 429,
+      message: 'LSquare answered 429 after 1 attempts.',
+    })
+    await once.client.shutdown({ timeoutMs: 0 })
   })
 
   it('a timeout of 0 returns at once, without reporting pending events', async () => {
@@ -612,7 +726,7 @@ describe('sending', () => {
             resolve(ack(call, signal, n) as Response)
           })
         }),
-      { maxConcurrentRequests: 2 },
+      { batchIntervalMs: 0, maxConcurrentRequests: 2 },
     )
     // A quiet server sends each event at once.
     client.capture(input({ turnId: 0 }))
@@ -1606,5 +1720,236 @@ describe('what flush() and shutdown() reported, or waited for, reaches onError b
     expect(settle).toHaveLength(1)
     expect(await survivors(refs)).toBe(0)
     for (const resolve of settle) resolve()
+  })
+})
+
+describe('maxEventBytes clamping and cached batch JSON', () => {
+  it('clamps maxEventBytes to 256 KB while honoring smaller limits', async () => {
+    const errors: LSquareError[] = []
+    const clamped = new LSquare({
+      apiKey: 'lsq_test',
+      endpoint: 'https://ingest.test/',
+      maxEventBytes: 512 * 1024,
+      fetch: (async () => json({})) as typeof fetch,
+      onError: (error) => errors.push(error),
+    })
+    clamped.capture(input({ metadata: { pad: 'x'.repeat(260 * 1024) } }))
+    await clamped.flush()
+    expect(errors.some((error) => error.code === 'too_large')).toBe(true)
+
+    const smallErrors: LSquareError[] = []
+    const small = new LSquare({
+      apiKey: 'lsq_test',
+      endpoint: 'https://ingest.test/',
+      maxEventBytes: 1024,
+      fetch: (async () => json({})) as typeof fetch,
+      onError: (error) => smallErrors.push(error),
+    })
+    small.capture(input({ metadata: { pad: 'x'.repeat(1100) } }))
+    await small.flush()
+    expect(smallErrors.some((error) => error.code === 'too_large')).toBe(true)
+  })
+
+  it('sends exact compact JSON batches with and without beforeSend', async () => {
+    for (const useHook of [false, true]) {
+      const bodies: string[] = []
+      const client = new LSquare({
+        apiKey: 'lsq_test',
+        endpoint: 'https://ingest.test/',
+        beforeSend: useHook ? (event) => event : undefined,
+        fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const body = String(init?.body ?? '')
+          bodies.push(body)
+          const parsed = JSON.parse(body) as { events: Array<{ eventId: string }> }
+          return json({ accepted: parsed.events.map((event) => event.eventId), duplicates: [], rejected: [] })
+        }) as typeof fetch,
+      })
+      client.capture(input({ turnId: 'a', question: 'first' }))
+      client.capture(input({ turnId: 'b', question: 'second' }))
+      const result = await client.flush()
+      expect(result.sent).toBe(2)
+      expect(bodies).toHaveLength(1)
+      const parsed = JSON.parse(bodies[0] as string) as { events: Array<{ question: string }> }
+      expect(bodies[0]).toBe(JSON.stringify(parsed))
+      expect(parsed.events.map((event) => event.question)).toEqual(['first', 'second'])
+    }
+  })
+})
+
+describe('shutdown during 429 pause and outage circuit breaker', () => {
+  it('delivers queued events when shutdown waits past a 429 pause', async () => {
+    let calls = 0
+    const client = new LSquare({
+      apiKey: 'lsq_test',
+      endpoint: 'https://ingest.test/',
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        calls++
+        if (calls === 1) return new Response('slow', { status: 429, headers: { 'retry-after': '1' } })
+        const parsed = JSON.parse(String(init?.body ?? '')) as { events: Array<{ eventId: string }> }
+        return json({ accepted: parsed.events.map((e) => e.eventId), duplicates: [], rejected: [] })
+      }) as typeof fetch,
+    })
+    client.capture(input({ turnId: 's1' }))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const result = await client.shutdown({ timeoutMs: 4_000 })
+    expect(result.sent).toBe(1)
+    expect(result.failed).toBe(0)
+    expect(calls).toBe(2)
+  })
+
+  it('still honors Retry-After when a 429 arrives after shutdown begins', async () => {
+    let calls = 0
+    let releaseFirst!: () => void
+    const firstInFlight = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const client = new LSquare({
+      apiKey: 'lsq_test',
+      endpoint: 'https://ingest.test/',
+      fetch: (async () => {
+        calls++
+        if (calls === 1) {
+          await firstInFlight
+          return new Response('slow', { status: 429, headers: { 'retry-after': '2' } })
+        }
+        return new Response('slow', { status: 429, headers: { 'retry-after': '2' } })
+      }) as typeof fetch,
+    })
+    client.capture(input({ turnId: 'late-429' }))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const closing = client.shutdown({ timeoutMs: 300 })
+    releaseFirst()
+    const result = await closing
+    expect(result.failed).toBe(1)
+    expect(calls).toBe(1)
+  })
+
+  it('probes with one event after the first failed batch, then drains the rest', async () => {
+    const { client, calls } = setup((call, signal, n) =>
+      n === 1 ? new Response('down', { status: 503 }) : ack(call, signal, n),
+    )
+    for (let i = 0; i < 4; i++) client.capture(input({ turnId: `trip-${i}` }))
+    expect(await client.flush({ timeoutMs: 3_000 })).toMatchObject({ sent: 4, failed: 0, pending: 0 })
+    expect(calls.map((call) => call.events.length)).toEqual([4, 1, 3])
+    expect(calls.slice(1).flatMap((call) => call.events)).toEqual(calls[0]?.events)
+    await client.shutdown({ timeoutMs: 0 })
+  })
+
+  it('rotates a poison event to the back of the queue when its trial fails', async () => {
+    const requested: string[] = []
+    let poisonAttempts = 0
+    const client = new LSquare({
+      apiKey: 'lsq_test',
+      endpoint: 'https://ingest.test/',
+      maxAttempts: 4,
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? '')) as { events: Array<{ eventId: string; question?: string }> }
+        for (const e of parsed.events) requested.push(e.question ?? '')
+        if (parsed.events.some((e) => e.question === 'poison')) {
+          poisonAttempts++
+          return new Response('boom', { status: 500, headers: { 'retry-after': '0' } })
+        }
+        return json({ accepted: parsed.events.map((e) => e.eventId), duplicates: [], rejected: [] })
+      }) as typeof fetch,
+    })
+    client.capture(input({ turnId: 'p', question: 'poison' }))
+    // A failed probe moves the poison event behind the healthy event.
+    client.capture(input({ turnId: 'h', question: 'healthy' }))
+    await client.flush({ timeoutMs: 5_000 })
+    expect(requested).toEqual(['poison', 'healthy', 'poison', 'healthy', 'poison', 'poison'])
+    expect(poisonAttempts).toBe(4)
+    await client.shutdown({ timeoutMs: 0 })
+  })
+
+  it('hands off cleanly to 429 pause when an outage trial gets 429 and shuts down cleanly', async () => {
+    let calls = 0
+    const client = new LSquare({
+      apiKey: 'lsq_test',
+      endpoint: 'https://ingest.test/',
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        calls++
+        const parsed = JSON.parse(String(init?.body ?? '')) as { events: Array<{ eventId: string }> }
+        if (calls === 1) return new Response('down', { status: 503, headers: { 'retry-after': '0' } })
+        if (calls === 2) return new Response('rate', { status: 429, headers: { 'retry-after': '1' } })
+        return json({ accepted: parsed.events.map((e) => e.eventId), duplicates: [], rejected: [] })
+      }) as typeof fetch,
+    })
+    client.capture(input({ turnId: 'handoff-1' }))
+    client.capture(input({ turnId: 'handoff-2' }))
+    const result = await client.flush({ timeoutMs: 6_000 })
+    expect(result).toMatchObject({ sent: 2, pending: 0 })
+    expect(calls).toBe(3)
+    await client.shutdown({ timeoutMs: 0 })
+  })
+
+  it('protects queued events when maxAttempts is 1 during an outage', async () => {
+    let calls = 0
+    let down = true
+    const seen = new Set<string>()
+    const errors: LSquareError[] = []
+    const client = new LSquare({
+      batchIntervalMs: 0,
+      apiKey: 'lsq_test',
+      endpoint: 'https://ingest.test/',
+      maxAttempts: 1,
+      onError: (error) => errors.push(error),
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        calls++
+        const parsed = JSON.parse(String(init?.body ?? '')) as { events: Array<{ eventId: string }> }
+        if (down) return new Response('down', { status: 503, headers: { 'retry-after': '1' } })
+        for (const e of parsed.events) seen.add(e.eventId)
+        return json({ accepted: parsed.events.map((e) => e.eventId), duplicates: [], rejected: [] })
+      }) as typeof fetch,
+    })
+    client.capture(input({ turnId: 'failed' }))
+    await client.flush()
+    expect(calls).toBe(1)
+    client.capture(input({ turnId: 'saved' }))
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(calls).toBe(1)
+    down = false
+    const result = await client.flush({ timeoutMs: 3_000 })
+    expect(result.failed).toBe(0)
+    expect(seen.size).toBe(1)
+    expect(errors.filter((e) => e.code === 'send_failed')).toHaveLength(1)
+    await client.shutdown({ timeoutMs: 0 })
+  })
+
+  it('does not stall if an in-flight trial event is evicted before answering', async () => {
+    let calls = 0
+    let started!: () => void
+    const trialStarted = new Promise<void>((resolve) => {
+      started = resolve
+    })
+    let releaseTrial!: () => void
+    const trialGate = new Promise<void>((resolve) => {
+      releaseTrial = resolve
+    })
+    const client = new LSquare({
+      apiKey: 'lsq_test',
+      endpoint: 'https://ingest.test/',
+      maxQueueEvents: 2,
+      batchIntervalMs: 0,
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        calls++
+        const parsed = JSON.parse(String(init?.body ?? '')) as { events: Array<{ eventId: string }> }
+        if (calls === 1) return new Response('down', { status: 503, headers: { 'retry-after': '0' } })
+        if (calls === 2) {
+          started()
+          await trialGate
+          throw new Error('aborted')
+        }
+        return json({ accepted: parsed.events.map((e) => e.eventId), duplicates: [], rejected: [] })
+      }) as typeof fetch,
+    })
+    client.capture(input({ turnId: 'evict-a' }))
+    await trialStarted
+    client.capture(input({ turnId: 'evict-b' }))
+    client.capture(input({ turnId: 'evict-c' }))
+    client.capture(input({ turnId: 'evict-d' }))
+    releaseTrial()
+    const result = await client.flush({ timeoutMs: 4_000 })
+    expect(result.pending).toBe(0)
+    await client.shutdown({ timeoutMs: 0 })
   })
 })

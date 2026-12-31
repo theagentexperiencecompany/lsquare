@@ -243,7 +243,7 @@ def test_6_a_cancelled_ashutdown_still_drops_what_is_left() -> None:
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
     transport = FakeTransport(respond)
-    lsquare = client(transport)
+    lsquare = client(transport, batch_interval_ms=0)
 
     async def main() -> None:
         lsquare.capture(turn())

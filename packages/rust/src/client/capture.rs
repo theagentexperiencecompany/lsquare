@@ -636,11 +636,7 @@ mod tests {
 
     /// An event still on its way.
     fn on_its_way() -> Followed {
-        Followed(Arc::new(Tracker {
-            event_id: String::new(),
-            outcome: AtomicU8::new(0),
-            retry_at: Mutex::new(None),
-        }))
+        Followed(Tracker::new(""))
     }
 
     #[test]

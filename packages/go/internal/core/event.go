@@ -772,6 +772,8 @@ func reshapeCall(out *jsonv.Object, draft *Draft, st *state, n *notes) (*jsonv.O
 	return shaped, false
 }
 
+const resultBytes = 32 * 1024
+
 // shapeResult keeps MCP's result without anything binary: files become their size, text is
 // shortened. sized: BeforeSend's output, whose files may already be only their size.
 func shapeResult(value jsonv.Value, st *state, n *notes, sized bool) *jsonv.Object {
@@ -781,8 +783,17 @@ func shapeResult(value jsonv.Value, st *state, n *notes, sized bool) *jsonv.Obje
 		return nil
 	}
 	out := jsonv.NewObject()
+	remaining := resultBytes - 2 // outer braces
+	flag, hasFlag := field(fields, "isError").(bool)
+	if hasFlag {
+		remaining -= len(`"isError":`) + jsonv.Size(flag)
+	}
 	if content, has := fields.Get("content"); has {
 		if list, ok := content.([]any); ok {
+			remaining -= len(`"content":[]`)
+			if hasFlag {
+				remaining--
+			}
 			if len(list) > MaxEntries {
 				st.shortened = true
 			}
@@ -793,6 +804,21 @@ func shapeResult(value jsonv.Value, st *state, n *notes, sized bool) *jsonv.Obje
 					break
 				}
 				if block := shapeBlock(list[index], st, sized); block != nil {
+					// Measure ordinary text without copying the block.
+					var size int
+					if text, ok := field(block, "text").(string); ok && field(block, "type") == "text" {
+						size = len(`{"type":"text","text":}`) + jsonv.Size(text)
+					} else {
+						size = jsonv.Size(plain(block))
+					}
+					if len(blocks) > 0 {
+						size++
+					}
+					if size > remaining {
+						st.shortened = true
+						break
+					}
+					remaining -= size
 					blocks = append(blocks, block)
 				} else {
 					n.drop("result.content["+strconv.Itoa(index)+"]", "wrong_type")
@@ -804,11 +830,24 @@ func shapeResult(value jsonv.Value, st *state, n *notes, sized bool) *jsonv.Obje
 		}
 	}
 	if structured, has := fields.Get("structuredContent"); has {
-		if shaped, ok := shapeAny(structured, LimitResult, st, n, "result.structuredContent", true); ok {
-			out.Set("structuredContent", shaped)
+		remaining -= len(`"structuredContent":`)
+		if out.Len() > 0 || hasFlag {
+			remaining--
+		}
+		budget := &resultBudget{remaining: remaining}
+		if remaining > 0 {
+			st.resultBudget = budget
+			shaped, ok := shapeAny(structured, LimitResult, st, n, "result.structuredContent", true)
+			st.resultBudget = nil
+			if ok && budget.keep(shaped, false) {
+				out.Set("structuredContent", shaped)
+			}
+		}
+		if remaining <= 0 || budget.stopped {
+			st.shortened = true
 		}
 	}
-	if flag, ok := field(fields, "isError").(bool); ok {
+	if hasFlag {
 		out.Set("isError", flag)
 	}
 	return out

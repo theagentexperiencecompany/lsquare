@@ -154,11 +154,12 @@ const DEFAULTS = {
   /** At least this long, or the flush timeout when that is longer: an exiting process has time for slow requests. */
   shutdownTimeoutMs: 5_000,
   maxConcurrentHooks: 16,
+  batchIntervalMs: 5_000,
   maxConcurrentRequests: 4,
   maxQueueEvents: 10_000,
   maxQueueBytes: 10 * 1024 * 1024,
   maxEventBytes: 256 * 1024,
-  maxAttempts: 3,
+  maxAttempts: 5,
   requestTimeoutMs: 10_000,
 }
 /** Every option, so the compiler fails if one is added to LSquareOptions but never read. */
@@ -170,6 +171,7 @@ const OPTION_KEYS: Record<keyof LSquareOptions, true> = {
   beforeSend: true,
   beforeSendTimeoutMs: true,
   maxConcurrentHooks: true,
+  batchIntervalMs: true,
   maxConcurrentRequests: true,
   redact: true,
   redactKeys: true,
@@ -226,6 +228,11 @@ const HOOK_BEAT_FOR_MS = 60_000
 const ENTER_TRIES = 4
 const RETRY_CAP_MS = 5_000
 const RETRY_AFTER_CAP_MS = 30_000
+const MAX_RATE_LIMIT_RETRIES = 10
+const RATE_LIMIT_JITTER = 0.5
+// Probe after the first failure so retries do not exhaust a whole batch.
+const OUTAGE_TRIP_FAILURES = 1
+const OUTAGE_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000]
 const ERROR_LOG_INTERVAL_MS = 60_000
 /**
  * Callback nesting. The app's own code runs at depth 0; an `onError` or logger call delivered at depth n
@@ -495,6 +502,8 @@ interface Batch {
   controller: AbortController
   /** Sent while a daily limit holds, to check whether it still does. */
   probe: boolean
+  /** Sent as the single-event trial while the outage breaker is open. */
+  trial: boolean
   /** The hold-back it checks: its answer ends that one only, never a later one. */
   holdback: Holdback | undefined
   entries: Entry[]
@@ -523,13 +532,20 @@ interface Entry {
   kind: LSquareEvent['kind']
   /** Released (undefined) once the entry is finished, so nothing still holding the entry holds content. */
   event: LSquareEvent | undefined
+  /** Cached compact JSON of `event` once redacted and final; released like `event`. */
+  json: string | undefined
   /** Until `beforeSend` returns: what finishing the event needs. Released like `event`. */
   draft: Draft | undefined
   bytes: number
+  readyAt: number
+  urgent: boolean
+  ackSize: number
   stage: Stage
   /** Built-in redaction has run on `event`. */
   redacted: boolean
   attempts: number
+  /** HTTP 429 answers received for this event, tracked apart from `attempts`. */
+  rateLimits: number
   /** The client's Clock at the next attempt while waiting to retry. */
   retryAt: number | undefined
   outcome: Outcome | undefined
@@ -578,6 +594,7 @@ interface Scope {
 
 /** A call that has replied, whose event the wrapper is still building, or a tool list whose events may still come. */
 interface FinishingCall {
+  urgent: boolean
   /** Its event's ID, which a flush reports it by while it is unbuilt. A tool list's is only its own. */
   callId: string
   /** A tool list's: it may give no event, so one that hasn't isn't counted or reported. */
@@ -632,6 +649,8 @@ export class LSquare {
   #flushTimeoutMs = DEFAULTS.flushTimeoutMs
   #beforeSendTimeoutMs = DEFAULTS.flushTimeoutMs
   #maxConcurrentHooks = DEFAULTS.maxConcurrentHooks
+  #batchIntervalMs = DEFAULTS.batchIntervalMs
+  #batchTimer: ReturnType<typeof setTimeout> | undefined
   #maxConcurrentRequests = DEFAULTS.maxConcurrentRequests
   #maxQueueEvents = DEFAULTS.maxQueueEvents
   #maxQueueBytes = DEFAULTS.maxQueueBytes
@@ -642,6 +661,9 @@ export class LSquare {
 
   readonly #live = new Map<number, Entry>()
   #liveBytes = 0
+  readonly #waiting = new Set<Entry>()
+  readonly #hooked = new Set<Entry>()
+  readonly #byEventId = new Map<string, Set<Entry>>()
   #zombies = 0
   #zombieBytes = 0
   #activeHooks = 0
@@ -656,7 +678,15 @@ export class LSquare {
   /** Cloudflare Workers: events finished while their hook ran (see HOOK_BEAT_MS). */
   readonly #hung = new Set<Entry>()
   /** Events waiting for a request slot, in the order they became ready. */
-  readonly #queued = new Set<Entry>()
+  #queued = new Set<Entry>()
+  /** The client's Clock until which sending is paused after a 429 or open outage breaker. */
+  #pausedUntil: number | undefined
+  #pauseTimer: ReturnType<typeof setTimeout> | undefined
+  #pauseToken = 0
+  /** Outage circuit breaker: consecutive failures, backoff level (0 = closed, 1..6 = open), and in-flight trial batch. */
+  #outageFailures = 0
+  #outageLevel = 0
+  #trial: Batch | undefined
   #pumpScheduled = false
   #holdback: Holdback | undefined
   readonly #waits = new Set<Wait>()
@@ -693,10 +723,11 @@ export class LSquare {
       // When flush() doesn't wait (0), a hook still gets the default time.
       this.#beforeSendTimeoutMs = duration(opts.beforeSendTimeoutMs, this.#flushTimeoutMs || DEFAULTS.flushTimeoutMs)
       this.#maxConcurrentHooks = positiveInt(opts.maxConcurrentHooks, DEFAULTS.maxConcurrentHooks)
+      this.#batchIntervalMs = waitTime(opts.batchIntervalMs, DEFAULTS.batchIntervalMs)
       this.#maxConcurrentRequests = positiveInt(opts.maxConcurrentRequests, DEFAULTS.maxConcurrentRequests)
       this.#maxQueueEvents = positiveInt(opts.maxQueueEvents, DEFAULTS.maxQueueEvents)
       this.#maxQueueBytes = positiveInt(opts.maxQueueBytes, DEFAULTS.maxQueueBytes)
-      this.#maxEventBytes = positiveInt(opts.maxEventBytes, DEFAULTS.maxEventBytes)
+      this.#maxEventBytes = Math.min(positiveInt(opts.maxEventBytes, DEFAULTS.maxEventBytes), DEFAULTS.maxEventBytes)
       this.#maxAttempts = positiveInt(opts.maxAttempts, DEFAULTS.maxAttempts)
       this.#requestTimeoutMs = duration(opts.requestTimeoutMs, DEFAULTS.requestTimeoutMs)
       this.#beforeSend = typeof opts.beforeSend === 'function' ? opts.beforeSend : undefined
@@ -828,11 +859,8 @@ export class LSquare {
       identified: { keys: undefined },
       settled: (eventId, timeoutMs, turns = []) => {
         const pending = new Set<Entry>()
-        for (const entry of this.#live.values()) {
-          if (entry.eventId !== eventId) continue
-          pending.add(entry)
-          break
-        }
+        const first = eventId === undefined ? undefined : this.#byEventId.get(eventId)?.values().next().value
+        if (first) pending.add(first)
         // Only the client's own entries, still queued: a turn is in the set until it is finished.
         for (const turn of turns) {
           const entry = turn as Entry
@@ -858,6 +886,7 @@ export class LSquare {
               }),
             )
           }
+          this.expedite(pending)
           // One watch for them all, however many turns the call captured.
           if (context) {
             const left = () => [...pending].some((entry) => !entry.outcome)
@@ -866,7 +895,7 @@ export class LSquare {
         })
       },
       track: (callId, finishing, listing = false) => {
-        const call: FinishingCall = { callId, listing, depth: currentDepth(), context: new AsyncResource('LSquareCall'), done: finishing, finished: false, entries: [] }
+        const call: FinishingCall = { callId, listing, urgent: false, depth: currentDepth(), context: new AsyncResource('LSquareCall'), done: finishing, finished: false, entries: [] }
         this.#finishingCalls.set(callId, call)
         void finishing
           .finally(() => {
@@ -902,7 +931,11 @@ export class LSquare {
       announce: ({ kind, record }, listing) => {
         try {
           const entry = this.enqueue(kind, record)
-          if (entry) this.#finishingCalls.get(listing)?.entries.push(entry)
+          const call = this.#finishingCalls.get(listing)
+          if (entry && call) {
+            entry.urgent = call.urgent
+            call.entries.push(entry)
+          }
           return entry
         } catch {
           this.report({ code: 'internal_error', message: 'Recording a tool list failed unexpectedly; its event was dropped.' })
@@ -941,12 +974,15 @@ export class LSquare {
       // as pending, one whose event was refused as failed. Not waited for from a callback
       // (identify itself, say): it could be waiting on its own call.
       const calls = [...this.#finishingCalls.values()]
-      if (calls.length > 0 && timeoutMs > 0 && currentDepth() === 0) timeoutMs -= await this.finishCalls(calls, timeoutMs)
+      if (calls.length > 0 && timeoutMs > 0 && currentDepth() === 0) {
+        this.expedite(targets)
+        timeoutMs -= await this.finishCalls(calls, timeoutMs)
+      }
       const { unbuilt, dropped } = this.addCalls(targets, calls)
       result.pending += unbuilt.length
       result.failed += dropped
       this.pump()
-      this.pumpRequests()
+      this.expedite(targets)
       if (targets.length > 0 && timeoutMs > 0) await this.waitFor(targets, timeoutMs)
       for (const entry of targets) {
         if (entry.outcome) {
@@ -1002,7 +1038,11 @@ export class LSquare {
       // Calls whose events are still being built get the chance to be captured first; one still
       // unbuilt is dropped, so it counts as failed, as does one whose event was refused.
       const calls = [...this.#finishingCalls.values()]
-      if (calls.length > 0 && timeoutMs > 0 && currentDepth() === 0) timeoutMs -= await this.finishCalls(calls, timeoutMs)
+      if (calls.length > 0 && timeoutMs > 0 && currentDepth() === 0) {
+        this.expedite(before)
+        timeoutMs -= await this.finishCalls(calls, timeoutMs)
+      }
+      this.cancelBatchTimer()
       this.#closed = true
       const targets = [...new Set([...before, ...this.#live.values()])]
       const { unbuilt, dropped } = this.addCalls(targets, calls)
@@ -1018,6 +1058,10 @@ export class LSquare {
       for (const entry of [...this.#live.values()]) {
         this.finish(entry, 'failed', { code: 'shutdown', message: 'shutdown() ended before the event was sent.' })
       }
+      this.#trial = undefined
+      this.#outageFailures = 0
+      this.#outageLevel = 0
+      this.clearPause()
       for (const entry of targets) result[entry.outcome ?? 'failed']++
     } catch {
       // shutdown() never rejects.
@@ -1029,6 +1073,7 @@ export class LSquare {
 
   /** Waits up to `timeoutMs` for these calls' events to be built. Returns the time spent. */
   private async finishCalls(calls: FinishingCall[], timeoutMs: number): Promise<number> {
+    for (const call of calls) call.urgent = true
     const started = this.#clock.now()
     let timer: ReturnType<typeof setTimeout> | undefined
     let timedOut = false
@@ -1151,7 +1196,7 @@ export class LSquare {
       this.log('warn', '[lsquare] A userId looks like an email address or phone number. It is sent as given, so the person can be deleted by it: send an internal ID instead.')
     }
     // Waiting for its hook, it also holds what numbering needs across the hook.
-    const bytes = byteSize(event) + (hook ? retainedBytes(draft) : 0)
+    const bytes = (hasOwn(draft, 'bytes') && draft.bytes !== undefined ? draft.bytes : byteSize(event)) + (hook ? retainedBytes(draft) : 0)
     // Building ran the app's code (getters): one that shut the client down drops this event before
     // it can take the room of one shutdown() is still sending, as in Python.
     if (this.#closed) {
@@ -1182,11 +1227,16 @@ export class LSquare {
       eventId: event.eventId,
       kind,
       event,
+      json: !hook && hasOwn(draft, 'json') ? draft.json : undefined,
       draft: hook ? draft : undefined,
       bytes,
+      readyAt: 0,
+      urgent: false,
+      ackSize: 0,
       stage: hook ? 'waiting' : 'ready',
       redacted: !hook,
       attempts: 0,
+      rateLimits: 0,
       retryAt: undefined,
       outcome: undefined,
       zombie: false,
@@ -1204,9 +1254,19 @@ export class LSquare {
     }
     this.#live.set(entry.seq, entry)
     this.#liveBytes += bytes
+    let sameId = this.#byEventId.get(entry.eventId)
+    if (!sameId) {
+      sameId = new Set()
+      this.#byEventId.set(entry.eventId, sameId)
+    }
+    sameId.add(entry)
+    if (hook) this.#waiting.add(entry)
     if (kind === 'tool_call') {
       const call = this.#finishingCalls.get(entry.eventId)
-      if (call) call.entries.push(entry)
+      if (call) {
+        entry.urgent = call.urgent
+        call.entries.push(entry)
+      }
     }
     if (check && this.#holdback) {
       this.#holdback.check = entry
@@ -1235,9 +1295,10 @@ export class LSquare {
     try {
       if (!this.#beforeSend) return
       this.settleHooks()
+      if (this.#waiting.size === 0) return
       // One that can't start here is left to its own request (Workers), or to its deadline.
       let tries = 0
-      for (const entry of this.candidates([...this.#live.values()].filter((entry) => entry.stage === 'waiting'), scope)) {
+      for (const entry of this.candidates([...this.#waiting], scope)) {
         if (this.#activeHooks >= this.#maxConcurrentHooks) break
         // A synchronous hook started above may have finished this one (a capture that made room, a
         // shutdown()), or started it (a flush(), whose pump runs inside it): only one still waiting.
@@ -1267,7 +1328,7 @@ export class LSquare {
    * their slot and bytes.
    */
   private settleHooks(): void {
-    for (const entry of [...this.#live.values()]) {
+    for (const entry of [...this.#waiting, ...this.#hooked]) {
       if ((entry.stage === 'waiting' || entry.stage === 'hook') && this.pastDeadline(entry)) this.expire(entry)
     }
     if (this.#hung.size > 0) this.reclaimHooks()
@@ -1310,7 +1371,9 @@ export class LSquare {
         this.finish(entry, 'failed', { code: 'internal_error', message: 'beforeSend could not be started; the event was dropped.' })
         return
       }
+      this.#waiting.delete(entry)
       entry.stage = 'hook'
+      this.#hooked.add(entry)
       this.#activeHooks++
       entry.hookAbort = controller
       if (this.#isolated) {
@@ -1369,6 +1432,7 @@ export class LSquare {
       this.pump()
       return
     }
+    this.#hooked.delete(entry)
     entry.stage = 'ready'
     this.clearTimer(entry)
     // The deadline timer may not have run yet if the event loop was blocked: check it here too.
@@ -1410,10 +1474,11 @@ export class LSquare {
       return
     }
     const event = built.draft.event
-    const bytes = byteSize(event)
+    const bytes = hasOwn(built.draft, 'bytes') && built.draft.bytes !== undefined ? built.draft.bytes : byteSize(event)
     this.#liveBytes += bytes - entry.bytes
     entry.bytes = bytes
     entry.event = event
+    entry.json = hasOwn(built.draft, 'json') ? built.draft.json : undefined
     entry.redacted = true
     if (!this.fitsAfterGrowth(entry)) {
       this.finish(entry, 'failed', { code: 'queue_full', message: 'The event grew past the memory limits; it was dropped.' })
@@ -1437,7 +1502,10 @@ export class LSquare {
   /** The event waits its turn in the order events became ready; requests go out in a later microtask, so events ready together go together. */
   private dispatch(entry: Entry): void {
     entry.stage = 'queued'
+    entry.readyAt = this.#clock.now()
+    entry.ackSize = ackBytes(entry.eventId)
     this.#queued.add(entry)
+    if (this.isPaused()) this.release(entry)
     if (this.#pumpScheduled) return
     this.#pumpScheduled = true
     queueMicrotask(() => {
@@ -1455,22 +1523,75 @@ export class LSquare {
     try {
       this.reclaim()
       if (this.#holdback && !this.holdingBack()) return
+      if (this.isPaused()) return
+      if (this.#outageLevel > 0) {
+        if (this.#trial || this.#queued.size === 0 || this.#activeRequests >= this.#maxConcurrentRequests) return
+        this.startBatch(scope, true)
+        return
+      }
       // Stops when nothing queued can start here (Workers: other requests' events, left to them).
-      while (this.#activeRequests < this.#maxConcurrentRequests && this.#queued.size > 0 && this.startBatch(scope)) {}
+      while (this.#activeRequests < this.#maxConcurrentRequests && this.#queued.size > 0 && this.startBatch(scope, false)) {}
     } catch {
       // Never let a background step throw into the app's event loop.
     }
   }
 
+  private expedite(entries: Iterable<Entry>): void {
+    for (const entry of entries) entry.urgent = true
+    this.pumpRequests()
+  }
+
+  private cancelBatchTimer(): void {
+    clearTimeout(this.#batchTimer)
+    this.#batchTimer = undefined
+  }
+
+  /** The oldest ready event sets the deadline. A later arrival can fill the batch, never postpone it. */
+  private waitForBatch(): boolean {
+    if (this.#isolated || this.#closed || !this.#batchIntervalMs || this.#queued.size >= Math.min(MAX_BATCH_EVENTS, this.#maxQueueEvents)) return false
+    const first = this.#queued.values().next().value!
+    const left = first.readyAt + this.#batchIntervalMs - this.#clock.now()
+    if (left <= 0) return false
+    let body = BATCH_OVERHEAD
+    let ack = ACK_OVERHEAD
+    for (const entry of this.#queued) {
+      if (entry.urgent || entry.attempts || entry.rateLimits) return false
+      body += entry.bytes + 1
+      ack += entry.ackSize
+      if (body >= Math.min(MAX_BATCH_BYTES, this.#maxQueueBytes) || ack >= MAX_ACK_BYTES) return false
+    }
+    this.#batchTimer ??= unref(setTimeout(() => {
+      this.#batchTimer = undefined
+      this.pumpRequests()
+    }, Math.ceil(left)))
+    return true
+  }
+
   /**
-   * Starts a request for a queued event whose context can be entered from here (the first, except
-   * on Workers: see candidates()), carrying the other events queued, those of requests that ended
-   * included. False when none can.
+   * Starts a request in a queued event's context (on Workers, see candidates()). A trial sends
+   * just the oldest queued event. Returns false when no context can be entered.
    */
-  private startBatch(scope?: Scope): boolean {
+  private startBatch(scope?: Scope, trial = false): boolean {
+    if (!trial && this.waitForBatch()) return false
+    this.cancelBatchTimer()
     let tries = 0
-    for (const first of this.candidates([...this.#queued], scope)) {
-      if (enter(first.context, () => this.sendBatch(this.takeBatch(first), false))) return true
+    const order: Iterable<Entry> = this.#isolated ? this.candidates([...this.#queued], scope) : this.#queued
+    for (const first of order) {
+      if (
+        enter(first.context, () => {
+          if (!trial) {
+            this.sendBatch(this.takeBatch(first), false)
+            return
+          }
+          // On Workers the failed request may have ended. Use a live request for the probe,
+          // keeping its own event queued so it can start the next batch when the probe succeeds.
+          const check = this.#queued.values().next().value!
+          this.#queued.delete(check)
+          this.sendBatch([check], false, true, first.context)
+        })
+      ) {
+        return true
+      }
       if (scope) scope.refused.add(first)
       else if (++tries >= ENTER_TRIES) return false
     }
@@ -1512,10 +1633,11 @@ export class LSquare {
       this.finish(entry, 'failed')
     }
     const check = holdback.check
-    if (check && this.#queued.has(check) && this.#activeRequests < this.#maxConcurrentRequests) {
+    if (check && this.#queued.has(check) && this.#activeRequests < this.#maxConcurrentRequests && !this.isPaused() && !this.#trial) {
+      const trial = this.#outageLevel > 0
       enter(check.context, () => {
         this.#queued.delete(check)
-        this.sendBatch([check], true)
+        this.sendBatch([check], true, trial)
       })
     }
     return false
@@ -1567,10 +1689,10 @@ export class LSquare {
   private takeBatch(first: Entry): Entry[] {
     const batch: Entry[] = [first]
     let body = BATCH_OVERHEAD + first.bytes + 1
-    let ack = ACK_OVERHEAD + ackBytes(first.eventId)
+    let ack = ACK_OVERHEAD + first.ackSize
     for (const entry of this.#queued) {
       if (entry === first) continue
-      const eventAck = ackBytes(entry.eventId)
+      const eventAck = entry.ackSize
       const fits = batch.length < MAX_BATCH_EVENTS && body + entry.bytes + 1 <= MAX_BATCH_BYTES && ack + eventAck <= MAX_ACK_BYTES
       if (!fits) break
       batch.push(entry)
@@ -1582,21 +1704,23 @@ export class LSquare {
   }
 
   /**
-   * One request for the batch, called in the async context of its first event, which the request
-   * runs in. Every attempt ends by the request timeout, so the slot always returns: by its own
+   * One request for the batch, in the context of the event that started it.
+   * Every attempt ends by the request timeout, so the slot always returns: by its own
    * timer, or by reclaim() where that timer went with a request that ended (Workers).
    */
-  private sendBatch(entries: Entry[], probe: boolean): void {
+  private sendBatch(entries: Entry[], probe: boolean, trial = false, context = entries[0]?.context): void {
     const batch: Batch = {
       live: entries.length,
       controller: new AbortController(),
       probe,
+      trial,
       holdback: probe ? this.#holdback : undefined,
       entries,
-      context: entries[0]?.context,
+      context,
       deadline: this.#clock.now() + this.#requestTimeoutMs,
       ended: false,
     }
+    if (trial) this.#trial = batch
     for (const entry of entries) {
       entry.stage = 'sending'
       entry.batch = batch
@@ -1652,7 +1776,7 @@ export class LSquare {
             fetchImpl(this.#url, {
               method: 'POST',
               headers: { 'content-type': 'application/json', authorization: `Bearer ${this.#apiKey}` },
-              body: JSON.stringify({ events: entries.map((entry) => entry.event) }),
+              body: '{"events":[' + entries.map((entry) => entry.json ?? JSON.stringify(entry.event)).join(',') + ']}',
               signal: controller.signal,
               // Not 'error', which Workers' fetch rejects. A redirect is never followed, so the key
               // can't go elsewhere.
@@ -1686,14 +1810,21 @@ export class LSquare {
         owned = entries.filter((entry) => entry.batch === batch)
         for (const entry of owned) entry.batch = undefined
       }
+      const isTrial = this.#trial === batch
+      if (isTrial) this.#trial = undefined
       const live = owned.filter((entry) => !entry.outcome)
       if (!reply) {
-        this.retryOrFail(live, undefined, undefined)
+        if (live.length === 0) return
+        this.outageOrRetry(live, undefined, undefined, isTrial)
         return
       }
 
       const { status } = reply
       if (status >= 200 && status < 300) {
+        if (isTrial || this.#outageLevel === 0) {
+          this.#outageFailures = 0
+          this.#outageLevel = 0
+        }
         const acks = reply.body === undefined ? undefined : acknowledgements(reply.body)
         const overQuota: Entry[] = []
         let resetsAt: string | undefined
@@ -1727,16 +1858,165 @@ export class LSquare {
         } else if (batch.probe && accepted > 0 && this.#holdback && this.#holdback === batch.holdback) {
           this.endHoldback()
         }
-      } else if (status === 429 || status >= 500) {
-        this.retryOrFail(live, status, reply.retryAfter)
+      } else if (status === 429) {
+        if (isTrial || this.#outageLevel === 0) {
+          this.#outageFailures = 0
+          this.#outageLevel = 0
+        }
+        this.rateLimitOrFail(live, reply.retryAfter)
+      } else if (status >= 500) {
+        this.outageOrRetry(live, status, reply.retryAfter, isTrial)
       } else {
+        if (isTrial || this.#outageLevel === 0) {
+          this.#outageFailures = 0
+          this.#outageLevel = 0
+        }
         for (const entry of live) this.finish(entry, 'failed', { code: 'send_failed', message: `LSquare answered ${status}; not retried.`, status })
       }
     } catch {
+      if (this.#trial === batch) this.#trial = undefined
       for (const entry of owned ?? entries.filter((entry) => entry.batch === batch)) {
         if (!entry.outcome) this.finish(entry, 'failed', { code: 'internal_error', message: 'Sending failed unexpectedly.' })
       }
     }
+  }
+
+  /**
+   * Handles a 429 response: pauses sending across the client for Retry-After plus jitter (or
+   * bounded backoff without one), puts the batch back at the front of the queue to coalesce with
+   * newer events, and counts 429s separately from `maxAttempts`.
+   */
+  private rateLimitOrFail(entries: Entry[], retryAfterMs: number | undefined): void {
+    if (entries.length === 0) return
+    const cap = this.#maxAttempts <= 1 ? 0 : Math.max(MAX_RATE_LIMIT_RETRIES, this.#maxAttempts - 1)
+    const retrying: Entry[] = []
+    for (const entry of entries) {
+      entry.attempts = Math.max(0, entry.attempts - 1)
+      entry.rateLimits++
+      if (entry.rateLimits <= cap) {
+        retrying.push(entry)
+        continue
+      }
+      this.finish(entry, 'failed', {
+        code: 'send_failed',
+        message: `LSquare answered 429 after ${entry.attempts + entry.rateLimits} attempts.`,
+        status: 429,
+      })
+    }
+    if (retrying.length > 0) {
+      for (const entry of retrying) {
+        entry.stage = 'queued'
+        entry.retryAt = undefined
+      }
+      this.#queued = new Set([...retrying, ...this.#queued])
+    }
+    if (!this.#closed || this.#live.size > 0) {
+      const source = retrying.length > 0 ? retrying : entries
+      const attempts = Math.max(1, ...source.map((entry) => entry.rateLimits))
+      const { delay, base } = rateLimitDelay(attempts, retryAfterMs, Math.random())
+      if (delay > 0) this.setPause(delay, base)
+    }
+    // Even when a concurrent 429 already set the pause, these entries just returned to `queued`:
+    // waits whose deadline falls before `pausedUntil` can stop waiting now.
+    if (this.isPaused()) this.releaseAll()
+  }
+
+  /**
+   * Handles 5xx and network failures with a single-probe outage circuit breaker that shares
+   * `pausedUntil` with 429 pauses. Only the trial sends while the breaker is open.
+   */
+  private outageOrRetry(entries: Entry[], status: number | undefined, retryAfterMs: number | undefined, isTrial: boolean): void {
+    const requeueOrFail = (front: boolean) => {
+      const retrying: Entry[] = []
+      for (const entry of entries) {
+        if (entry.attempts < this.#maxAttempts) {
+          retrying.push(entry)
+          continue
+        }
+        const error: LSquareError = {
+          code: 'send_failed',
+          message:
+            status === undefined
+              ? `Network error after ${entry.attempts} attempts.`
+              : `LSquare answered ${status} after ${entry.attempts} attempts.`,
+        }
+        if (status !== undefined) put(error, 'status', status)
+        this.finish(entry, 'failed', error)
+      }
+      if (retrying.length > 0) {
+        for (const entry of retrying) {
+          entry.stage = 'queued'
+          entry.retryAt = undefined
+        }
+        if (front) this.#queued = new Set([...retrying, ...this.#queued])
+        else for (const entry of retrying) this.#queued.add(entry)
+      }
+    }
+
+    if (isTrial) {
+      this.#outageLevel = Math.min(this.#outageLevel + 1, OUTAGE_BACKOFF_STEPS_MS.length)
+      this.#outageFailures = OUTAGE_TRIP_FAILURES
+      requeueOrFail(false)
+      if (!this.#closed || this.#live.size > 0) {
+        const { delay, base } = outageDelay(this.#outageLevel, retryAfterMs, Math.random())
+        if (delay > 0) this.setPause(delay, base)
+      }
+      if (this.isPaused()) this.releaseAll()
+      return
+    }
+
+    if (this.#outageLevel > 0) {
+      requeueOrFail(true)
+      if (this.isPaused()) this.releaseAll()
+      return
+    }
+
+    this.#outageFailures++
+    if (this.#outageFailures >= OUTAGE_TRIP_FAILURES) {
+      this.#outageLevel = 1
+      requeueOrFail(true)
+      if (!this.#closed || this.#live.size > 0) {
+        const { delay, base } = outageDelay(1, retryAfterMs, Math.random())
+        if (delay > 0) this.setPause(delay, base)
+      }
+      if (this.isPaused()) this.releaseAll()
+      return
+    }
+
+    this.retryOrFail(entries, status, retryAfterMs)
+  }
+
+  private setPause(delay: number, base: number): void {
+    const now = this.#clock.now()
+    if (this.#pausedUntil !== undefined && now + base <= this.#pausedUntil) return
+    this.clearPause()
+    const token = ++this.#pauseToken
+    this.#pausedUntil = now + delay
+    this.#pauseTimer = unref(setTimeout(() => this.resumeAfterPause(token), delay))
+  }
+
+  private resumeAfterPause(token: number): void {
+    if (this.#pauseToken !== token) return
+    this.clearPause()
+    if (this.#closed && this.#live.size === 0) return
+    this.pumpRequests()
+  }
+
+  private clearPause(): void {
+    this.#pauseToken++
+    this.#pausedUntil = undefined
+    if (this.#pauseTimer !== undefined) clearTimeout(this.#pauseTimer)
+    this.#pauseTimer = undefined
+  }
+
+  /** Clears an expired pause and returns the active pause deadline, if any. */
+  private activePause(): number | undefined {
+    if (this.#pausedUntil !== undefined && this.#clock.now() >= this.#pausedUntil) this.clearPause()
+    return this.#pausedUntil
+  }
+
+  private isPaused(): boolean {
+    return this.activePause() !== undefined
   }
 
   /** Each event retries on its own count; one delay for the batch, so its events go out together again. */
@@ -1821,8 +2101,8 @@ export class LSquare {
   private pinned(except?: Entry): { count: number; bytes: number } {
     let count = this.#zombies
     let bytes = this.#zombieBytes
-    for (const entry of this.#live.values()) {
-      if (entry.stage === 'hook' && entry !== except) {
+    for (const entry of this.#hooked) {
+      if (entry !== except) {
         count++
         bytes += entry.bytes
       }
@@ -1833,7 +2113,13 @@ export class LSquare {
   /** Makes room for a new event by dropping the oldest ones, unless even that couldn't make it fit. */
   private makeRoom(bytes: number): boolean {
     // On Workers, hooks that went with their request pin nothing any more: freed before the event is weighed.
-    if (this.#isolated && this.#beforeSend) this.settleHooks()
+    if (this.#isolated && this.#beforeSend && (this.#waiting.size > 0 || this.#hooked.size > 0 || this.#hung.size > 0)) this.settleHooks()
+    if (
+      this.#live.size + this.#zombies + 1 <= this.#maxQueueEvents &&
+      this.#liveBytes + this.#zombieBytes + bytes <= this.#maxQueueBytes
+    ) {
+      return true
+    }
     const pinned = this.pinned()
     if (pinned.count + 1 > this.#maxQueueEvents || pinned.bytes + bytes > this.#maxQueueBytes) return false
     return this.evictUntil(
@@ -1845,7 +2131,8 @@ export class LSquare {
 
   /** After an event grew (hook output, placeholders), drops older events until the budget holds again. */
   private fitsAfterGrowth(grown: Entry): boolean {
-    if (this.#isolated && this.#beforeSend) this.settleHooks()
+    if (this.#isolated && this.#beforeSend && (this.#waiting.size > 0 || this.#hooked.size > 0 || this.#hung.size > 0)) this.settleHooks()
+    if (this.#liveBytes + this.#zombieBytes <= this.#maxQueueBytes) return true
     if (grown.bytes + this.pinned(grown).bytes > this.#maxQueueBytes) return false
     return this.evictUntil(() => this.#liveBytes + this.#zombieBytes <= this.#maxQueueBytes, grown)
   }
@@ -1889,7 +2176,14 @@ export class LSquare {
       this.#zombieBytes += entry.bytes
     }
     this.#live.delete(entry.seq)
+    this.#waiting.delete(entry)
+    this.#hooked.delete(entry)
     this.#queued.delete(entry)
+    const sameId = this.#byEventId.get(entry.eventId)
+    if (sameId) {
+      sameId.delete(entry)
+      if (sameId.size === 0) this.#byEventId.delete(entry.eventId)
+    }
     this.#liveBytes -= entry.bytes
     if (this.#holdback?.check === entry) this.#holdback.check = undefined
     // The report's turn is queued before anything waiting for the event wakes, so a wait that then
@@ -1908,6 +2202,7 @@ export class LSquare {
     // entry (a pending microtask, a flush, a slow fetch, a hook that ignored its signal) holds no
     // content and no request context from here.
     entry.event = undefined
+    entry.json = undefined
     entry.draft = undefined
     entry.context = undefined
     this.release(entry)
@@ -1944,7 +2239,8 @@ export class LSquare {
   private waitFor(entries: Entry[], timeoutMs: number): Promise<void> {
     return new Promise<void>((resolve) => {
       const deadline = this.#clock.now() + timeoutMs
-      const wait: Wait = { deadline, pending: new Set(entries.filter((entry) => !settledBy(entry, deadline))), end: resolve, context: undefined }
+      const pausedUntil = this.activePause()
+      const wait: Wait = { deadline, pending: new Set(entries.filter((entry) => !settledBy(entry, deadline, pausedUntil))), end: resolve, context: undefined }
       if (wait.pending.size === 0) return resolve()
       const timer = setTimeout(() => wait.end(), timeoutMs)
       let stop = () => {}
@@ -1996,12 +2292,15 @@ export class LSquare {
    */
   private reclaim(): void {
     const now = this.#clock.now()
+    if (this.#pausedUntil !== undefined && now >= this.#pausedUntil) this.clearPause()
     for (const batch of [...this.#batches]) {
       if (now < batch.deadline || !this.endBatch(batch)) continue
+      const isTrial = this.#trial === batch
+      if (isTrial) this.#trial = undefined
       abortIn(batch.context, batch.controller)
       const live = batch.entries.filter((entry) => entry.batch === batch && !entry.outcome)
       for (const entry of live) entry.batch = undefined
-      this.retryOrFail(live, undefined, undefined)
+      if (live.length > 0) this.outageOrRetry(live, undefined, undefined, isTrial)
     }
     for (const entry of [...this.#retrying]) {
       if (entry.retryToken !== undefined && entry.retryAt !== undefined && entry.retryAt <= now) this.retryNow(entry, entry.retryToken)
@@ -2012,10 +2311,22 @@ export class LSquare {
 
   /** Lets waits stop waiting for an event that finished, or whose next attempt is after their deadline. */
   private release(entry: Entry): void {
+    const pausedUntil = this.activePause()
     for (const wait of this.#waits) {
-      if (!wait.pending.has(entry) || !settledBy(entry, wait.deadline)) continue
+      if (!wait.pending.has(entry) || !settledBy(entry, wait.deadline, pausedUntil)) continue
       wait.pending.delete(entry)
       // On Workers only in its own request: from another, its watch ends it.
+      if (wait.pending.size === 0) inContext(wait.context, false, wait.end)
+    }
+  }
+
+  /** Re-checks all active waits after a pause starts or entries return to `queued` while paused. */
+  private releaseAll(): void {
+    const pausedUntil = this.activePause()
+    for (const wait of [...this.#waits]) {
+      for (const entry of [...wait.pending]) {
+        if (settledBy(entry, wait.deadline, pausedUntil)) wait.pending.delete(entry)
+      }
       if (wait.pending.size === 0) inContext(wait.context, false, wait.end)
     }
   }
@@ -2285,9 +2596,35 @@ function unschedule(immediate: ReturnType<typeof setImmediate>): () => void {
   return () => clear(immediate)
 }
 
+/** Delay for a 429 response: Retry-After plus up to 50% jitter (capped at 30 s), or half-jittered backoff. */
+function rateLimitDelay(rateLimits: number, retryAfterMs: number | undefined, random: number): { delay: number; base: number } {
+  if (retryAfterMs !== undefined) {
+    const base = Math.min(retryAfterMs, RETRY_AFTER_CAP_MS)
+    const delay = Math.min(base + random * base * RATE_LIMIT_JITTER, RETRY_AFTER_CAP_MS)
+    return { delay, base }
+  }
+  const ceiling = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** Math.min(Math.max(rateLimits, 1) - 1, 20))
+  const base = ceiling * 0.5
+  return { delay: ceiling * (0.5 + 0.5 * random), base }
+}
+
+/** Delay for an open outage circuit breaker: exponential backoff with half jitter, respecting Retry-After as a floor. */
+function outageDelay(level: number, retryAfterMs: number | undefined, random: number): { delay: number; base: number } {
+  const index = Math.min(Math.max(level, 1), OUTAGE_BACKOFF_STEPS_MS.length) - 1
+  const step = OUTAGE_BACKOFF_STEPS_MS[index]!
+  const after = retryAfterMs === undefined ? 0 : Math.max(0, retryAfterMs)
+  const base = Math.min(RETRY_AFTER_CAP_MS, Math.max(step * 0.5, after))
+  const delay = Math.min(RETRY_AFTER_CAP_MS, Math.max(step * (0.5 + 0.5 * random), after))
+  return { delay, base }
+}
+
 /** Finished, or not due to try again before `deadline`. */
-function settledBy(entry: Entry, deadline: number): boolean {
-  return entry.outcome !== undefined || (entry.retryAt !== undefined && entry.retryAt >= deadline)
+function settledBy(entry: Entry, deadline: number, pausedUntil?: number): boolean {
+  return (
+    entry.outcome !== undefined ||
+    (entry.retryAt !== undefined && entry.retryAt >= deadline) ||
+    ((entry.stage === 'queued' || entry.stage === 'retry') && pausedUntil !== undefined && pausedUntil >= deadline)
+  )
 }
 
 /**

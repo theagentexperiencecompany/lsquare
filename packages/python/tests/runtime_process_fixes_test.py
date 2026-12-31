@@ -357,7 +357,7 @@ def test_a_fork_resets_every_live_client_though_one_s_reset_raises() -> None:
         gc.collect()
         assert reference() is None
         held = Held()
-        sending = LSquare(api_key="lsq_test", endpoint="http://localhost:1", _transport=held, logger=Quiet())
+        sending = LSquare(api_key="lsq_test", endpoint="http://localhost:1", _transport=held, batch_interval_ms=50, logger=Quiet())
         sending.capture({"conversationId": "c", "turnId": 1})
         assert held.entered.wait(10) and sending._live
         before = {"disabled": disabled._generation, "failing": failing._generation, "sending": sending._generation}

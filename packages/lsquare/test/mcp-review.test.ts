@@ -859,7 +859,7 @@ describe('check 8. waitUntil', () => {
   it("lets go of the call's data when recording it fails before its event is built, though a turn captured inside it is held", async () => {
     let release = () => {}
     const answers = new Promise<void>((resolve) => (release = resolve))
-    const lsquare = setup({}, async (events) => {
+    const lsquare = setup({ batchIntervalMs: 0 }, async (events) => {
       await answers
       return ack(events)
     })

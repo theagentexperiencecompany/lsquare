@@ -297,10 +297,12 @@ describe('a 2xx body still being read, from a fetch that ignores the abort', () 
   it("is cancelled at the request's timeout", async () => {
     const { bodies, respond } = stalled()
     const { client, errors } = ignoring(respond, { requestTimeoutMs: 50, maxAttempts: 1, maxConcurrentRequests: 1 })
+    // Later captures wait for the outage pause (up to 1 s, then 2 s).
     for (let i = 0; i < 3; i++) {
       client.capture(valid({ question: `q${i}` }))
-      expect(await client.flush({ timeoutMs: 1_000 })).toMatchObject({ failed: 1, pending: 0 })
+      expect(await client.flush({ timeoutMs: 2_500 })).toMatchObject({ failed: 1, pending: 0 })
     }
+    await client.shutdown({ timeoutMs: 0 })
     await until(() => bodies.every((body) => body.cancelled))
     expect(bodies).toEqual(Array(3).fill({ pulled: true, cancelled: true }))
     expect(errors.map((error) => [error.code, error.message])).toEqual(Array(3).fill(['send_failed', 'Network error after 1 attempts.']))
@@ -308,7 +310,7 @@ describe('a 2xx body still being read, from a fetch that ignores the abort', () 
 
   it('is cancelled when shutdown() drops its event, long before the timeout', async () => {
     const { bodies, respond } = stalled()
-    const { client } = ignoring(respond, { requestTimeoutMs: 60_000 })
+    const { client } = ignoring(respond, { batchIntervalMs: 0, requestTimeoutMs: 60_000 })
     client.capture(valid())
     await until(() => bodies[0]?.pulled === true)
     expect(bodies).toEqual([{ pulled: true, cancelled: false }])
@@ -417,6 +419,7 @@ describe('async context of a finished event', () => {
       return ack(url, init)
     }) as unknown as typeof fetch
     const client = new LSquare({
+      batchIntervalMs: 0,
       apiKey: 'k',
       endpoint: 'https://x.test',
       logger: silent,

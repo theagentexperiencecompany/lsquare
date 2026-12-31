@@ -21,7 +21,7 @@ function setup(answer: (init: RequestInit | undefined, n: number) => Response | 
     urls.push(String(url))
     return answer(init, urls.length)
   }) as typeof globalThis.fetch
-  const client = new LSquare({ apiKey: 'lsq_test', endpoint, fetch, onError: (error) => errors.push(error), logger: { info() {}, warn: (line) => warnings.push(line) } })
+  const client = new LSquare({ batchIntervalMs: 0, apiKey: 'lsq_test', endpoint, fetch, onError: (error) => errors.push(error), logger: { info() {}, warn: (line) => warnings.push(line) } })
   return { client, urls, errors, warnings }
 }
 
@@ -48,7 +48,7 @@ describe('py-runtime-16: shutdown() counts what was outstanding when it was call
 
   it('counts an event outstanding when it was called, though it was sent while it waited for a call', async () => {
     const { fetch, answers, bodies, first } = held()
-    const client = new LSquare({ apiKey: 'lsq_test', endpoint: 'https://ingest.test/', fetch, onError() {} })
+    const client = new LSquare({ batchIntervalMs: 0, apiKey: 'lsq_test', endpoint: 'https://ingest.test/', fetch, onError() {} })
     let built!: () => void
     client[INTERNAL].track('call', new Promise<void>((resolve) => (built = resolve)))
     client.capture(input)
@@ -65,7 +65,7 @@ describe('py-runtime-16: shutdown() counts what was outstanding when it was call
   it('still waits for a capture made while it waited for a call, and counts it (a guard)', async () => {
     const { fetch, answers, bodies, first } = held()
     const errors: LSquareError[] = []
-    const client = new LSquare({ apiKey: 'lsq_test', endpoint: 'https://ingest.test/', fetch, onError: (error) => errors.push(error) })
+    const client = new LSquare({ batchIntervalMs: 0, apiKey: 'lsq_test', endpoint: 'https://ingest.test/', fetch, onError: (error) => errors.push(error) })
     let built!: () => void
     client[INTERNAL].track('call', new Promise<void>((resolve) => (built = resolve)))
     const shutdown = client.shutdown({ timeoutMs: 5_000 })

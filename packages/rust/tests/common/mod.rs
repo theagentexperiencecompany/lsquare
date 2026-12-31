@@ -273,6 +273,9 @@ pub fn client(ingestion: &Ingestion, configure: impl FnOnce(Options) -> Options)
         seen.options()
             .api_key("lsq_test_key".to_owned())
             .endpoint(ingestion.url.clone())
+            // Tests observe individual requests as soon as they are queued. Timer tests use
+            // the default client directly or override this interval.
+            .batch_interval(Duration::ZERO)
             .max_concurrent_requests(1),
     );
     (Client::new(options), seen)

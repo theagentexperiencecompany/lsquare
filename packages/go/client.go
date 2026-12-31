@@ -27,13 +27,14 @@ import (
 
 // The client's defaults, which are the TypeScript SDK's.
 const (
+	defaultBatchInterval         = 5 * time.Second
 	defaultFlushTimeout          = 2 * time.Second
 	defaultShutdownTimeout       = 5 * time.Second
 	defaultMaxConcurrentHooks    = 16
 	defaultMaxConcurrentRequests = 4
 	defaultMaxQueueEvents        = 10_000
 	defaultMaxQueueBytes         = 10 * 1024 * 1024
-	defaultMaxAttempts           = 3
+	defaultMaxAttempts           = 5
 	defaultRequestTimeout        = 10 * time.Second
 
 	// The most of an acknowledgement that is read.
@@ -42,11 +43,24 @@ const (
 	// are started: Go can't stop them, so their number is bounded instead.
 	maxAbandonedRequests = 16
 	// While a daily limit holds, one batch is sent this often to check whether it was raised.
-	quotaProbe    = 15 * time.Minute
-	retryBase     = 250 * time.Millisecond
-	retryCap      = 5 * time.Second
-	retryAfterCap = 30 * time.Second
+	quotaProbe          = 15 * time.Minute
+	retryBase           = 250 * time.Millisecond
+	retryCap            = 5 * time.Second
+	retryAfterCap       = 30 * time.Second
+	maxRateLimitRetries = 10
+	rateLimitJitter     = 0.5
+	// Probe after the first failure so retries do not exhaust a whole batch.
+	outageTripFailures = 1
 )
+
+var outageBackoffSteps = [...]time.Duration{
+	1 * time.Second,
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	16 * time.Second,
+	30 * time.Second,
+}
 
 const (
 	batchOverhead = len(`{"events":[]}`)
@@ -96,6 +110,9 @@ const (
 
 // entry is one event, from when it is recorded until it is sent or dropped.
 type entry struct {
+	readyAt time.Time
+	urgent  bool
+	ackSize int
 	seq     uint64
 	eventID string
 	// The event's JSON: as BeforeSend gets it while it waits for the hook, final afterwards. Nil
@@ -107,11 +124,12 @@ type entry struct {
 	bytes int
 	stage stage
 	// Built-in redaction has run on the event.
-	redacted  bool
-	attempts  int
-	retryAt   time.Time
-	createdAt time.Time
-	outcome   outcome
+	redacted   bool
+	attempts   int
+	rateLimits int
+	retryAt    time.Time
+	createdAt  time.Time
+	outcome    outcome
 	// Its outcome is set: read without the lock.
 	done atomic.Bool
 	// Finished while its hook was still running: keeps its slot and bytes until the hook returns.
@@ -142,7 +160,9 @@ type batch struct {
 	live   int
 	cancel context.CancelFunc
 	// Sent while a daily limit holds, to check whether it still does.
-	probe    bool
+	probe bool
+	// Sent as the single-event trial while the outage breaker is open.
+	trial    bool
 	holdback *holdback
 	entries  []*entry
 }
@@ -170,6 +190,7 @@ type holdback struct {
 // finishingCall is a call that has replied, whose event the wrapper is still building, or a tool
 // list whose events may still come.
 type finishingCall struct {
+	urgent bool // A flush is waiting for this call, including events it has yet to build.
 	// Its event's ID, which a flush reports it by while it is unbuilt. A tool list's is only its own.
 	callID string
 	// A tool list's: it may give no event, so one that hasn't isn't counted or reported.
@@ -195,11 +216,14 @@ type Client struct {
 	apiKey            string
 	url               string
 	http              *http.Client
+	ownTransport      *http.Transport
 	beforeSend        func(context.Context, *Event) (*Event, error)
 	flushTimeout      time.Duration
 	beforeSendTimeout time.Duration
 	requestTimeout    time.Duration
 	maxHooks          int
+	batchInterval     time.Duration
+	batchTimer        *time.Timer
 	maxRequests       int
 	maxQueueEvents    int
 	maxQueueBytes     int
@@ -215,6 +239,12 @@ type Client struct {
 	zombieBytes    int
 	waiting        *list.List // of *entry waiting for a hook slot
 	queued         *list.List // of *entry ready to send
+	pausedUntil    time.Time
+	pauseTimer     *time.Timer
+	pauseToken     uint64
+	outageFailures int
+	outageLevel    int
+	trial          *batch
 	activeHooks    int
 	activeRequests int
 	// Requests whose time ran out while their transport still hadn't returned.
@@ -287,6 +317,10 @@ func New(options Options) *Client {
 	// When Flush doesn't wait, a hook still gets the default time.
 	c.beforeSendTimeout = positiveDuration(options.BeforeSendTimeout, positiveDuration(c.flushTimeout, defaultFlushTimeout))
 	c.maxHooks = positive(options.MaxConcurrentHooks, defaultMaxConcurrentHooks)
+	c.batchInterval = options.BatchInterval
+	if c.batchInterval == 0 {
+		c.batchInterval = defaultBatchInterval
+	}
 	c.maxRequests = positive(options.MaxConcurrentRequests, defaultMaxConcurrentRequests)
 	c.maxQueueEvents = positive(options.MaxQueueEvents, defaultMaxQueueEvents)
 	// Never so large that sizes added up could overflow.
@@ -314,6 +348,14 @@ func New(options Options) *Client {
 	client := http.Client{}
 	if options.HTTPClient != nil {
 		client = *options.HTTPClient
+	} else if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		t := base.Clone()
+		t.MaxIdleConnsPerHost = max(t.MaxIdleConnsPerHost, c.maxRequests)
+		if t.MaxIdleConns > 0 {
+			t.MaxIdleConns = max(t.MaxIdleConns, c.maxRequests)
+		}
+		client.Transport = t
+		c.ownTransport = t
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	client.Jar = nil
@@ -665,7 +707,7 @@ func (b bridged) Settle(ctx context.Context, tracked bridge.Tracked, turns []any
 		return
 	}
 	c.pumpHooks()
-	c.pumpRequests()
+	c.expedite(targets)
 	c.waitFor(done, targets, deadline)
 }
 
@@ -978,6 +1020,7 @@ func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt
 	taken = e
 	if call != nil {
 		call.entries = append(call.entries, e)
+		e.urgent = call.urgent
 	}
 	if probe != nil {
 		queued = true
@@ -1245,7 +1288,12 @@ func (c *Client) ready(e *entry) {
 // go together.
 func (c *Client) dispatch(e *entry) {
 	e.stage = stageQueued
+	e.readyAt = time.Now()
+	e.ackSize = ackBytes(e.eventID)
 	e.queued = c.queued.PushBack(e)
+	if c.isPausedLocked() {
+		c.broadcast()
+	}
 	c.schedulePump()
 }
 
@@ -1272,9 +1320,79 @@ func (c *Client) pumpRequests() {
 	if c.holdback != nil && !c.holdingBack() {
 		return
 	}
-	for c.activeRequests < c.maxRequests && c.queued.Len() > 0 {
-		c.sendBatch(c.takeBatch(), false)
+	if c.isPausedLocked() {
+		return
 	}
+	if c.outageLevel > 0 {
+		if c.trial != nil || c.queued.Len() == 0 || c.activeRequests >= c.maxRequests {
+			return
+		}
+		first := c.queued.Front()
+		e := first.Value.(*entry)
+		c.queued.Remove(first)
+		e.queued = nil
+		c.sendBatch([]*entry{e}, false, true)
+		return
+	}
+	for c.activeRequests < c.maxRequests && c.queued.Len() > 0 {
+		if c.waitForBatch() {
+			return
+		}
+		c.cancelBatchTimer()
+		c.sendBatch(c.takeBatch(), false, false)
+	}
+}
+
+// Send ready targets even while a flush waits for other calls to finish identifying.
+func (c *Client) expedite(targets []*entry) {
+	for _, e := range targets {
+		e.urgent = true
+	}
+	c.pumpRequests()
+}
+
+func (c *Client) cancelBatchTimer() {
+	if c.batchTimer != nil {
+		c.batchTimer.Stop()
+		c.batchTimer = nil
+	}
+}
+
+// waitForBatch keeps a single deadline from the oldest ready event.
+// Called with the lock held and a nonempty queue.
+func (c *Client) waitForBatch() bool {
+	if c.closed || c.batchInterval <= 0 || c.queued.Len() >= min(core.MaxBatchEvents, c.maxQueueEvents) {
+		return false
+	}
+	left := time.Until(c.queued.Front().Value.(*entry).readyAt.Add(c.batchInterval))
+	if left <= 0 {
+		return false
+	}
+	body, ack := batchOverhead, ackOverhead
+	for item := c.queued.Front(); item != nil; item = item.Next() {
+		e := item.Value.(*entry)
+		if e.urgent || e.attempts > 0 || e.rateLimits > 0 {
+			return false
+		}
+		body += e.bytes + 1
+		ack += e.ackSize
+		if body >= min(core.MaxBatchBytes, c.maxQueueBytes) || ack >= core.MaxAckBytes {
+			return false
+		}
+	}
+	if c.batchTimer == nil {
+		var timer *time.Timer
+		timer = time.AfterFunc(left, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.batchTimer == timer {
+				c.batchTimer = nil
+				c.guardLocked(c.pumpRequests)
+			}
+		})
+		c.batchTimer = timer
+	}
+	return true
 }
 
 // admit says whether an event recorded while a daily limit holds goes ahead, becomes the check, or
@@ -1316,10 +1434,10 @@ func (c *Client) holdingBack() bool {
 		}
 		element = next
 	}
-	if check := h.check; check != nil && check.queued != nil && check.stage == stageQueued && c.activeRequests < c.maxRequests {
+	if check := h.check; check != nil && check.queued != nil && check.stage == stageQueued && c.activeRequests < c.maxRequests && !c.isPausedLocked() && c.trial == nil {
 		c.queued.Remove(check.queued)
 		check.queued = nil
-		c.sendBatch([]*entry{check}, true)
+		c.sendBatch([]*entry{check}, true, c.outageLevel > 0)
 	}
 	return false
 }
@@ -1422,7 +1540,7 @@ func (c *Client) takeBatch() []*entry {
 	body, ack := batchOverhead, ackOverhead
 	for element := c.queued.Front(); element != nil; element = c.queued.Front() {
 		e := element.Value.(*entry)
-		eventAck := ackBytes(e.eventID)
+		eventAck := e.ackSize
 		if len(taken) > 0 && (len(taken) >= core.MaxBatchEvents || body+e.bytes+1 > core.MaxBatchBytes || ack+eventAck > core.MaxAckBytes) {
 			break
 		}
@@ -1435,35 +1553,64 @@ func (c *Client) takeBatch() []*entry {
 	return taken
 }
 
+func buildBatchBody(jsons [][]byte, totalBytes int) []byte {
+	size := batchOverhead + totalBytes + max(len(jsons)-1, 0)
+	body := make([]byte, 0, size)
+	body = append(body, `{"events":[`...)
+	for i, raw := range jsons {
+		if i > 0 {
+			body = append(body, ',')
+		}
+		body = append(body, raw...)
+	}
+	return append(body, "]}"...)
+}
+
 // sendBatch starts one request for the events. Every attempt ends by the request timeout, so the
 // slot always returns: by the request's own end, or, with a transport that ignores its context,
 // without it, whatever that request answers later being dropped.
-func (c *Client) sendBatch(entries []*entry, probe bool) {
+func (c *Client) sendBatch(entries []*entry, probe, trial bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.requestTimeout)
-	b := &batch{live: len(entries), cancel: cancel, probe: probe, entries: entries}
+	b := &batch{live: len(entries), cancel: cancel, probe: probe, trial: trial, entries: entries}
 	if probe {
 		b.holdback = c.holdback
 	}
-	body := make([]byte, 0, batchOverhead+len(entries))
-	body = append(body, `{"events":[`...)
+	if trial {
+		c.trial = b
+	}
+	jsons := make([][]byte, len(entries))
+	totalBytes := 0
 	for i, e := range entries {
 		e.stage = stageSending
 		e.batch = b
 		e.attempts++
-		if i > 0 {
-			body = append(body, ',')
-		}
-		body = append(body, e.json...)
+		jsons[i] = e.json
+		totalBytes += len(e.json)
 	}
-	body = append(body, "]}"...)
 	c.activeRequests++
 	// Too many requests already left behind: this one fails as a network error would, and is
 	// retried, without another goroutine that might never end. (The requests in flight can be
 	// left behind too, so at most that many more than the limit ever are.)
 	if c.abandoned >= max(maxAbandonedRequests, 4*c.maxRequests) {
+		if c.trial == b {
+			c.trial = nil
+		}
 		go func() {
 			cancel()
-			c.conclude(b, nil)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			for _, e := range b.entries {
+				if e.batch == b {
+					e.batch = nil
+					if e.outcome == outcomeNone {
+						e.stage = stageQueued
+						e.queued = c.queued.PushFront(e)
+						e.attempts = max(0, e.attempts-1)
+					}
+				}
+			}
+			c.activeRequests--
+			c.broadcast()
 		}()
 		return
 	}
@@ -1476,6 +1623,7 @@ func (c *Client) sendBatch(entries []*entry, probe bool) {
 		// However the transport ends, by returning, panicking or ending its goroutine, an answer
 		// is given: what waits for this one never waits for ever.
 		defer func() { answers <- answer }()
+		body := buildBatchBody(jsons, totalBytes)
 		answer = c.exchange(ctx, body)
 	}()
 	go func() {
@@ -1517,9 +1665,13 @@ func await(ctx context.Context, answers <-chan *reply) (answer *reply, left bool
 
 // conclude ends a request: its answer is taken, and its slot comes back.
 func (c *Client) conclude(b *batch, answer *reply) {
+	var acks map[string]ack
+	if answer != nil && answer.status >= 200 && answer.status < 300 && answer.ok {
+		acks = acknowledgements(answer.body)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.guardLocked(func() { c.answered(b, answer) })
+	c.guardLocked(func() { c.answered(b, answer, acks) })
 	c.activeRequests--
 	c.guardLocked(c.pumpRequests)
 }
@@ -1606,7 +1758,11 @@ func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
 // answered takes a request's answer. The events still this request's are those it carries that
 // nothing finished meanwhile: a late answer finishes, retries or holds back nothing else. Called
 // with the lock held.
-func (c *Client) answered(b *batch, answer *reply) {
+func (c *Client) answered(b *batch, answer *reply, acks map[string]ack) {
+	isTrial := c.trial == b
+	if isTrial {
+		c.trial = nil
+	}
 	var live []*entry
 	for _, e := range b.entries {
 		if e.batch == b {
@@ -1617,15 +1773,18 @@ func (c *Client) answered(b *batch, answer *reply) {
 		}
 	}
 	if answer == nil {
-		c.retryOrFail(live, 0, 0, false)
+		if len(live) == 0 {
+			return
+		}
+		c.outageOrRetry(live, 0, 0, false, isTrial)
 		return
 	}
 	status := answer.status
 	switch {
 	case status >= 200 && status < 300:
-		var acks map[string]ack
-		if answer.ok {
-			acks = acknowledgements(answer.body)
+		if isTrial || c.outageLevel == 0 {
+			c.outageFailures = 0
+			c.outageLevel = 0
 		}
 		var overQuota []*entry
 		resetsAt := ""
@@ -1662,9 +1821,19 @@ func (c *Client) answered(b *batch, answer *reply) {
 		} else if b.probe && accepted > 0 && c.holdback != nil && c.holdback == b.holdback {
 			c.endHoldback()
 		}
-	case status == 429 || status >= 500:
-		c.retryOrFail(live, status, answer.retryAfter, answer.hasRetry)
+	case status == http.StatusTooManyRequests:
+		if isTrial || c.outageLevel == 0 {
+			c.outageFailures = 0
+			c.outageLevel = 0
+		}
+		c.rateLimitOrFail(live, answer.retryAfter, answer.hasRetry)
+	case status >= 500:
+		c.outageOrRetry(live, status, answer.retryAfter, answer.hasRetry, isTrial)
 	default:
+		if isTrial || c.outageLevel == 0 {
+			c.outageFailures = 0
+			c.outageLevel = 0
+		}
 		for _, e := range live {
 			c.finish(e, outcomeFailed, &Error{Code: CodeSendFailed, Message: "LSquare answered " + strconv.Itoa(status) + "; not retried.", Status: status})
 		}
@@ -1725,6 +1894,203 @@ func acknowledgements(body []byte) map[string]ack {
 		acks[id] = ack{rejected: reason, resetsAt: resetsAt}
 	}
 	return acks
+}
+
+// rateLimitDelay computes the pause delay and base for a 429 response: Retry-After plus up to
+// 50% jitter (capped at 30 s), or half-jittered backoff when Retry-After is absent.
+func rateLimitDelay(rateLimits int, retryAfter time.Duration, hasRetryAfter bool, random float64) (delay, base time.Duration) {
+	if hasRetryAfter {
+		base = min(max(retryAfter, 0), retryAfterCap)
+		jitter := time.Duration(random * float64(base) * rateLimitJitter)
+		delay = min(base+jitter, retryAfterCap)
+		return delay, base
+	}
+	shift := uint(min(max(rateLimits, 1)-1, 20))
+	ceiling := retryCap
+	if shift <= 5 {
+		ceiling = min(retryCap, retryBase<<shift)
+	}
+	base = ceiling / 2
+	delay = time.Duration(float64(ceiling) * (0.5 + 0.5*random))
+	return delay, base
+}
+
+// rateLimitOrFail pauses sending across the client for Retry-After plus jitter (or bounded backoff
+// without one), puts the batch back at the front of the queue to coalesce with newer events, and
+// counts 429s separately from MaxAttempts. Called with the lock held.
+func outageDelay(level int, retryAfter time.Duration, hasRetryAfter bool, random float64) (delay, base time.Duration) {
+	index := min(max(level, 1), len(outageBackoffSteps)) - 1
+	step := outageBackoffSteps[index]
+	var after time.Duration
+	if hasRetryAfter && retryAfter > 0 {
+		after = retryAfter
+	}
+	base = min(retryAfterCap, max(step/2, after))
+	delay = min(retryAfterCap, max(time.Duration(float64(step)*(0.5+0.5*random)), after))
+	return delay, base
+}
+
+// outageOrRetry handles 5xx and network failures with a single-probe outage circuit breaker that
+// shares pausedUntil with 429 pauses. Only the trial sends while the breaker is open.
+func (c *Client) outageOrRetry(entries []*entry, status int, retryAfter time.Duration, hasRetryAfter, isTrial bool) {
+	requeueOrFail := func(front bool) {
+		var retrying []*entry
+		for _, e := range entries {
+			if e.attempts < c.maxAttempts {
+				retrying = append(retrying, e)
+				continue
+			}
+			failure := &Error{Code: CodeSendFailed, Message: "Network error after " + strconv.Itoa(e.attempts) + " attempts."}
+			if status != 0 {
+				failure.Message = "LSquare answered " + strconv.Itoa(status) + " after " + strconv.Itoa(e.attempts) + " attempts."
+				failure.Status = status
+			}
+			c.finish(e, outcomeFailed, failure)
+		}
+		if front {
+			for i := len(retrying) - 1; i >= 0; i-- {
+				e := retrying[i]
+				e.stage = stageQueued
+				e.retryAt = time.Time{}
+				e.queued = c.queued.PushFront(e)
+			}
+		} else {
+			for _, e := range retrying {
+				e.stage = stageQueued
+				e.retryAt = time.Time{}
+				e.queued = c.queued.PushBack(e)
+			}
+		}
+	}
+
+	if isTrial {
+		c.outageLevel = min(c.outageLevel+1, len(outageBackoffSteps))
+		c.outageFailures = outageTripFailures
+		requeueOrFail(false)
+		if !c.closed || c.live.Len() > 0 {
+			delay, base := outageDelay(c.outageLevel, retryAfter, hasRetryAfter, rand.Float64())
+			if delay > 0 {
+				c.pauseSending(delay, base)
+			}
+		}
+		if c.isPausedLocked() {
+			c.broadcast()
+		}
+		return
+	}
+
+	if c.outageLevel > 0 {
+		requeueOrFail(true)
+		if c.isPausedLocked() {
+			c.broadcast()
+		}
+		return
+	}
+
+	c.outageFailures++
+	if c.outageFailures >= outageTripFailures {
+		c.outageLevel = 1
+		requeueOrFail(true)
+		if !c.closed || c.live.Len() > 0 {
+			delay, base := outageDelay(1, retryAfter, hasRetryAfter, rand.Float64())
+			if delay > 0 {
+				c.pauseSending(delay, base)
+			}
+		}
+		if c.isPausedLocked() {
+			c.broadcast()
+		}
+		return
+	}
+
+	c.retryOrFail(entries, status, retryAfter, hasRetryAfter)
+}
+
+func (c *Client) rateLimitOrFail(entries []*entry, retryAfter time.Duration, hasRetryAfter bool) {
+	if len(entries) == 0 {
+		return
+	}
+	cap := 0
+	if c.maxAttempts > 1 {
+		cap = max(maxRateLimitRetries, c.maxAttempts-1)
+	}
+	var retrying []*entry
+	for _, e := range entries {
+		e.attempts = max(0, e.attempts-1)
+		e.rateLimits++
+		if e.rateLimits <= cap {
+			retrying = append(retrying, e)
+			continue
+		}
+		c.finish(e, outcomeFailed, &Error{
+			Code:    CodeSendFailed,
+			Message: "LSquare answered 429 after " + strconv.Itoa(e.attempts+e.rateLimits) + " attempts.",
+			Status:  http.StatusTooManyRequests,
+		})
+	}
+	for i := len(retrying) - 1; i >= 0; i-- {
+		e := retrying[i]
+		e.stage = stageQueued
+		e.queued = c.queued.PushFront(e)
+	}
+	if !c.closed || c.live.Len() > 0 {
+		source := retrying
+		if len(source) == 0 {
+			source = entries
+		}
+		attempts := 1
+		for _, e := range source {
+			attempts = max(attempts, e.rateLimits)
+		}
+		delay, base := rateLimitDelay(attempts, retryAfter, hasRetryAfter, rand.Float64())
+		if delay > 0 {
+			c.pauseSending(delay, base)
+		}
+	}
+	if c.isPausedLocked() {
+		c.broadcast()
+	}
+}
+
+func (c *Client) pauseSending(delay, base time.Duration) {
+	now := time.Now()
+	if !c.pausedUntil.IsZero() && !now.Add(base).After(c.pausedUntil) {
+		return
+	}
+	c.clearPause()
+	c.pauseToken++
+	token := c.pauseToken
+	c.pausedUntil = now.Add(delay)
+	c.pauseTimer = time.AfterFunc(delay, func() { c.resumeAfterPause(token) })
+}
+
+func (c *Client) resumeAfterPause(token uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pauseToken != token {
+		return
+	}
+	c.clearPause()
+	if c.closed && c.live.Len() == 0 {
+		return
+	}
+	c.guardLocked(c.pumpRequests)
+}
+
+func (c *Client) clearPause() {
+	c.pauseToken++
+	c.pausedUntil = time.Time{}
+	if c.pauseTimer != nil {
+		c.pauseTimer.Stop()
+		c.pauseTimer = nil
+	}
+}
+
+func (c *Client) isPausedLocked() bool {
+	if !c.pausedUntil.IsZero() && !time.Now().Before(c.pausedUntil) {
+		c.clearPause()
+	}
+	return !c.pausedUntil.IsZero()
 }
 
 // retryOrFail retries each event on its own count, with one delay for the batch, so its events go
@@ -1958,9 +2324,10 @@ func (c *Client) finish(e *entry, result outcome, failure *Error) {
 // waiting.
 func (c *Client) waitFor(done <-chan struct{}, entries []*entry, deadline time.Time) {
 	for {
+		pausedPast := c.isPausedLocked() && !c.pausedUntil.Before(deadline)
 		pending := false
 		for _, e := range entries {
-			if e.outcome == outcomeNone && !(e.stage == stageRetry && e.retryAt.After(deadline)) {
+			if e.outcome == outcomeNone && !(e.stage == stageRetry && e.retryAt.After(deadline)) && !((e.stage == stageQueued || e.stage == stageRetry) && pausedPast) {
 				pending = true
 				break
 			}
@@ -1985,6 +2352,9 @@ func (c *Client) waitFor(done <-chan struct{}, entries []*entry, deadline time.T
 // finishCalls waits for calls whose events are still being built, until the deadline or done.
 // Called with the lock held; it is released while waiting.
 func (c *Client) finishCalls(done <-chan struct{}, calls []*finishingCall, deadline time.Time) {
+	for _, call := range calls {
+		call.urgent = true
+	}
 	c.mu.Unlock()
 	defer c.mu.Lock()
 	timer := time.NewTimer(max(time.Until(deadline), 0))
@@ -2157,6 +2527,7 @@ func (c *Client) Flush(ctx context.Context) (result FlushResult) {
 		calls := slices.DeleteFunc(c.finishingCalls(), func(call *finishingCall) bool { return own(call.callID) })
 		over := overBefore(calls)
 		if len(calls) > 0 && waits && !inHandler {
+			c.expedite(targets)
 			c.finishCalls(done, calls, deadline)
 		}
 		targets, unbuilt, dropped = addCalls(targets, calls, over)
@@ -2164,7 +2535,7 @@ func (c *Client) Flush(ctx context.Context) (result FlushResult) {
 	result.Pending += len(unbuilt)
 	result.Failed += dropped
 	c.pumpHooks()
-	c.pumpRequests()
+	c.expedite(targets)
 	c.waitFor(done, targets, deadline)
 	for _, e := range targets {
 		if count(&result, e) {
@@ -2209,6 +2580,9 @@ func (c *Client) Shutdown(ctx context.Context) (result FlushResult) {
 	defer func() {
 		_ = recover()
 		c.reports.wait(ctx, deadline)
+		if c.ownTransport != nil {
+			c.ownTransport.CloseIdleConnections()
+		}
 	}()
 	inCallback := bridge.InCallback(ctx, c) || c.reports.inHandler()
 	if bridge.InCallback(ctx, c) && ctx.Err() == nil {
@@ -2231,8 +2605,10 @@ func (c *Client) Shutdown(ctx context.Context) (result FlushResult) {
 	// No new call is taken from here: only the ones already replied to are waited for.
 	c.closing = true
 	if len(calls) > 0 && time.Until(deadline) > 0 && !inCallback {
+		c.expedite(before)
 		c.finishCalls(done, calls, deadline)
 	}
+	c.cancelBatchTimer()
 	c.closed = true
 	seen := make(map[*entry]bool, len(before))
 	targets := before
@@ -2256,6 +2632,10 @@ func (c *Client) Shutdown(ctx context.Context) (result FlushResult) {
 	for _, e := range c.liveEntries() {
 		c.finish(e, outcomeFailed, &Error{Code: CodeShutdown, Message: "Shutdown ended before the event was sent."})
 	}
+	c.trial = nil
+	c.outageFailures = 0
+	c.outageLevel = 0
+	c.clearPause()
 	for _, e := range targets {
 		if !count(&result, e) {
 			result.Failed++

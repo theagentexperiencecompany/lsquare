@@ -73,6 +73,53 @@ def test_a_script_exiting_right_after_its_first_capture_still_sends_it(ingestion
 REFUSED = "can't create new thread at interpreter shutdown"
 
 
+@pytest.mark.parametrize("count", [1, 36, 136])
+def test_exit_can_resolve_a_hostname_without_starting_threads(ingestion: Ingestion, count: int) -> None:
+    # A numeric endpoint skips the resolver. With a hostname the first lookup may be at exit,
+    # when Python can no longer start a resolver thread. Exercise that on every Python version.
+    done = run(
+        f"""
+        import threading
+        from lsquare import LSquare
+
+        start = threading.Thread.start
+
+        def refusing(thread):
+            if not threading.main_thread().is_alive():
+                raise RuntimeError("{REFUSED}")
+            start(thread)
+
+        threading.Thread.start = refusing
+        client = LSquare(api_key="lsq_test", endpoint="http://localhost:{ingestion.port}", flush_timeout_ms=2_000)
+        for n in range({count}):
+            client.capture({{"conversationId": "exit", "turnId": n}})
+        """
+    )
+    assert done.returncode == 0, done.stderr
+    assert sorted(int(event["turnId"]) for event in ingestion.events()) == list(range(count))
+
+
+def test_a_stalled_hostname_lookup_does_not_hold_up_exit() -> None:
+    done = run(
+        """
+        import os, socket, threading
+        from lsquare import LSquare
+
+        def stalled(*args, **kwargs):
+            os.write(1, b"resolving")
+            threading.Event().wait(15)
+            raise socket.gaierror()
+
+        socket.getaddrinfo = stalled
+        client = LSquare(api_key="lsq_test", endpoint="http://localhost:1", flush_timeout_ms=300)
+        client.capture({"conversationId": "exit", "turnId": 1})
+        """,
+        timeout=5,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "resolving"
+
+
 @pytest.mark.parametrize("mode", ["thread", "atexit", "retry", "busy", "shutdown"])
 def test_a_capture_once_the_main_thread_has_finished_is_sent(ingestion: Ingestion, mode: str) -> None:
     # From a non-daemon thread, and from an app's atexit handler (it runs before the client's);
@@ -95,7 +142,7 @@ def test_a_capture_once_the_main_thread_has_finished_is_sent(ingestion: Ingestio
             start_thread(target, name)
 
         _threads.start_thread = refusing
-        lsquare = LSquare(api_key="lsq_test", endpoint="{ingestion.url}", _random=lambda: 0.2)
+        lsquare = LSquare(api_key="lsq_test", endpoint="{ingestion.url}", batch_interval_ms=50, _random=lambda: 0.2)
 
         def late():
             lsquare.capture({{"conversationId": "late", "turnId": 2}})
@@ -680,7 +727,7 @@ def test_a_batch_no_thread_can_send_stays_queued_its_attempt_unspent_and_the_exi
 
 
 def test_the_exit_flush_sends_a_retry_due_before_its_deadline_itself(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Answered 503: its retry's timer, 50 ms on, has no scheduler thread to fire it. The exiting
+    # Answered 503: its outage timer, 600 ms on, has no scheduler thread to fire it. The exiting
     # thread, which took the scheduler's place, does.
     refuse_starts(monkeypatch)
     transport = answers(503)
@@ -724,7 +771,7 @@ def test_at_exit_a_batch_and_its_retry_do_not_wait_behind_a_request_in_flight(mo
             release.set()
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
-    lsquare = LSquare(api_key="lsq_test", endpoint="http://localhost:1", logger=Recorder(), flush_timeout_ms=5_000,
+    lsquare = LSquare(batch_interval_ms=0, api_key="lsq_test", endpoint="http://localhost:1", logger=Recorder(), flush_timeout_ms=5_000,
                       _random=lambda: 0.0, _transport=FakeTransport(respond))
     try:
         lsquare.capture({"conversationId": "first", "turnId": 1})
@@ -769,7 +816,7 @@ def test_the_exit_flush_sends_batch_after_batch_in_order_without_nesting_deeper(
 
 def test_a_clock_that_stands_still_does_not_hold_a_shutdown_no_thread_can_help(monkeypatch: pytest.MonkeyPatch) -> None:
     # The client's clock decides when timers come due, and stands still here: the exiting thread's
-    # wait is bounded on the monotonic clock as well. The retry, 125 ms on, never comes due.
+    # wait is bounded on the monotonic clock as well. The probe, 750 ms on, never comes due.
     refuse_starts(monkeypatch)
     transport = FakeTransport(lambda events: Reply(503, None, "{}"))
     lsquare = LSquare(api_key="lsq_test", endpoint="http://localhost:1", logger=Recorder(), _clock=lambda: 1_000.0,

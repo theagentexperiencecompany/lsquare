@@ -299,6 +299,12 @@ from the TypeScript server only, are in that package's README.
 
 ## What leaves your process
 
+The SDK records up to 32 KiB (32,768 bytes) of compact UTF-8 JSON per tool result before
+redaction. It keeps the error flag, then the first content blocks that fit. Structured data
+uses the remaining space in order. If the SDK leaves anything out to fit, it adds `result`
+to the event's `truncated` list. Redaction can change the final byte count. This limit applies
+only to the recorded copy. The tool's caller receives the full reply.
+
 - Python values become JSON as the TypeScript SDK's would: pydantic models by their fields (as
   `model_dump(by_alias=True)` names them, with no serializer run), dataclasses by their fields, UUIDs
   and pydantic URLs as strings, enums as their values, aware datetimes in UTC. Bytes, naive
@@ -400,6 +406,13 @@ from the TypeScript server only, are in that package's README.
 | `redact_keys` | | More key names whose values are replaced whole |
 | `on_error` | logs codes, once a minute | `(error, event=None)`. Receives a redacted copy, or `None` while earlier reports' copies hold `max_queue_bytes`; may be async |
 | `logger` | standard error | A `logging.Logger`, or any object with `info` and `warn` or `warning`. Never stdout |
+
+After the first network error or HTTP 5xx response, the client pauses new requests and
+tries one queued event at a time until the service responds successfully. The first pause
+lasts 0.5–1 second. The delay doubles with each failed check, with some randomness and a
+30-second cap. The client respects a longer `Retry-After` up to that cap. By default, each
+event gets up to five attempts, including the initial send. A shutdown deadline
+can end retries sooner. HTTP 429 responses have a separate retry limit.
 
 Errors given to `on_error` are an `LSquareError` with `code`, `message`, `event_id`, `paths`,
 `status`, `resets_at` and `suppressed`. `flush()` returns a `FlushResult` with `sent`, `skipped`,

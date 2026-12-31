@@ -832,7 +832,7 @@ def test_reads_no_value_past_the_budget_a_mappings_getter_included() -> None:
 
 
 class TestBuildingCost:
-    def test_an_event_far_over_256_kb_is_written_only_until_it_is_known_to_be_over(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_large_structured_result_stops_at_32_kib_before_redaction(self, monkeypatch: pytest.MonkeyPatch) -> None:
         writes = 0
         write = _jsjson._write
         mine = on_this_thread()
@@ -845,11 +845,14 @@ class TestBuildingCost:
 
         monkeypatch.setattr(_jsjson, "_write", counted)
         # A million numbers, all within the scan budget: about 2 MB of JSON.
-        result = {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"rows": [[list(range(100))] * 100] * 100}}
+        rows = [[list(range(100))] * 100] * 100
+        result = {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"rows": rows}}
         event = call(result={"value": result})
-        assert "result" not in event and event["truncated"] == ["result"]
-        # Each write is at least a byte: about 256 KB of them, not the 2 MB.
-        assert writes < 256 * 1024
+        assert event["truncated"] == ["result"]
+        assert event["result"]["content"] == result["content"]
+        assert event["result"]["structuredContent"]["rows"] == rows[:1]
+        assert _jsjson.size_within(event["result"], 32 * 1024) is not None
+        assert writes < 64 * 1024
 
     def test_a_full_budget_of_short_keys_is_matched_without_normalizing_them(self, monkeypatch: pytest.MonkeyPatch) -> None:
         counts = {"normalize_key": 0, "skip": 0}
