@@ -3,24 +3,39 @@
 What each release changes, newest first: `lsquare` on npm, `lsquare` on PyPI, and `@lsquare/node`,
 the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Rust's 0.2.0-beta.7.
 
-## Unreleased
+## `lsquare` 0.2.7 on npm, 0.2.0b14 on PyPI, 0.1.0-beta.4 for Go, 0.2.0-beta.10 on crates.io
 
-The Python SDK now prepares its DNS worker when it queues the first event. This fixes a
-case where a short script could exit normally and lose its first batch because Python
-would no longer start a thread to look up the server. On Python 3.12 the SDK also prepares
-the worker that reports events still pending at exit.
-
-The TypeScript, Python, Go and Rust clients now pause after the first network error or HTTP
-5xx response and try one queued event at a time before resuming normal batches. Each event
-gets up to five attempts by default, including the first send. This can delay delivery after
-a brief error. HTTP 429 retry limits and shutdown deadlines are unchanged.
-
-The TypeScript, Python, Go and Rust clients now group ready events for up to five seconds.
-A full batch goes out earlier. Flush or shut down the client before a short-lived process
-exits. An abrupt stop can lose events still in memory.
+**Before you upgrade** — All four SDKs now wait up to five seconds for a batch to fill.
+This reduces requests when events arrive a few at a time. Full batches go out earlier,
+and Cloudflare Workers skip the delay. Flush or shut down the client before a short-lived
+process exits so it can send events still in memory.
 
 To send without the new delay, set `batchIntervalMs: 0` in TypeScript, `batch_interval_ms=0`
 in Python, `BatchInterval: -1` in Go or `.batch_interval(Duration::ZERO)` in Rust.
+
+### Delivery and retries
+
+- After the first network error or HTTP 5xx response, the client pauses and tries one
+  queued event at a time until delivery succeeds. This can delay delivery after a brief
+  error. Each event gets up to five attempts by default, including the first send.
+- An HTTP 429 rate limit pauses the whole client so queued events can go out together.
+  The client uses `Retry-After` when available and adds a random delay, with a 30-second
+  cap on the pause. Rate limits have a separate budget of ten retries by default.
+  The shutdown deadline can end retries sooner.
+- Python reuses HTTP connections and prepares its DNS worker when it queues the first
+  event. This fixes a case where a short script could lose its first batch at normal
+  exit. Python 3.12 also starts the worker that reports pending events before shutdown.
+- Go's default HTTP client now keeps enough idle connections for the configured number
+  of concurrent requests. Custom HTTP clients keep their own settings.
+
+### Large tool results
+
+The SDK now keeps up to 32 KiB of compact UTF-8 JSON per recorded tool result before
+redaction. It keeps the error flag and the first content blocks that fit, then uses the
+remaining space for structured data. If it leaves anything out, the event lists `result`
+in `truncated`. The tool's caller still receives the full reply.
+
+The configured size limit for a single event can no longer exceed 256 KiB.
 
 ## `lsquare` 0.2.6 on npm, 0.2.0b13 on PyPI, 0.1.0-beta.3 for Go, 0.2.0-beta.9 on crates.io
 
