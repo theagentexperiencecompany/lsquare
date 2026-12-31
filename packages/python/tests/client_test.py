@@ -169,6 +169,25 @@ def test_repr_never_shows_the_key() -> None:
 # -- Sending ---------------------------------------------------------------------------------------
 
 
+def test_partial_batch_timer_and_early_flush() -> None:
+    transport = FakeTransport()
+    lsquare = client(transport)
+    assert lsquare._batch_interval == 5
+    lsquare.capture(turn(1))
+    time.sleep(0.025)
+    assert not transport.events
+    assert lsquare.flush(timeout_ms=1000).sent == 1
+
+    timed = client(transport, batch_interval_ms=150)
+    timed.capture(turn(2))
+    timed.capture(turn(3))
+    time.sleep(0.025)
+    assert len(transport.events) == 1
+    assert eventually(lambda: len(transport.events) == 3)
+    assert [len(batch) for batch in transport.requests] == [1, 2]
+    timed.shutdown()
+
+
 def test_events_waiting_together_go_in_one_request_and_count_as_sent() -> None:
     # Held, as TypeScript's test holds its requests: the client's threads would otherwise send each
     # event as soon as it's queued, as many at once as there are slots.
@@ -181,7 +200,7 @@ def test_events_waiting_together_go_in_one_request_and_count_as_sent() -> None:
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
     transport = FakeTransport(respond)
-    lsquare = client(transport, max_concurrent_requests=1)
+    lsquare = client(transport, max_concurrent_requests=1, batch_interval_ms=0)
     lsquare.capture(turn(0))
     assert started.wait(5)
     for n in (1, 2):
@@ -289,7 +308,7 @@ def test_a_retry_waiting_out_its_delay_holds_no_sending_slot() -> None:
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
     transport = FakeTransport(respond)
-    lsquare = client(transport, max_concurrent_requests=1)
+    lsquare = client(transport, max_concurrent_requests=1, batch_interval_ms=0)
     lsquare.capture(turn(0))
     assert eventually(first.is_set)
     lsquare.capture(turn(1))
@@ -358,7 +377,7 @@ def test_a_burst_of_slow_hooks_after_earlier_traffic_runs_at_once() -> None:
         with lsquare._hooks._lock:
             return lsquare._hooks._idle
 
-    lsquare = client(transport, recorder, before_send=before_send)
+    lsquare = client(transport, recorder, before_send=before_send, batch_interval_ms=0)
     lsquare.capture({"conversationId": "warm", "turnId": 0})
     assert eventually(lambda: len(transport.events) == 1 and idle() == 1)
     for n in range(8):
@@ -611,7 +630,7 @@ def test_an_event_still_being_sent_keeps_nothing_of_what_its_async_before_send_r
         returned.append(weakref.ref(out))
         return out
 
-    lsquare = LSquare(api_key=KEY, endpoint="http://localhost:1", _transport=held, before_send=before_send, logger=Recorder())
+    lsquare = LSquare(batch_interval_ms=0, api_key=KEY, endpoint="http://localhost:1", _transport=held, before_send=before_send, logger=Recorder())
     try:
         if where == "capturing_loop":
 
@@ -664,7 +683,7 @@ def test_a_sync_hooks_awaitable_that_settles_before_its_cancel_is_kept_leaves_no
         return cancel
 
     monkeypatch.setattr(lsquare_client, "schedule_on", returning_late)
-    lsquare = LSquare(api_key=KEY, endpoint="http://localhost:1", _transport=held, before_send=before_send, logger=Recorder())
+    lsquare = LSquare(batch_interval_ms=0, api_key=KEY, endpoint="http://localhost:1", _transport=held, before_send=before_send, logger=Recorder())
 
     def check() -> None:
         # The hook thread is done with it.
@@ -1299,7 +1318,7 @@ def test_what_an_async_handler_pending_on_a_loop_the_app_closed_holds_is_let_go_
         warn = staticmethod(handle)
 
     # A report: to on_error, with its event's copy, or without one to the logger.
-    lsquare = client(failing(), logger=Logger(), on_error=None) if handler == "logger" else client(failing(), on_error=handle)
+    lsquare = client(failing(), batch_interval_ms=0, logger=Logger(), on_error=None) if handler == "logger" else client(failing(), batch_interval_ms=0, on_error=handle)
     try:
         run_until(loop, lambda: lsquare.capture(turn(answer=LONG_ANSWER)), lambda: bool(payloads))
         assert lsquare._report_limit.held == 1
@@ -1706,7 +1725,7 @@ def test_ashutdown_aborts_a_request_in_flight() -> None:
             gave_up.extend(event["conversationId"] for event in events)
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
-    lsquare = client(FakeTransport(respond))
+    lsquare = client(FakeTransport(respond), batch_interval_ms=0)
 
     async def main() -> None:
         lsquare.capture(turn())
@@ -1792,7 +1811,7 @@ def test_flush_returns_once_what_it_found_still_pending_was_reported() -> None:
 def test_shutdown_returns_once_what_it_dropped_was_reported(how: str) -> None:
     codes: list[str] = []
     held = Held()
-    lsquare = LSquare(api_key=KEY, endpoint="http://localhost:1", _transport=held, on_error=slow_on_error(codes))
+    lsquare = LSquare(batch_interval_ms=0, api_key=KEY, endpoint="http://localhost:1", _transport=held, on_error=slow_on_error(codes))
     lsquare.capture(turn())
     assert held.entered.wait(5)
     if how == "sync":
@@ -1912,7 +1931,7 @@ def test_an_async_on_error_cancelled_before_it_was_entered_is_closed_not_left_ne
 
         return asyncio.Task(first(), loop=loop, **options)
 
-    lsquare = client(failing(), on_error=on_error)
+    lsquare = client(failing(), on_error=on_error, batch_interval_ms=0)
     loop, runs = on_own_loop(factory)
     try:
         capture_on(loop, lsquare, turn())
@@ -1949,7 +1968,7 @@ def test_an_async_on_error_whose_loop_never_starts_is_closed_not_left_never_awai
         start_thread(target, name)
 
     monkeypatch.setattr(_threads, "start_thread", start)
-    lsquare = client(failing(), on_error=on_error)
+    lsquare = client(failing(), on_error=on_error, batch_interval_ms=0)
     try:
         lsquare.capture(turn())
         assert eventually(lambda: len(made) == 1 and inspect.getcoroutinestate(made[0]) == inspect.CORO_CLOSED)
@@ -1967,7 +1986,7 @@ def test_an_async_on_error_whose_loop_stopped_before_it_started_holds_back_no_la
     async def on_error(error: Any, event: Any = None) -> None:
         started.append(str((event or {}).get("conversationId")))
 
-    lsquare = client(failing(), on_error=on_error)
+    lsquare = client(failing(), on_error=on_error, batch_interval_ms=0)
     loop = asyncio.new_event_loop()
     runs = threading.Thread(target=loop.run_forever)
     runs.start()
@@ -2336,7 +2355,7 @@ def test_shutdown_waits_5_s_or_the_flush_timeout_when_longer_unless_given_its_ow
 
 def test_flush_still_waits_2_s_by_default_shutdown_s_longer_wait_is_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
     held = Held()
-    lsquare = LSquare(api_key=KEY, endpoint="http://localhost:1", _transport=held, logger=Recorder())
+    lsquare = LSquare(batch_interval_ms=0, api_key=KEY, endpoint="http://localhost:1", _transport=held, logger=Recorder())
     given: list[float] = []
     block = lsquare._block
 
@@ -2363,7 +2382,7 @@ def test_the_exit_flush_waits_5_s_unless_the_app_set_a_flush_timeout(monkeypatch
     # event still in flight as the interpreter exits; the time the flush is given is recorded, then
     # the request answered.
     held = Held()
-    lsquare = LSquare(api_key=KEY, endpoint="http://localhost:1", _transport=held, logger=Recorder(), **options)
+    lsquare = LSquare(batch_interval_ms=0, api_key=KEY, endpoint="http://localhost:1", _transport=held, logger=Recorder(), **options)
     given: list[float] = []
     flush = lsquare._flush
 
@@ -2583,7 +2602,7 @@ def test_a_sending_thread_refused_for_a_while_sends_once_one_starts_with_no_capt
     monkeypatch.setattr(_threads, "start_thread", start)
     transport = FakeTransport()
     recorder = Recorder()
-    lsquare = client(transport, recorder)
+    lsquare = client(transport, recorder, batch_interval_ms=0)
     lsquare.capture(turn())
     assert eventually(lambda: len(refused) >= 2)
     with lsquare._lock:
@@ -2929,7 +2948,7 @@ def test_rate_limit_pauses_client_and_coalesces_with_jitter() -> None:
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
     transport = FakeTransport(respond)
-    lsquare = client(transport, _random=lambda: 0.5)
+    lsquare = client(transport, _random=lambda: 0.5, batch_interval_ms=0)
     lsquare.capture(turn(0))
     assert eventually(first.is_set)
 
@@ -2991,7 +3010,7 @@ def test_rate_limit_does_not_consume_max_attempts_and_caps_retries() -> None:
 
 def test_shutdown_cancels_rate_limit_pause() -> None:
     transport = FakeTransport(lambda events: Reply(429, "1", ""))
-    lsquare = client(transport)
+    lsquare = client(transport, batch_interval_ms=0)
     lsquare.capture(turn(0))
     assert eventually(lambda: len(transport.requests) == 1)
     result = lsquare.shutdown(timeout_ms=50)
@@ -3061,7 +3080,7 @@ def test_shutdown_waits_out_429_pause_and_late_429_honors_retry_after() -> None:
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
     transport = FakeTransport(one_429)
-    lsquare = client(transport)
+    lsquare = client(transport, batch_interval_ms=0)
     lsquare.capture(turn(0))
     assert eventually(lambda: seen[0] == 1)
     result = lsquare.shutdown(timeout_ms=4_000)
@@ -3078,7 +3097,7 @@ def test_shutdown_waits_out_429_pause_and_late_429_honors_retry_after() -> None:
         return Reply(429, "2", "")
 
     transport2 = FakeTransport(late_429)
-    lsquare2 = client(transport2)
+    lsquare2 = client(transport2, batch_interval_ms=0)
     lsquare2.capture(turn(1))
     assert eventually(lambda: late_seen[0] == 1)
     done: list[Any] = []
@@ -3100,7 +3119,7 @@ def test_outage_circuit_breaker_and_poison_rotation() -> None:
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
     transport = FakeTransport(flaky)
-    lsquare = client(transport, _max_attempts=1)
+    lsquare = client(transport, _max_attempts=1, batch_interval_ms=0)
     for i in range(3):
         lsquare.capture(turn(i))
         time.sleep(0.05)

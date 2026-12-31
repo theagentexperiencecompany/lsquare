@@ -53,6 +53,7 @@ pub(crate) const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Where events go unless the `endpoint` option or `LSQUARE_ENDPOINT` says otherwise.
 pub const DEFAULT_ENDPOINT: &str = "https://ingest.lsquare.io";
 
+const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// At least this long, or the flush timeout when that is longer: an exiting process has time for slow requests.
 pub(crate) const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -302,6 +303,7 @@ pub struct Options {
     api_key: Option<String>,
     endpoint: Option<String>,
     dry_run: Option<bool>,
+    batch_interval: Option<Duration>,
     flush_timeout: Option<Duration>,
     before_send: Option<BeforeSend>,
     before_send_timeout: Option<Duration>,
@@ -352,6 +354,13 @@ impl Options {
     /// Defaults to `LSQUARE_DRY_RUN=1`.
     pub fn dry_run(mut self, dry_run: bool) -> Options {
         self.dry_run = Some(dry_run);
+        self
+    }
+
+    /// How long a partial batch waits (5 seconds by default). Use `Duration::ZERO`
+    /// to send ready events without waiting.
+    pub fn batch_interval(mut self, interval: Duration) -> Options {
+        self.batch_interval = Some(interval);
         self
     }
 
@@ -490,6 +499,7 @@ const FAILED: u8 = 3;
 struct Tracker {
     event_id: String,
     outcome: AtomicU8,
+    urgent: AtomicBool,
     queued: AtomicBool,
     /// When its next attempt is due, while it waits to retry.
     retry_at: Mutex<Option<Instant>>,
@@ -512,6 +522,7 @@ impl Tracker {
         Arc::new(Tracker {
             event_id: event_id.to_owned(),
             outcome: AtomicU8::new(0),
+            urgent: AtomicBool::new(false),
             queued: AtomicBool::new(false),
             retry_at: Mutex::new(None),
         })
@@ -533,6 +544,8 @@ enum Stage {
 }
 
 struct Entry {
+    ready_at: Instant,
+    ack_size: usize,
     tracker: Arc<Tracker>,
     /// The event, kept only for `on_error`: without a handler, its JSON is all that is needed.
     event: Option<Arc<Event>>,
@@ -578,6 +591,7 @@ struct State {
     entries: BTreeMap<u64, Entry>,
     /// Events ready to send, in the order they became ready.
     queued: VecDeque<u64>,
+    batch_timer: Option<Arc<Notify>>,
     /// Until when sending is paused after a 429 or open outage breaker.
     paused_until: Option<Instant>,
     pause_token: u64,
@@ -620,6 +634,7 @@ pub(crate) struct Inner {
     before_send: Option<BeforeSend>,
     on_error: Option<OnError>,
     logger: Logger,
+    batch_interval: Duration,
     flush_timeout: Duration,
     before_send_timeout: Duration,
     max_concurrent_hooks: usize,
@@ -1095,6 +1110,7 @@ impl Client {
             before_send: options.before_send.clone(),
             on_error: options.on_error.clone(),
             logger,
+            batch_interval: options.batch_interval.unwrap_or(DEFAULT_BATCH_INTERVAL),
             flush_timeout,
             // When flush doesn't wait (zero), a hook still gets the default time.
             before_send_timeout: options
@@ -1254,6 +1270,9 @@ impl Client {
             let state = inner.lock();
             (state.building.clone(), state.listings.clone())
         };
+        for target in &targets {
+            target.urgent.store(true, Ordering::Release);
+        }
         inner.listed(&listings, deadline, &mut building).await;
         inner.listed(&listings, deadline, &mut targets).await;
         inner.wait_for(&building, deadline, true).await;
@@ -1547,6 +1566,10 @@ impl Connecting {
     /// The event the list gives.
     pub(crate) fn gives(&self, event: &Followed) {
         let _ = self.listing.event.set(event.0.clone());
+        if self.listing.tracker.urgent.load(Ordering::Acquire) {
+            event.0.urgent.store(true, Ordering::Release);
+            self.inner.pump();
+        }
     }
 
     /// The list itself, to wait for as for an event.
@@ -1642,9 +1665,19 @@ impl Inner {
         if listings.is_empty() {
             return;
         }
+        // A slow identity lookup must not consume the flush budget for ready events.
+        for target in targets.iter() {
+            target.urgent.store(true, Ordering::Release);
+        }
         let waited: Vec<Arc<Tracker>> = listings
             .iter()
-            .map(|listing| listing.tracker.clone())
+            .map(|listing| {
+                listing.tracker.urgent.store(true, Ordering::Release);
+                if let Some(event) = listing.event.get() {
+                    event.urgent.store(true, Ordering::Release);
+                }
+                listing.tracker.clone()
+            })
             .collect();
         self.wait_for(&waited, deadline, false).await;
         for event in listings.iter().filter_map(|listing| listing.event.get()) {
@@ -2357,6 +2390,8 @@ impl Inner {
         state.entries.insert(
             seq,
             Entry {
+                ready_at: Instant::now(),
+                ack_size: ack_bytes(&tracker.event_id),
                 tracker,
                 event: handled.then(|| Arc::new(event)),
                 json,
@@ -2392,6 +2427,7 @@ impl Inner {
             return;
         };
         let mut batches = Vec::new();
+        let mut arm_batch = None;
         let mut arm_pause = None;
         {
             let mut state = self.lock();
@@ -2437,7 +2473,17 @@ impl Inner {
                             };
                             (vec![seq], true)
                         }
-                        (false, _) => (Self::take_batch(&mut state), false),
+                        (false, _) => {
+                            if let Some(delay) = self.batch_delay(&state, now) {
+                                if state.batch_timer.is_none() {
+                                    let cancel = Arc::new(Notify::new());
+                                    state.batch_timer = Some(cancel.clone());
+                                    arm_batch = Some((delay, cancel));
+                                }
+                                break;
+                            }
+                            (Self::take_batch(&mut state), false)
+                        }
                     };
                     if batch.is_empty() {
                         break;
@@ -2465,6 +2511,18 @@ impl Inner {
                     }
                 }
             }
+            if state.closed || state.queued.is_empty() {
+                if let Some(cancel) = state.batch_timer.take() {
+                    cancel.notify_one();
+                }
+            }
+        }
+        if let Some((delay, cancel)) = arm_batch {
+            let timer = BatchTimer {
+                inner: self.clone(),
+                cancel,
+            };
+            runtime.spawn(timer.run(delay));
         }
         if let Some((token, delay)) = arm_pause {
             let pause = Pause {
@@ -2515,6 +2573,40 @@ impl Inner {
         check.filter(|check| state.queued.contains(check))
     }
 
+    // Always measure from the first ready event, even when the previous timer woke early.
+    fn batch_delay(&self, state: &State, now: Instant) -> Option<Duration> {
+        if state.closed
+            || self.batch_interval.is_zero()
+            || state.queued.len() >= MAX_BATCH_EVENTS.min(self.max_queue_events)
+        {
+            return None;
+        }
+        let first = state.entries.get(state.queued.front()?)?;
+        let left = self
+            .batch_interval
+            .checked_sub(now.saturating_duration_since(first.ready_at))?;
+        if left.is_zero() {
+            return None;
+        }
+        let mut body = BATCH_OVERHEAD;
+        let mut ack = ACK_OVERHEAD;
+        for seq in &state.queued {
+            let entry = state.entries.get(seq)?;
+            if entry.tracker.urgent.load(Ordering::Acquire)
+                || entry.attempts > 0
+                || entry.rate_limits > 0
+            {
+                return None;
+            }
+            body += entry.json.len() + 1;
+            ack += entry.ack_size;
+            if body >= MAX_BATCH_BYTES.min(self.max_queue_bytes) || ack >= MAX_ACK_BYTES {
+                return None;
+            }
+        }
+        Some(left)
+    }
+
     /// The first event ready, then the others in order, within the ingestion's limits: 100 events,
     /// 1 MB of body, and an acknowledgement that stays under 60 KiB even if every event came back
     /// as `quota_exceeded`.
@@ -2527,7 +2619,7 @@ impl Inner {
                 state.queued.pop_front();
                 continue;
             };
-            let event_ack = ack_bytes(&entry.tracker.event_id);
+            let event_ack = entry.ack_size;
             let fits = batch.len() < MAX_BATCH_EVENTS
                 && body + entry.json.len() < MAX_BATCH_BYTES
                 && ack + event_ack <= MAX_ACK_BYTES;
@@ -3066,6 +3158,10 @@ impl Inner {
         deadline: Instant,
         reports: bool,
     ) {
+        // Includes events still being built. Don't make a caller wait for the batch timer.
+        for target in targets {
+            target.urgent.store(true, Ordering::Release);
+        }
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -3248,6 +3344,37 @@ impl Drop for Request {
         self.inner
             .requeue(self.token, &self.seqs, Stage::Sending, true);
         self.inner.changed.notify_waiters();
+    }
+}
+
+/// At most one timer per client. If its runtime ends, a later pump can arm another.
+struct BatchTimer {
+    inner: Arc<Inner>,
+    cancel: Arc<Notify>,
+}
+
+impl BatchTimer {
+    async fn run(self, delay: Duration) {
+        let inner = self.inner.clone();
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = self.cancel.notified() => return,
+        }
+        drop(self);
+        inner.pump();
+    }
+}
+
+impl Drop for BatchTimer {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        if state
+            .batch_timer
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+        {
+            state.batch_timer = None;
+        }
     }
 }
 

@@ -126,7 +126,7 @@ async def test_on_a_stateful_server_only_mcp_2x_hands_the_sending_to_the_request
     """Why REFERENCE.md says to serve statelessly on Vercel: mcp 1.x (and fastmcp 3.x over it) runs
     a stateful session's handlers in the context of the request that opened the session, so
     `wait_until` finds that request's collector, long closed, and the sending isn't kept alive."""
-    lsquare, ingestion = client()
+    lsquare, ingestion = client(batch_interval_ms=50)
     server = orders(stateless=False)
     tool(server, lambda query: f"found {query}", name="search")
     instrument(server, lsquare, wait_until=wait_until)

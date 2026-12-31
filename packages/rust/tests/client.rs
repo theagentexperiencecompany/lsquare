@@ -83,6 +83,30 @@ async fn an_event_is_sent_only_if_lsquare_acknowledges_it() {
 }
 
 #[tokio::test]
+async fn a_partial_batch_sends_on_its_timer_and_flush_bypasses_it() {
+    let ingestion = Ingestion::accepting().await;
+    let client = lsquare::Client::new(
+        lsquare::Options::new()
+            .api_key("lsq_test_key".to_owned())
+            .endpoint(ingestion.url.clone())
+            .dry_run(false),
+    );
+    client.capture(lsquare::Turn::new().conversation_id("c").turn_id("1"));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(ingestion.requests().is_empty());
+    assert_eq!(client.flush_within(Duration::from_secs(1)).await.sent, 1);
+    let (timed, _) = common::client(&ingestion, |o| o.batch_interval(Duration::from_millis(150)));
+    for id in ["2", "3"] {
+        timed.capture(lsquare::Turn::new().conversation_id("c").turn_id(id));
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(ingestion.requests().len(), 1);
+    until(|| ingestion.requests().len() == 2).await;
+    assert_eq!(ingestion.requests()[1].events.len(), 2);
+    timed.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_batch_holds_at_most_100_events() {
     // One request at a time, and the first is held, so the queue fills behind it.
     let gate = Arc::new(Notify::new());

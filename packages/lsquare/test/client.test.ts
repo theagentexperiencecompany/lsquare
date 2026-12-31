@@ -502,6 +502,7 @@ describe('sending', () => {
     try {
       const { client, calls } = setup((call, signal, n) =>
         n === 1 ? new Response('', { status: 429, headers: { 'retry-after': '10' } }) : ack(call, signal, n),
+        { batchIntervalMs: 0 },
       )
       client.capture(input({ turnId: 't1', question: 'first' }))
       await vi.advanceTimersByTimeAsync(10)
@@ -532,6 +533,7 @@ describe('sending', () => {
       // Capped at 30 s even when Retry-After is 120 s.
       const capped = setup((call, signal, n) =>
         n === 1 ? new Response('', { status: 429, headers: { 'retry-after': '120' } }) : ack(call, signal, n),
+        { batchIntervalMs: 0 },
       )
       capped.client.capture(input({ turnId: 'c1' }))
       await vi.advanceTimersByTimeAsync(10)
@@ -545,6 +547,7 @@ describe('sending', () => {
       // Without Retry-After: ceiling=250 ms on first 429 -> 250 * (0.5 + 0.5 * 0.5) = 187.5 ms.
       const backoff = setup((call, signal, n) =>
         n === 1 ? new Response('', { status: 429 }) : ack(call, signal, n),
+        { batchIntervalMs: 0 },
       )
       backoff.client.capture(input({ turnId: 'b1' }))
       await vi.advanceTimersByTimeAsync(10)
@@ -715,7 +718,7 @@ describe('sending', () => {
             resolve(ack(call, signal, n) as Response)
           })
         }),
-      { maxConcurrentRequests: 2 },
+      { batchIntervalMs: 0, maxConcurrentRequests: 2 },
     )
     // A quiet server sends each event at once.
     client.capture(input({ turnId: 0 }))
@@ -1818,6 +1821,7 @@ describe('shutdown during 429 pause and outage circuit breaker', () => {
     const sizes: number[] = []
     const seen = new Set<string>()
     const client = new LSquare({
+      batchIntervalMs: 0,
       apiKey: 'lsq_test',
       endpoint: 'https://ingest.test/',
       fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -1899,6 +1903,7 @@ describe('shutdown during 429 pause and outage circuit breaker', () => {
     const seen = new Set<string>()
     const errors: LSquareError[] = []
     const client = new LSquare({
+      batchIntervalMs: 0,
       apiKey: 'lsq_test',
       endpoint: 'https://ingest.test/',
       maxAttempts: 1,

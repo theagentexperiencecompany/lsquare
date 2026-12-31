@@ -215,6 +215,39 @@ func TestSendsAnEvent(t *testing.T) {
 	}
 }
 
+func TestPartialBatchTimerAndFlush(t *testing.T) {
+	in := newIngestion(t)
+	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff})
+	if c.batchInterval != 5*time.Second {
+		t.Fatalf("default interval = %s", c.batchInterval)
+	}
+	record(c, "first", "ok")
+	time.Sleep(25 * time.Millisecond)
+	if len(in.received()) != 0 {
+		t.Fatal("partial batch sent early")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if got := c.Flush(ctx); got.Sent != 1 {
+		t.Fatalf("flush waited for timer: %+v", got)
+	}
+	timed := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, BatchInterval: 150 * time.Millisecond})
+	record(timed, "second", "ok")
+	record(timed, "third", "ok")
+	time.Sleep(25 * time.Millisecond)
+	if len(in.received()) != 1 {
+		t.Fatal("partial batch sent early")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(in.received()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if requests := in.received(); len(requests) != 2 || len(requests[1].events) != 2 {
+		t.Fatal("timer did not send both events together")
+	}
+	flush(t, timed)
+}
+
 func TestBatchesWithinTheLimits(t *testing.T) {
 	in := newIngestion(t)
 	release := make(chan struct{})
@@ -507,7 +540,7 @@ func TestTheQueueDropsItsOldestWhenFull(t *testing.T) {
 		return 200, nil, accept(events)
 	}
 	var reported problems
-	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: reported.onError, MaxQueueEvents: 3, MaxConcurrentRequests: 1})
+	c := New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: reported.onError, MaxQueueEvents: 3, MaxConcurrentRequests: 1})
 	first := record(c, "1", "ok")
 	for len(in.received()) == 0 {
 		time.Sleep(time.Millisecond)
@@ -961,7 +994,7 @@ func TestOnErrorFlushingIsntToldAgain(t *testing.T) {
 	}
 	var c *Client
 	var calls atomic.Int64
-	c = New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, FlushTimeout: 50 * time.Millisecond, OnError: func(err *Error, event *Event) {
+	c = New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, FlushTimeout: 50 * time.Millisecond, OnError: func(err *Error, event *Event) {
 		calls.Add(1)
 		c.Flush(context.Background())
 	}})
@@ -987,7 +1020,7 @@ func TestFlushKeepsToItsDeadlineWithASlowOnError(t *testing.T) {
 	in.answer = func(n int, events []map[string]any) (int, http.Header, string) { return 400, nil, "no" }
 	release := make(chan struct{})
 	defer close(release)
-	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) { <-release }})
+	c := New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) { <-release }})
 	record(c, "q", "ok")
 	for len(in.received()) == 0 {
 		time.Sleep(time.Millisecond)
@@ -1337,7 +1370,7 @@ func TestACallBeingBuiltTakesRoomInTheQueue(t *testing.T) {
 	}
 	defer close(hold)
 	var reported problems
-	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: reported.onError, MaxQueueBytes: 4000, MaxConcurrentRequests: 1})
+	c := New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: reported.onError, MaxQueueBytes: 4000, MaxConcurrentRequests: 1})
 	b := bridge.Of(c)
 	if _, _, ok := b.Track("too large", 4001); ok {
 		t.Error("a call larger than the queue was taken")
@@ -1429,7 +1462,7 @@ func TestACallThatWillBeRefusedDropsNothing(t *testing.T) {
 	}
 	defer close(hold)
 	var reported problems
-	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: reported.onError, MaxQueueEvents: 1})
+	c := New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: reported.onError, MaxQueueEvents: 1})
 	b := bridge.Of(c)
 	record(c, "in flight", "ok")
 	for len(in.received()) == 0 {
@@ -1532,7 +1565,7 @@ func TestBeforeSendFlushingDoesntWaitForOnError(t *testing.T) {
 	held := make(chan struct{})
 	var inside atomic.Int64
 	var c *Client
-	c = New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, BeforeSendTimeout: 400 * time.Millisecond,
+	c = New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, BeforeSendTimeout: 400 * time.Millisecond,
 		OnError: func(*Error, *Event) { <-held },
 		BeforeSend: func(ctx context.Context, event *Event) (*Event, error) {
 			started := time.Now()
@@ -1757,7 +1790,7 @@ func TestShutdownFromAHookWithACancelledContextDoesntWait(t *testing.T) {
 	defer close(release)
 	var c *Client
 	took := make(chan time.Duration, 1)
-	c = New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) {}, BeforeSendTimeout: 3 * time.Second,
+	c = New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) {}, BeforeSendTimeout: 3 * time.Second,
 		BeforeSend: func(ctx context.Context, event *Event) (*Event, error) {
 			if string(event.Input) == `{"query":"shut down"}` {
 				cancelled, cancel := context.WithCancel(ctx)
@@ -1819,7 +1852,7 @@ func TestRateLimitPausesClientAndCoalesces(t *testing.T) {
 		}
 		return 200, nil, accept(events)
 	}
-	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) {}})
+	c := New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) {}})
 	defer c.Shutdown(context.Background())
 
 	record(c, "first", "ok")
@@ -2029,7 +2062,7 @@ func TestOutageCircuitBreaker(t *testing.T) {
 			}
 			return 200, nil, accept(events)
 		}
-		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 1})
+		c := New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 1})
 		for i := 0; i < 3; i++ {
 			record(c, "f"+fmt.Sprintf("%d", i), "ok")
 			time.Sleep(50 * time.Millisecond)
@@ -2143,7 +2176,7 @@ func TestDefaultTransportPoolAndOwnership(t *testing.T) {
 		srv.Start()
 		t.Cleanup(srv.Close)
 
-		c := New(Options{APIKey: "k", Endpoint: srv.URL, DryRun: DryRunOff, MaxConcurrentRequests: perWave})
+		c := New(Options{BatchInterval: -1, APIKey: "k", Endpoint: srv.URL, DryRun: DryRunOff, MaxConcurrentRequests: perWave})
 		if c.ownTransport == nil {
 			t.Fatal("expected SDK to clone http.DefaultTransport")
 		}

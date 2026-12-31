@@ -504,7 +504,7 @@ async def test_what_wait_until_is_given_lets_go_of_what_before_send_returned_for
             returned[question] = weakref.ref(out)
         return out
 
-    lsquare, held = held_client(before_send=before_send)
+    lsquare, held = held_client(batch_interval_ms=0, before_send=before_send)
     handed: list[Any] = []
     app = high()
 
@@ -554,7 +554,7 @@ async def test_a_turn_captured_inside_the_call_and_still_being_sent_keeps_the_ca
         return event
 
     recorder = Recorder()
-    lsquare, held = held_client(before_send=before_send, on_error=recorder.on_error)
+    lsquare, held = held_client(batch_interval_ms=50, before_send=before_send, on_error=recorder.on_error)
     results: list[weakref.ref[Big]] = []
     scopes: list[Any] = []
     go = threading.Event()
@@ -630,7 +630,7 @@ async def test_an_identify_still_running_once_the_calls_event_is_built_holds_nei
     # there of the result for the reply's ID line (fastmcp's and the MCP SDK 2.x middleware's).
     from lsquare.mcp._call import Running
 
-    lsquare, held = held_client(flush_timeout_ms=100)
+    lsquare, held = held_client(flush_timeout_ms=100, batch_interval_ms=50)
     go = threading.Event()
     running = threading.Event()
     # Set as identify returns: what's checked while it runs on must be checked before then.
@@ -668,7 +668,7 @@ async def test_an_identify_still_running_once_the_calls_event_is_built_holds_nei
 
 @pytest.mark.parametrize("how", ["wait_until", "flush_before_reply"])
 async def test_waits_for_the_turns_captured_inside_the_call_with_its_event(how: str) -> None:
-    lsquare, held = held_client(flush_timeout_ms=10_000)
+    lsquare, held = held_client(batch_interval_ms=0, flush_timeout_ms=10_000)
     handed: list[Any] = []
     app = high()
 
@@ -713,7 +713,7 @@ async def test_waits_for_each_turn_captured_inside_the_call_on_its_own_two_that_
             return None
         return event
 
-    lsquare, held = held_client(before_send=before_send)
+    lsquare, held = held_client(batch_interval_ms=0, before_send=before_send)
     handed: list[Any] = []
     app = high()
 

@@ -27,6 +27,7 @@ import (
 
 // The client's defaults, which are the TypeScript SDK's.
 const (
+	defaultBatchInterval         = 5 * time.Second
 	defaultFlushTimeout          = 2 * time.Second
 	defaultShutdownTimeout       = 5 * time.Second
 	defaultMaxConcurrentHooks    = 16
@@ -108,6 +109,9 @@ const (
 
 // entry is one event, from when it is recorded until it is sent or dropped.
 type entry struct {
+	readyAt time.Time
+	urgent  bool
+	ackSize int
 	seq     uint64
 	eventID string
 	// The event's JSON: as BeforeSend gets it while it waits for the hook, final afterwards. Nil
@@ -185,6 +189,7 @@ type holdback struct {
 // finishingCall is a call that has replied, whose event the wrapper is still building, or a tool
 // list whose events may still come.
 type finishingCall struct {
+	urgent bool // A flush is waiting for this call, including events it has yet to build.
 	// Its event's ID, which a flush reports it by while it is unbuilt. A tool list's is only its own.
 	callID string
 	// A tool list's: it may give no event, so one that hasn't isn't counted or reported.
@@ -216,6 +221,8 @@ type Client struct {
 	beforeSendTimeout time.Duration
 	requestTimeout    time.Duration
 	maxHooks          int
+	batchInterval     time.Duration
+	batchTimer        *time.Timer
 	maxRequests       int
 	maxQueueEvents    int
 	maxQueueBytes     int
@@ -309,6 +316,10 @@ func New(options Options) *Client {
 	// When Flush doesn't wait, a hook still gets the default time.
 	c.beforeSendTimeout = positiveDuration(options.BeforeSendTimeout, positiveDuration(c.flushTimeout, defaultFlushTimeout))
 	c.maxHooks = positive(options.MaxConcurrentHooks, defaultMaxConcurrentHooks)
+	c.batchInterval = options.BatchInterval
+	if c.batchInterval == 0 {
+		c.batchInterval = defaultBatchInterval
+	}
 	c.maxRequests = positive(options.MaxConcurrentRequests, defaultMaxConcurrentRequests)
 	c.maxQueueEvents = positive(options.MaxQueueEvents, defaultMaxQueueEvents)
 	// Never so large that sizes added up could overflow.
@@ -695,7 +706,7 @@ func (b bridged) Settle(ctx context.Context, tracked bridge.Tracked, turns []any
 		return
 	}
 	c.pumpHooks()
-	c.pumpRequests()
+	c.expedite(targets)
 	c.waitFor(done, targets, deadline)
 }
 
@@ -1008,6 +1019,7 @@ func (c *Client) enqueueEvent(kind string, read func() *jsonv.Object, capturedAt
 	taken = e
 	if call != nil {
 		call.entries = append(call.entries, e)
+		e.urgent = call.urgent
 	}
 	if probe != nil {
 		queued = true
@@ -1275,6 +1287,8 @@ func (c *Client) ready(e *entry) {
 // go together.
 func (c *Client) dispatch(e *entry) {
 	e.stage = stageQueued
+	e.readyAt = time.Now()
+	e.ackSize = ackBytes(e.eventID)
 	e.queued = c.queued.PushBack(e)
 	if c.isPausedLocked() {
 		c.broadcast()
@@ -1320,8 +1334,64 @@ func (c *Client) pumpRequests() {
 		return
 	}
 	for c.activeRequests < c.maxRequests && c.queued.Len() > 0 {
+		if c.waitForBatch() {
+			return
+		}
+		c.cancelBatchTimer()
 		c.sendBatch(c.takeBatch(), false, false)
 	}
+}
+
+// Send ready targets even while a flush waits for other calls to finish identifying.
+func (c *Client) expedite(targets []*entry) {
+	for _, e := range targets {
+		e.urgent = true
+	}
+	c.pumpRequests()
+}
+
+func (c *Client) cancelBatchTimer() {
+	if c.batchTimer != nil {
+		c.batchTimer.Stop()
+		c.batchTimer = nil
+	}
+}
+
+// waitForBatch keeps a single deadline from the oldest ready event.
+// Called with the lock held and a nonempty queue.
+func (c *Client) waitForBatch() bool {
+	if c.closed || c.batchInterval <= 0 || c.queued.Len() >= min(core.MaxBatchEvents, c.maxQueueEvents) {
+		return false
+	}
+	left := time.Until(c.queued.Front().Value.(*entry).readyAt.Add(c.batchInterval))
+	if left <= 0 {
+		return false
+	}
+	body, ack := batchOverhead, ackOverhead
+	for item := c.queued.Front(); item != nil; item = item.Next() {
+		e := item.Value.(*entry)
+		if e.urgent || e.attempts > 0 || e.rateLimits > 0 {
+			return false
+		}
+		body += e.bytes + 1
+		ack += e.ackSize
+		if body >= min(core.MaxBatchBytes, c.maxQueueBytes) || ack >= core.MaxAckBytes {
+			return false
+		}
+	}
+	if c.batchTimer == nil {
+		var timer *time.Timer
+		timer = time.AfterFunc(left, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.batchTimer == timer {
+				c.batchTimer = nil
+				c.guardLocked(c.pumpRequests)
+			}
+		})
+		c.batchTimer = timer
+	}
+	return true
 }
 
 // admit says whether an event recorded while a daily limit holds goes ahead, becomes the check, or
@@ -1469,7 +1539,7 @@ func (c *Client) takeBatch() []*entry {
 	body, ack := batchOverhead, ackOverhead
 	for element := c.queued.Front(); element != nil; element = c.queued.Front() {
 		e := element.Value.(*entry)
-		eventAck := ackBytes(e.eventID)
+		eventAck := e.ackSize
 		if len(taken) > 0 && (len(taken) >= core.MaxBatchEvents || body+e.bytes+1 > core.MaxBatchBytes || ack+eventAck > core.MaxAckBytes) {
 			break
 		}
@@ -2281,6 +2351,9 @@ func (c *Client) waitFor(done <-chan struct{}, entries []*entry, deadline time.T
 // finishCalls waits for calls whose events are still being built, until the deadline or done.
 // Called with the lock held; it is released while waiting.
 func (c *Client) finishCalls(done <-chan struct{}, calls []*finishingCall, deadline time.Time) {
+	for _, call := range calls {
+		call.urgent = true
+	}
 	c.mu.Unlock()
 	defer c.mu.Lock()
 	timer := time.NewTimer(max(time.Until(deadline), 0))
@@ -2453,6 +2526,7 @@ func (c *Client) Flush(ctx context.Context) (result FlushResult) {
 		calls := slices.DeleteFunc(c.finishingCalls(), func(call *finishingCall) bool { return own(call.callID) })
 		over := overBefore(calls)
 		if len(calls) > 0 && waits && !inHandler {
+			c.expedite(targets)
 			c.finishCalls(done, calls, deadline)
 		}
 		targets, unbuilt, dropped = addCalls(targets, calls, over)
@@ -2460,7 +2534,7 @@ func (c *Client) Flush(ctx context.Context) (result FlushResult) {
 	result.Pending += len(unbuilt)
 	result.Failed += dropped
 	c.pumpHooks()
-	c.pumpRequests()
+	c.expedite(targets)
 	c.waitFor(done, targets, deadline)
 	for _, e := range targets {
 		if count(&result, e) {
@@ -2530,8 +2604,10 @@ func (c *Client) Shutdown(ctx context.Context) (result FlushResult) {
 	// No new call is taken from here: only the ones already replied to are waited for.
 	c.closing = true
 	if len(calls) > 0 && time.Until(deadline) > 0 && !inCallback {
+		c.expedite(before)
 		c.finishCalls(done, calls, deadline)
 	}
+	c.cancelBatchTimer()
 	c.closed = true
 	seen := make(map[*entry]bool, len(before))
 	targets := before

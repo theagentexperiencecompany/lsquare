@@ -273,6 +273,8 @@ export interface LSquareOptions {
   /** Hook deadline, counted from `capture()`. Defaults to `flushTimeoutMs`, or 2000 when that is `0`. */
   beforeSendTimeoutMs?: number | undefined
   maxConcurrentHooks?: number | undefined
+  /** How long a partial batch waits in milliseconds (5000 by default). Set to 0 to send immediately. */
+  batchIntervalMs?: number | undefined
   /** Requests to LSquare in flight at once (4 by default). Other events wait, and go in batches. */
   maxConcurrentRequests?: number | undefined
   /** `false` turns built-in redaction off; `{ ip: false }` turns off one pattern. */

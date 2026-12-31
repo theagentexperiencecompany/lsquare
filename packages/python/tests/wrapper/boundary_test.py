@@ -595,7 +595,7 @@ async def test_an_identify_still_running_once_the_calls_event_is_built_keeps_not
     # Past its deadline the event goes without it. identify runs on, ignoring its abort, its
     # future keeping its callbacks: those hold the call's record, holding nothing of its result
     # from then on, nor the build, with the result it was given.
-    lsquare, held = _held(flush_timeout_ms=100)
+    lsquare, held = _held(batch_interval_ms=0, flush_timeout_ms=100)
     go = threading.Event()
     # Set as identify returns: what's checked while it runs on must be checked before then.
     finished = threading.Event()
@@ -661,7 +661,7 @@ async def test_an_identify_still_running_once_the_calls_event_is_sent_holds_only
     # Past its deadline the event goes without it, and is sent. identify runs on, ignoring its
     # abort: what reacts to its settling, its deadline and its input's making hold neither the
     # call's record nor what the call came with. What it was given is its own, kept or deleted.
-    lsquare, held = _held(flush_timeout_ms=100)
+    lsquare, held = _held(batch_interval_ms=0, flush_timeout_ms=100)
     go = threading.Event()
     inputs: list[Any] = []
     running = threading.Event()

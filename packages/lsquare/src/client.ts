@@ -154,6 +154,7 @@ const DEFAULTS = {
   /** At least this long, or the flush timeout when that is longer: an exiting process has time for slow requests. */
   shutdownTimeoutMs: 5_000,
   maxConcurrentHooks: 16,
+  batchIntervalMs: 5_000,
   maxConcurrentRequests: 4,
   maxQueueEvents: 10_000,
   maxQueueBytes: 10 * 1024 * 1024,
@@ -170,6 +171,7 @@ const OPTION_KEYS: Record<keyof LSquareOptions, true> = {
   beforeSend: true,
   beforeSendTimeoutMs: true,
   maxConcurrentHooks: true,
+  batchIntervalMs: true,
   maxConcurrentRequests: true,
   redact: true,
   redactKeys: true,
@@ -534,6 +536,9 @@ interface Entry {
   /** Until `beforeSend` returns: what finishing the event needs. Released like `event`. */
   draft: Draft | undefined
   bytes: number
+  readyAt: number
+  urgent: boolean
+  ackSize: number
   stage: Stage
   /** Built-in redaction has run on `event`. */
   redacted: boolean
@@ -588,6 +593,7 @@ interface Scope {
 
 /** A call that has replied, whose event the wrapper is still building, or a tool list whose events may still come. */
 interface FinishingCall {
+  urgent: boolean
   /** Its event's ID, which a flush reports it by while it is unbuilt. A tool list's is only its own. */
   callId: string
   /** A tool list's: it may give no event, so one that hasn't isn't counted or reported. */
@@ -642,6 +648,8 @@ export class LSquare {
   #flushTimeoutMs = DEFAULTS.flushTimeoutMs
   #beforeSendTimeoutMs = DEFAULTS.flushTimeoutMs
   #maxConcurrentHooks = DEFAULTS.maxConcurrentHooks
+  #batchIntervalMs = DEFAULTS.batchIntervalMs
+  #batchTimer: ReturnType<typeof setTimeout> | undefined
   #maxConcurrentRequests = DEFAULTS.maxConcurrentRequests
   #maxQueueEvents = DEFAULTS.maxQueueEvents
   #maxQueueBytes = DEFAULTS.maxQueueBytes
@@ -714,6 +722,7 @@ export class LSquare {
       // When flush() doesn't wait (0), a hook still gets the default time.
       this.#beforeSendTimeoutMs = duration(opts.beforeSendTimeoutMs, this.#flushTimeoutMs || DEFAULTS.flushTimeoutMs)
       this.#maxConcurrentHooks = positiveInt(opts.maxConcurrentHooks, DEFAULTS.maxConcurrentHooks)
+      this.#batchIntervalMs = waitTime(opts.batchIntervalMs, DEFAULTS.batchIntervalMs)
       this.#maxConcurrentRequests = positiveInt(opts.maxConcurrentRequests, DEFAULTS.maxConcurrentRequests)
       this.#maxQueueEvents = positiveInt(opts.maxQueueEvents, DEFAULTS.maxQueueEvents)
       this.#maxQueueBytes = positiveInt(opts.maxQueueBytes, DEFAULTS.maxQueueBytes)
@@ -876,6 +885,7 @@ export class LSquare {
               }),
             )
           }
+          this.expedite(pending)
           // One watch for them all, however many turns the call captured.
           if (context) {
             const left = () => [...pending].some((entry) => !entry.outcome)
@@ -884,7 +894,7 @@ export class LSquare {
         })
       },
       track: (callId, finishing, listing = false) => {
-        const call: FinishingCall = { callId, listing, depth: currentDepth(), context: new AsyncResource('LSquareCall'), done: finishing, finished: false, entries: [] }
+        const call: FinishingCall = { callId, listing, urgent: false, depth: currentDepth(), context: new AsyncResource('LSquareCall'), done: finishing, finished: false, entries: [] }
         this.#finishingCalls.set(callId, call)
         void finishing
           .finally(() => {
@@ -920,7 +930,11 @@ export class LSquare {
       announce: ({ kind, record }, listing) => {
         try {
           const entry = this.enqueue(kind, record)
-          if (entry) this.#finishingCalls.get(listing)?.entries.push(entry)
+          const call = this.#finishingCalls.get(listing)
+          if (entry && call) {
+            entry.urgent = call.urgent
+            call.entries.push(entry)
+          }
           return entry
         } catch {
           this.report({ code: 'internal_error', message: 'Recording a tool list failed unexpectedly; its event was dropped.' })
@@ -959,12 +973,15 @@ export class LSquare {
       // as pending, one whose event was refused as failed. Not waited for from a callback
       // (identify itself, say): it could be waiting on its own call.
       const calls = [...this.#finishingCalls.values()]
-      if (calls.length > 0 && timeoutMs > 0 && currentDepth() === 0) timeoutMs -= await this.finishCalls(calls, timeoutMs)
+      if (calls.length > 0 && timeoutMs > 0 && currentDepth() === 0) {
+        this.expedite(targets)
+        timeoutMs -= await this.finishCalls(calls, timeoutMs)
+      }
       const { unbuilt, dropped } = this.addCalls(targets, calls)
       result.pending += unbuilt.length
       result.failed += dropped
       this.pump()
-      this.pumpRequests()
+      this.expedite(targets)
       if (targets.length > 0 && timeoutMs > 0) await this.waitFor(targets, timeoutMs)
       for (const entry of targets) {
         if (entry.outcome) {
@@ -1020,7 +1037,11 @@ export class LSquare {
       // Calls whose events are still being built get the chance to be captured first; one still
       // unbuilt is dropped, so it counts as failed, as does one whose event was refused.
       const calls = [...this.#finishingCalls.values()]
-      if (calls.length > 0 && timeoutMs > 0 && currentDepth() === 0) timeoutMs -= await this.finishCalls(calls, timeoutMs)
+      if (calls.length > 0 && timeoutMs > 0 && currentDepth() === 0) {
+        this.expedite(before)
+        timeoutMs -= await this.finishCalls(calls, timeoutMs)
+      }
+      this.cancelBatchTimer()
       this.#closed = true
       const targets = [...new Set([...before, ...this.#live.values()])]
       const { unbuilt, dropped } = this.addCalls(targets, calls)
@@ -1051,6 +1072,7 @@ export class LSquare {
 
   /** Waits up to `timeoutMs` for these calls' events to be built. Returns the time spent. */
   private async finishCalls(calls: FinishingCall[], timeoutMs: number): Promise<number> {
+    for (const call of calls) call.urgent = true
     const started = this.#clock.now()
     let timer: ReturnType<typeof setTimeout> | undefined
     let timedOut = false
@@ -1207,6 +1229,9 @@ export class LSquare {
       json: !hook && hasOwn(draft, 'json') ? draft.json : undefined,
       draft: hook ? draft : undefined,
       bytes,
+      readyAt: 0,
+      urgent: false,
+      ackSize: 0,
       stage: hook ? 'waiting' : 'ready',
       redacted: !hook,
       attempts: 0,
@@ -1237,7 +1262,10 @@ export class LSquare {
     if (hook) this.#waiting.add(entry)
     if (kind === 'tool_call') {
       const call = this.#finishingCalls.get(entry.eventId)
-      if (call) call.entries.push(entry)
+      if (call) {
+        entry.urgent = call.urgent
+        call.entries.push(entry)
+      }
     }
     if (check && this.#holdback) {
       this.#holdback.check = entry
@@ -1473,6 +1501,8 @@ export class LSquare {
   /** The event waits its turn in the order events became ready; requests go out in a later microtask, so events ready together go together. */
   private dispatch(entry: Entry): void {
     entry.stage = 'queued'
+    entry.readyAt = this.#clock.now()
+    entry.ackSize = ackBytes(entry.eventId)
     this.#queued.add(entry)
     if (this.isPaused()) this.release(entry)
     if (this.#pumpScheduled) return
@@ -1505,12 +1535,45 @@ export class LSquare {
     }
   }
 
+  private expedite(entries: Iterable<Entry>): void {
+    for (const entry of entries) entry.urgent = true
+    this.pumpRequests()
+  }
+
+  private cancelBatchTimer(): void {
+    clearTimeout(this.#batchTimer)
+    this.#batchTimer = undefined
+  }
+
+  /** The oldest ready event sets the deadline. A later arrival can fill the batch, never postpone it. */
+  private waitForBatch(): boolean {
+    if (this.#isolated || this.#closed || !this.#batchIntervalMs || this.#queued.size >= Math.min(MAX_BATCH_EVENTS, this.#maxQueueEvents)) return false
+    const first = this.#queued.values().next().value!
+    const left = first.readyAt + this.#batchIntervalMs - this.#clock.now()
+    if (left <= 0) return false
+    let body = BATCH_OVERHEAD
+    let ack = ACK_OVERHEAD
+    for (const entry of this.#queued) {
+      if (entry.urgent || entry.attempts || entry.rateLimits) return false
+      body += entry.bytes + 1
+      ack += entry.ackSize
+      if (body >= Math.min(MAX_BATCH_BYTES, this.#maxQueueBytes) || ack >= MAX_ACK_BYTES) return false
+    }
+    this.#batchTimer ??= unref(setTimeout(() => {
+      this.#batchTimer = undefined
+      this.pumpRequests()
+    }, Math.ceil(left)))
+    return true
+  }
+
   /**
    * Starts a request for a queued event whose context can be entered from here (the first, except
    * on Workers: see candidates()), carrying the other events queued (or just the first when `trial`
    * is true). False when none can.
    */
   private startBatch(scope?: Scope, trial = false): boolean {
+    if (!trial && this.waitForBatch()) return false
+    this.cancelBatchTimer()
     let tries = 0
     const order: Iterable<Entry> = this.#isolated ? this.candidates([...this.#queued], scope) : this.#queued
     for (const first of order) {
@@ -1619,10 +1682,10 @@ export class LSquare {
   private takeBatch(first: Entry): Entry[] {
     const batch: Entry[] = [first]
     let body = BATCH_OVERHEAD + first.bytes + 1
-    let ack = ACK_OVERHEAD + ackBytes(first.eventId)
+    let ack = ACK_OVERHEAD + first.ackSize
     for (const entry of this.#queued) {
       if (entry === first) continue
-      const eventAck = ackBytes(entry.eventId)
+      const eventAck = entry.ackSize
       const fits = batch.length < MAX_BATCH_EVENTS && body + entry.bytes + 1 <= MAX_BATCH_BYTES && ack + eventAck <= MAX_ACK_BYTES
       if (!fits) break
       batch.push(entry)

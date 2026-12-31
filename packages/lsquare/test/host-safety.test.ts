@@ -308,7 +308,7 @@ describe('a 2xx body still being read, from a fetch that ignores the abort', () 
 
   it('is cancelled when shutdown() drops its event, long before the timeout', async () => {
     const { bodies, respond } = stalled()
-    const { client } = ignoring(respond, { requestTimeoutMs: 60_000 })
+    const { client } = ignoring(respond, { batchIntervalMs: 0, requestTimeoutMs: 60_000 })
     client.capture(valid())
     await until(() => bodies[0]?.pulled === true)
     expect(bodies).toEqual([{ pulled: true, cancelled: false }])
@@ -417,6 +417,7 @@ describe('async context of a finished event', () => {
       return ack(url, init)
     }) as unknown as typeof fetch
     const client = new LSquare({
+      batchIntervalMs: 0,
       apiKey: 'k',
       endpoint: 'https://x.test',
       logger: silent,

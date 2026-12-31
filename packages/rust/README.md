@@ -609,12 +609,17 @@ written as JavaScript writes them; one too large for a double is then sent as `n
 | `before_send` | none | Gets every event before the patterns run; returns it, changed or not, or `None` to drop it. Runs on a thread of its own, never on the tool's path nor on your runtime |
 | `before_send_timeout` | the flush timeout | An event whose hook returns later is dropped (`hook_timeout`) |
 | `max_concurrent_hooks` | 16 | `before_send` hooks, and `identify` hooks, running at once. `identify` runs for a `tools/list` only while fewer than half of its hooks do |
+| `batch_interval` | 5 s | How long the oldest ready event waits for a batch to fill. Use `Duration::ZERO` to skip the delay |
 | `max_concurrent_requests` | 4 | Requests to LSquare in flight; other events wait, and go in batches of up to 100 |
 | `redact`, `redact_pattern` | all on | `redact(false)` turns built-in redaction off; `redact_pattern(Pattern::Ip, false)` one pattern |
 | `redact_keys` | none | More key names whose values are replaced whole, matched by their end as `password` is |
 | `on_error` | logs, at most a line a minute | Told of every event dropped or failed, with its code and, when it was redacted already, the event. Runs on a thread of its own, one report at a time: never on a tool's path nor on your runtime, so a slow handler holds up no reply. `flush()` and `shutdown()` wait for it within their own time. Up to 100 reports wait for a slow handler; later ones are dropped, which is logged once |
 | `logger` | standard error | Where the SDK's own lines go. But for the lines `Client::new` and `instrument()` write as you call them, it is called from the thread `on_error` has, never on a tool's path |
 | `max_queue_events`, `max_queue_bytes` | 10,000 and 10 MB | Past either, the oldest events not yet in a request are dropped (`queue_full`) |
+
+The first ready event starts the batch timer. Later events join without resetting it. A full
+batch, `flush()`, `shutdown()` or a wrapper waiting for delivery sends it earlier. Await
+`shutdown()` before stopping the runtime so events still in memory can be sent.
 
 A network error or a 5xx is retried up to `max_attempts` times (3 by default) after a random share
 of a delay that doubles (250 ms, 500 ms, capped at 5 s), or after `Retry-After`, up to 30 s. A 429

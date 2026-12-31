@@ -412,7 +412,7 @@ def test_a_shutdown_while_a_batch_is_serialized_posts_nothing() -> None:
         posted.append(body)
         return FakeTransport()(body, timeout, abort)
 
-    lsquare = client(transport)
+    lsquare = client(transport, batch_interval_ms=0)
     holder.append(lsquare)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_jsjson, "dumps", serializing)

@@ -411,7 +411,7 @@ async def test_shutdown_waits_for_a_list_whose_identify_still_runs_and_sends_wha
 
 
 async def test_leaves_half_of_the_hook_limit_to_calls() -> None:
-    lsquare, events = client(max_concurrent_hooks=2)
+    lsquare, events = client(max_concurrent_hooks=2, batch_interval_ms=50)
     release = threading.Event()
     lists = 0
 

@@ -728,6 +728,7 @@ SDKs, and compare its events with the TypeScript SDK's on generated inputs.
 | `BeforeSend` | | `func(ctx, *Event) (*Event, error)`: redact more, or drop an event |
 | `BeforeSendTimeout` | `FlushTimeout`, or 2 s when that is negative | Hook deadline |
 | `MaxConcurrentHooks` | 16 | `BeforeSend` calls running at once, and `Identify` calls, each. Tool lists take at most half of the latter |
+| `BatchInterval` | 5 s | How long the oldest ready event waits for a batch to fill. A negative duration skips the delay |
 | `MaxConcurrentRequests` | 4 | Requests in flight at once; other events wait, and go together. One unanswered after 10 seconds (`RequestTimeout`) is given up, and no longer counts |
 | `MaxQueueEvents` | 10,000 | Events held at once, waiting to be sent or in a request, with the calls whose events are still being built. Past it, the oldest are dropped and reported as `queue_full`: those not yet in a request first, and never one inside `BeforeSend` |
 | `MaxQueueBytes` | 10 MB | Their size together: an event's JSON, and the arguments, result and captured turn (as already shortened) of a call still being built. Past it, the same. A call that holds more than this by itself isn't recorded |
@@ -736,6 +737,10 @@ SDKs, and compare its events with the TypeScript SDK's on generated inputs.
 | `OnError` | logs codes, once a minute | `func(*Error, *Event)`. Receives a redacted copy of the event, or `nil`. About 100 reports a second at most (100 at once, then 100 a second), and 100 waiting for it; `Error.Suppressed` counts the ones left out |
 | `Logger` | standard error | `Info(string)` and `Warn(string)` |
 | `HTTPClient` | `http.Client{}` | Used through a copy: redirects are never followed, whatever its own policy, and its cookie jar isn't used |
+
+The first ready event starts the batch timer. Later events join without resetting it. A full
+batch, `Flush`, `Shutdown` or a wrapper waiting for delivery sends it earlier. Call `Shutdown`
+before exiting so events still in memory can be sent.
 
 Events go to LSquare in batches of at most 100. A network error or a 5xx is sent again, three times
 in all (`MaxAttempts`). A 429 pauses sending across the client for `Retry-After` plus up to 50%

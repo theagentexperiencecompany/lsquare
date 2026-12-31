@@ -2256,7 +2256,7 @@ describe('a clock that goes back, as an app\'s fake timers set performance.now()
   it.each(['Node', 'Workers'])('a flush waits for a retry due within its time, scheduled before the clock went back (%s)', async (runtime) => {
     if (runtime === 'Workers') workers()
     const { sent, fetch } = sender((n, init) => (n === 1 ? retryLater() : ackFor(init)))
-    const client = new LSquare({ apiKey: 'k', endpoint: 'https://x.test', fetch, onError() {} })
+    const client = new LSquare({ batchIntervalMs: 0, apiKey: 'k', endpoint: 'https://x.test', fetch, onError() {} })
     client.capture({ ...base, conversationId: 'retried' })
     await tick()
     expect(sent).toEqual([['retried']])

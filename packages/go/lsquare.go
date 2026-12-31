@@ -103,6 +103,9 @@ type Options struct {
 	// MaxConcurrentHooks is how many BeforeSend calls, and how many Identify calls, run at once:
 	// 16 by default. Tool lists take at most half of the Identify calls, so calls always have some.
 	MaxConcurrentHooks int
+	// BatchInterval is how long a partial batch waits, 5 seconds by default.
+	// A negative duration sends ready events without waiting.
+	BatchInterval time.Duration
 	// MaxConcurrentRequests is how many requests to LSquare are in flight at once: 4 by default.
 	// Other events wait, and go in batches. A request still unanswered at RequestTimeout is
 	// given up and no longer counts, though a transport that ignores its context may still be

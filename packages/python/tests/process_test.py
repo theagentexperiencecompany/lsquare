@@ -95,7 +95,7 @@ def test_a_capture_once_the_main_thread_has_finished_is_sent(ingestion: Ingestio
             start_thread(target, name)
 
         _threads.start_thread = refusing
-        lsquare = LSquare(api_key="lsq_test", endpoint="{ingestion.url}", _random=lambda: 0.2)
+        lsquare = LSquare(api_key="lsq_test", endpoint="{ingestion.url}", batch_interval_ms=50, _random=lambda: 0.2)
 
         def late():
             lsquare.capture({{"conversationId": "late", "turnId": 2}})
@@ -724,7 +724,7 @@ def test_at_exit_a_batch_and_its_retry_do_not_wait_behind_a_request_in_flight(mo
             release.set()
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
-    lsquare = LSquare(api_key="lsq_test", endpoint="http://localhost:1", logger=Recorder(), flush_timeout_ms=5_000,
+    lsquare = LSquare(batch_interval_ms=0, api_key="lsq_test", endpoint="http://localhost:1", logger=Recorder(), flush_timeout_ms=5_000,
                       _random=lambda: 0.0, _transport=FakeTransport(respond))
     try:
         lsquare.capture({"conversationId": "first", "turnId": 1})

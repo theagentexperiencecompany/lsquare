@@ -57,6 +57,7 @@ DEFAULTS = {
     # when that is longer; the exit flush waits this unless the app set a flush timeout.
     "shutdown_timeout_ms": 5_000,
     "max_concurrent_hooks": 16,
+    "batch_interval_ms": 5_000,
     "max_concurrent_requests": 4,
     "max_queue_events": 10_000,
     "max_queue_bytes": 10 * 1024 * 1024,
@@ -393,6 +394,9 @@ class _Entry:
     loop: asyncio.AbstractEventLoop | None
     #: Captured on a loop that isn't asyncio's (trio): an async hook can't run for it.
     other_loop: bool = False
+    ready_at: float = 0
+    urgent: bool = False
+    ack_size: int = 0
     attempts: int = 0
     #: HTTP 429 answers received for this event, tracked apart from `attempts`.
     rate_limits: int = 0
@@ -483,6 +487,7 @@ class _FinishingCall:
     origin: Origin
     #: A tool list's: it may give no event, so one that hasn't isn't counted or reported.
     listing: bool = False
+    urgent: bool = False
     finished: bool = False
     #: Its events, once queued, a call's only one: kept so a flush counts them even after they
     #: leave the queue.
@@ -675,6 +680,9 @@ class Internal:
                     call = client._finishing_calls.get(listing)
                     if call is not None:
                         call.entries.append(entry)
+                        if call.urgent:
+                            entry.urgent = True
+                            client._schedule_pump()
             return entry
         except Exception:
             client._report(LSquareError("internal_error", "Recording a tool list failed unexpectedly; its event was dropped."))
@@ -980,6 +988,7 @@ class LSquare:
         before_send: Callable[..., Any] | None = None,
         before_send_timeout_ms: float | None = None,
         max_concurrent_hooks: int | None = None,
+        batch_interval_ms: float | None = None,
         max_concurrent_requests: int | None = None,
         redact: Literal[False] | Mapping[str, bool] | None = None,
         redact_keys: Iterable[str] | None = None,
@@ -1013,6 +1022,7 @@ class LSquare:
         self._exit_timeout_ms: float = DEFAULTS["shutdown_timeout_ms"]
         self._before_send_timeout_ms: float = DEFAULTS["flush_timeout_ms"]
         self._max_concurrent_hooks: int = DEFAULTS["max_concurrent_hooks"]
+        self._batch_interval = DEFAULTS["batch_interval_ms"] / 1000
         self._max_concurrent_requests: int = DEFAULTS["max_concurrent_requests"]
         self._max_queue_events: int = DEFAULTS["max_queue_events"]
         self._max_queue_bytes: int = DEFAULTS["max_queue_bytes"]
@@ -1055,6 +1065,7 @@ class LSquare:
                 before_send_timeout_ms, self._flush_timeout_ms or DEFAULTS["flush_timeout_ms"]
             )
             self._max_concurrent_hooks = _positive_int(max_concurrent_hooks, DEFAULTS["max_concurrent_hooks"])
+            self._batch_interval = _wait_time(batch_interval_ms, DEFAULTS["batch_interval_ms"]) / 1000
             self._max_concurrent_requests = _positive_int(max_concurrent_requests, DEFAULTS["max_concurrent_requests"])
             self._max_queue_events = _positive_int(max_queue_events, DEFAULTS["max_queue_events"])
             self._max_queue_bytes = _positive_int(max_queue_bytes, DEFAULTS["max_queue_bytes"])
@@ -1146,6 +1157,7 @@ class LSquare:
         self._active_hooks = 0
         self._active_requests = 0
         #: Events waiting for a request slot, in the order they became ready.
+        self._batch_timer: Callable[[], None] | None = None
         self._queued: dict[_Entry, None] = {}
         self._pump_scheduled = False
         #: The pump armed after no sending thread could take a batch (see _send_batch), while it
@@ -1418,6 +1430,7 @@ class LSquare:
             waits = given > 0 and not in_call
             timeout_ms = given
             if calls and timeout_ms > 0 and current_depth() == 0:
+                self._expedite(targets, calls)
                 timeout_ms -= self._wait_calls(calls, timeout_ms)
             wait, unbuilt = self._flush_start(targets, calls, result, timeout_ms)
             if wait is not None:
@@ -1444,6 +1457,7 @@ class LSquare:
             waits = given > 0 and not in_call
             timeout_ms = given
             if calls and timeout_ms > 0 and current_depth() == 0:
+                self._expedite(targets, calls)
                 timeout_ms -= await _await_futures([call.done for call in calls], timeout_ms, self._clock)
             wait, unbuilt = self._flush_start(targets, calls, result, timeout_ms)
             if wait is not None:
@@ -1492,6 +1506,7 @@ class LSquare:
                 self._resume_at_exit()
             calls = list(self._finishing_calls.values())
             if calls and timeout > 0 and current_depth() == 0:
+                self._expedite(before, calls)
                 timeout -= self._wait_calls(calls, timeout)
             started = self._shutdown_start(calls, result, timeout, before)
             if started[1] is not None:
@@ -1524,6 +1539,7 @@ class LSquare:
             waits = timeout > 0 and self._mode != "disabled"
             calls = list(self._finishing_calls.values())
             if calls and timeout > 0 and current_depth() == 0:
+                self._expedite(before, calls)
                 timeout -= await _await_futures([call.done for call in calls], timeout, self._clock)
             started = self._shutdown_start(calls, result, timeout, before)
             if started[1] is not None:
@@ -1630,7 +1646,7 @@ class LSquare:
             result.pending += len(unbuilt)
             result.failed += dropped
             self._pump()
-            self._pump_requests()
+            self._expedite(targets)
             if targets and timeout_ms > 0:
                 return self._wait_for(targets, timeout_ms), unbuilt
         return None, unbuilt
@@ -1676,6 +1692,7 @@ class LSquare:
         waited for calls included, then those still live as it closes, then those calls' events,
         each once. One captured and settled entirely while it waited for calls is in neither."""
         with self._lock:
+            self._cancel_batch_timer()
             self._closed = True
             targets = list(dict.fromkeys([*before, *self._live.values()]))
             unbuilt, dropped = self._add_calls(targets, calls)
@@ -1776,6 +1793,7 @@ class LSquare:
                 if entry.waiters is None:
                     entry.waiters = []
                 entry.waiters.append(done)
+            self._expedite(pending)
         return future
 
     def _follow(self, scope: CallScope, entry: _Entry) -> None:
@@ -2024,6 +2042,7 @@ class LSquare:
                     call = self._finishing_calls.get(entry.event_id)
                     if call is not None:
                         call.entries.append(entry)
+                        entry.urgent = call.urgent
                 if probe is not None and self._holdback is probe[0] and probe[0].check is probe[1]:
                     probe[0].check = entry
                     probe[0].next_check = self._clock() + QUOTA_PROBE_MS / 1000
@@ -2435,6 +2454,8 @@ class LSquare:
         """Waits its turn in the order events became ready; requests go out in a later step, so
         events ready together go together."""
         entry.stage = "queued"
+        entry.ready_at = self._clock()
+        entry.ack_size = _ack_bytes(entry.event_id)
         self._queued[entry] = None
         if self._active_pause() is not None:
             self._release(entry)
@@ -2465,6 +2486,9 @@ class LSquare:
                 self._send_batch([first], False, True)
                 return
             while self._active_requests < self._max_concurrent_requests and self._queued:
+                if self._wait_for_batch():
+                    return
+                self._cancel_batch_timer()
                 if not self._send_batch(self._take_batch(), False, False):
                     # Back at the head of the queue: no sending thread can take another now.
                     break
@@ -2560,12 +2584,56 @@ class LSquare:
                 )
             )
 
+    def _expedite(self, targets: Iterable[_Entry], calls: Iterable[_FinishingCall] = ()) -> None:
+        """Send ready events while the caller waits for other calls to finish identifying."""
+        with self._lock:
+            for call in calls:
+                call.urgent = True
+                # A list can already have produced some of its events since the snapshot.
+                for entry in call.entries:
+                    entry.urgent = True
+            for entry in targets:
+                entry.urgent = True
+            self._pump_requests()
+
+    def _cancel_batch_timer(self) -> None:
+        if self._batch_timer is not None:
+            self._batch_timer()
+            self._batch_timer = None
+
+    def _wait_for_batch(self) -> bool:
+        """Keep one deadline from the first ready event, even as new events arrive."""
+        if self._closed or self._exit_deadline is not None or not self._batch_interval:
+            return False
+        if len(self._queued) >= min(MAX_BATCH_EVENTS, self._max_queue_events):
+            return False
+        left = next(iter(self._queued)).ready_at + self._batch_interval - self._clock()
+        if left <= 0:
+            return False
+        body, ack = BATCH_OVERHEAD, ACK_OVERHEAD
+        for entry in self._queued:
+            if entry.urgent or entry.attempts or entry.rate_limits:
+                return False
+            body += entry.bytes + 1
+            ack += entry.ack_size
+            if body >= min(MAX_BATCH_BYTES, self._max_queue_bytes) or ack >= MAX_ACK_BYTES:
+                return False
+        if self._batch_timer is None:
+            def fire() -> None:
+                if self._batch_timer is cancel:
+                    self._batch_timer = None
+                    self._pump_requests()
+
+            cancel = self._scheduler.call_later(left, lambda: self._locked(fire))
+            self._batch_timer = cancel
+        return True
+
     def _take_batch(self) -> list[_Entry]:
         batch: list[_Entry] = []
         body = BATCH_OVERHEAD
         ack = ACK_OVERHEAD
         for entry in self._queued:
-            event_ack = _ack_bytes(entry.event_id)
+            event_ack = entry.ack_size
             fits = len(batch) < MAX_BATCH_EVENTS and body + entry.bytes + 1 <= MAX_BATCH_BYTES and ack + event_ack <= MAX_ACK_BYTES
             if not fits and batch:
                 break

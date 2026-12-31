@@ -658,7 +658,7 @@ describe.each([sdk1, sdk2])('$name, high-level', (sdk) => {
 
   it('waits for the turns captured inside the call with its event, in waitUntil and in a reply that waits', async () => {
     for (const how of ['waitUntil', 'flushBeforeReply'] as const) {
-      const lsquare = held({ flushTimeoutMs: 10_000 })
+      const lsquare = held({ batchIntervalMs: 0, flushTimeoutMs: 10_000 })
       const handed: Promise<unknown>[] = []
       const options: InstrumentOptions = how === 'waitUntil' ? { waitUntil: (promise) => handed.push(promise) } : { flushBeforeReply: true }
       const { connection } = await serve(
@@ -855,7 +855,7 @@ describe('SDK 1.x, a tool that starts another one and returns without waiting fo
   // The other tool's function is the tapped one (SDK 1.x calls a registered tool's own `handler`),
   // run in the call's scope: once the call has let go, what it returns is recorded nowhere.
   it('keeps nothing of what that one returns once the call has let go, though a turn captured inside it is held', async () => {
-    const lsquare = held()
+    const lsquare = held({ batchIntervalMs: 0 })
     const refs: Record<string, WeakRef<object>> = {}
     let finish = () => {}
     const later = new Promise<void>((resolve) => (finish = resolve))

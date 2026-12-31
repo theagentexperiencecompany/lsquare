@@ -473,6 +473,12 @@ time it's sent, so a retry or a re-import is recognised as a duplicate.
 
 ## Sending
 
+By default the first ready event starts a 5-second timer. Later events join the batch without
+resetting the timer. A full batch, `flush()`, `shutdown()` or a wrapper waiting for delivery
+sends it earlier. Cloudflare Workers skip the delay. Set `batchIntervalMs` to change the interval
+or use `0` to send without waiting. The timer does not keep Node running. Await `shutdown()`
+before exiting a script so events left in memory can be sent.
+
 Events go in batches of up to 100, at most 4 requests at once. If your project reaches its daily
 limit, the SDK stops sending until the limit resets (00:00 UTC), checks every 15 minutes whether it
 was raised, and reports through `onError` when it starts dropping events and how many it dropped.

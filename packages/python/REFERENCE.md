@@ -627,6 +627,12 @@ uppercase string is a different ID. `turnId` may also be a safe integer.
 
 ## Sending
 
+By default the first ready event starts a 5-second timer. Later events join the batch without
+resetting the timer. A full batch, a flush, shutdown or a wrapper waiting for delivery sends
+it earlier. Set `batch_interval_ms` to change the interval or use `0` to send without waiting.
+Before a short-lived process exits, call `shutdown()` or await `ashutdown()` to send events
+still in memory.
+
 Events go in batches of up to 100, at most 4 requests at once, from the client's own daemon
 threads; nothing waits on the network in your code. If your project reaches its daily limit, the
 SDK stops sending until the limit resets (00:00 UTC), checks every 15 minutes whether it was raised,
