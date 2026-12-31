@@ -1180,25 +1180,15 @@ async fn outage_breaker_protects_queue_and_recovers() {
 }
 
 #[tokio::test]
-async fn outage_trial_rotates_poison_event_and_handles_429_handoff() {
-    let healthy_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let healthy_clone = healthy_sent.clone();
+async fn failed_outage_trial_moves_the_poison_event_behind_healthy_events() {
+    let gate = Arc::new(Notify::new());
+    let held = gate.clone();
     let ingestion = Ingestion::start(move |count, received| {
-        if count < 4
-            && received
-                .events
-                .iter()
-                .any(|e| e.get("question").and_then(|v| v.as_str()) == Some("poison"))
-        {
-            Reply::status(500).header("retry-after", "0")
+        if count == 1 {
+            Reply::status(500).when(&held)
+        } else if received.events.iter().any(|e| e["question"] == "poison") {
+            Reply::status(500)
         } else {
-            if received
-                .events
-                .iter()
-                .any(|e| e.get("question").and_then(|v| v.as_str()) == Some("healthy"))
-            {
-                healthy_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
             Reply::accept(received)
         }
     })
@@ -1210,32 +1200,47 @@ async fn outage_trial_rotates_poison_event_and_handles_429_handoff() {
             .turn_id("p")
             .question("poison"),
     );
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    // Queue the healthy event while the first probe is in flight, regardless of retry jitter.
+    until(|| ingestion.requests().len() == 2).await;
     lsquare.capture(
         lsquare::Turn::new()
             .conversation_id("c2")
             .turn_id("h")
             .question("healthy"),
     );
-    lsquare.flush_within(Duration::from_secs(5)).await;
-    assert!(healthy_sent.load(std::sync::atomic::Ordering::SeqCst));
-    lsquare.shutdown_within(Duration::from_secs(1)).await;
+    gate.notify_one();
+    let result = lsquare.flush_within(Duration::from_secs(5)).await;
+    let events = ingestion.events();
+    let order: Vec<_> = events
+        .iter()
+        .map(|e| e["question"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["poison", "poison", "healthy", "poison", "poison"]);
+    assert_eq!((result.sent, result.failed, result.pending), (1, 1, 0));
+}
 
-    let handoff = Ingestion::start(|count, received| {
-        if count == 0 {
-            Reply::status(503).header("retry-after", "0")
-        } else if count == 1 {
-            Reply::status(429).header("retry-after", "1")
-        } else {
-            Reply::accept(received)
-        }
+#[tokio::test]
+async fn outage_trial_hands_off_to_rate_limit_pause_on_429() {
+    let gate = Arc::new(Notify::new());
+    let held = gate.clone();
+    let ingestion = Ingestion::start(move |count, received| match count {
+        0 => Reply::status(503),
+        1 => Reply::status(429).header("retry-after", "1").when(&held),
+        _ => Reply::accept(received),
     })
     .await;
-    let (lsquare2, _) = client(&handoff, |options| options.max_attempts(4));
-    lsquare2.capture(lsquare::Turn::new().conversation_id("c3").turn_id("1"));
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
-    lsquare2.capture(lsquare::Turn::new().conversation_id("c4").turn_id("2"));
-    let result = lsquare2.flush_within(Duration::from_secs(6)).await;
-    assert_eq!(result.pending, 0);
-    lsquare2.shutdown_within(Duration::from_secs(1)).await;
+    let (lsquare, _) = client(&ingestion, |options| options.max_attempts(4));
+    lsquare.capture(lsquare::Turn::new().conversation_id("c3").turn_id("1"));
+    until(|| ingestion.requests().len() == 2).await;
+    lsquare.capture(lsquare::Turn::new().conversation_id("c4").turn_id("2"));
+    gate.notify_one();
+
+    let result = lsquare.flush_within(Duration::from_secs(6)).await;
+    assert_eq!((result.sent, result.failed, result.pending), (2, 0, 0));
+    let requests = ingestion.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].ids(), requests[0].ids());
+    assert_eq!(requests[2].events.len(), 2);
+    assert_eq!(requests[2].ids()[0], requests[0].ids()[0]);
+    assert!(requests[2].at.duration_since(requests[1].at) >= Duration::from_secs(1));
 }
