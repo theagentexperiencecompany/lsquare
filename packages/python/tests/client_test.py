@@ -252,7 +252,7 @@ def test_a_rejection_reason_outside_the_list_is_unspecified() -> None:
 
 
 def test_network_errors_and_5xx_are_retried_then_sent() -> None:
-    answers = [network_error, lambda events: Reply(503, None, ""), None]
+    answers = [network_error, lambda events: Reply(503, None, ""), network_error, network_error, None]
 
     def respond(events: list[dict[str, Any]]) -> Any:
         step = answers.pop(0)
@@ -262,8 +262,9 @@ def test_network_errors_and_5xx_are_retried_then_sent() -> None:
     recorder = Recorder()
     lsquare = client(transport, recorder)
     lsquare.capture(turn())
-    lsquare.flush(timeout_ms=5_000)
-    assert eventually(lambda: len(transport.requests) == 3)
+    assert lsquare.flush(timeout_ms=20_000).sent == 1
+    assert len(transport.requests) == 5
+    assert len({event["eventId"] for event in transport.events}) == 1
     assert lsquare.flush().pending == 0 and recorder.codes() == []
 
 
@@ -280,7 +281,7 @@ def test_a_4xx_is_not_retried() -> None:
 def test_retries_stop_after_the_last_attempt() -> None:
     recorder = Recorder()
     transport = FakeTransport(lambda events: Reply(500, None, ""))
-    lsquare = client(transport, recorder)
+    lsquare = client(transport, recorder, _max_attempts=3)
     lsquare.capture(turn())
     lsquare.flush(timeout_ms=5_000)
     assert recorder.wait_for(lambda: "send_failed" in recorder.codes())
@@ -298,7 +299,7 @@ def test_retry_after_is_honoured_and_a_retry_due_after_the_deadline_is_not_waite
     assert result.pending == 1
 
 
-def test_a_retry_waiting_out_its_delay_holds_no_sending_slot() -> None:
+def test_outage_pause_holds_back_later_events_too() -> None:
     first = threading.Event()
 
     def respond(events: list[dict[str, Any]]) -> Reply:
@@ -312,8 +313,9 @@ def test_a_retry_waiting_out_its_delay_holds_no_sending_slot() -> None:
     lsquare.capture(turn(0))
     assert eventually(first.is_set)
     lsquare.capture(turn(1))
-    lsquare.flush(timeout_ms=1_000)
-    assert eventually(lambda: any(event["conversationId"] == "conv-1" for event in transport.events))
+    assert lsquare.flush(timeout_ms=1_000).pending == 2
+    assert len(transport.requests) == 1
+    lsquare.shutdown(timeout_ms=0)
 
 
 # -- Daily limit -----------------------------------------------------------------------------------
@@ -3019,7 +3021,7 @@ def test_shutdown_cancels_rate_limit_pause() -> None:
     assert len(transport.requests) == 1
 
 
-def test_retried_batch_stays_together_in_one_request() -> None:
+def test_full_batch_retries_one_event_then_the_remaining_batch() -> None:
     seen = [0]
 
     def fail_once(events: list[dict[str, Any]]) -> Reply:
@@ -3041,8 +3043,9 @@ def test_retried_batch_stays_together_in_one_request() -> None:
         lsquare._pump_requests()
     result = lsquare.flush(timeout_ms=5_000)
     assert result.failed == 0 and result.pending == 0
-    assert eventually(lambda: len(transport.requests) == 2 and not lsquare._live)
-    assert [len(batch) for batch in transport.requests] == [100, 100]
+    assert eventually(lambda: len(transport.requests) == 3 and not lsquare._live)
+    assert [len(batch) for batch in transport.requests] == [100, 1, 99]
+    assert transport.requests[1] + transport.requests[2] == transport.requests[0]
     assert recorder.codes() == []
     lsquare.shutdown(timeout_ms=0)
 
@@ -3120,13 +3123,12 @@ def test_outage_circuit_breaker_and_poison_rotation() -> None:
 
     transport = FakeTransport(flaky)
     lsquare = client(transport, _max_attempts=1, batch_interval_ms=0)
-    for i in range(3):
-        lsquare.capture(turn(i))
-        time.sleep(0.05)
-    assert eventually(lambda: len(transport.requests) == 3)
+    lsquare.capture(turn(0))
+    assert lsquare.flush().pending == 0
+    assert len(transport.requests) == 1
     lsquare.capture(turn(99))
     time.sleep(0.15)
-    assert len(transport.requests) == 3
+    assert len(transport.requests) == 1
     down[0] = False
     result = lsquare.shutdown(timeout_ms=4_000)
     assert result.sent == 1 and result.failed == 0
@@ -3157,17 +3159,17 @@ def test_outage_trial_429_hands_off_to_rate_limit_pause() -> None:
 
     def handoff(events: list[dict[str, Any]]) -> Reply:
         seen[0] += 1
-        if seen[0] <= 3:
+        if seen[0] == 1:
             return Reply(503, "0", "")
-        if seen[0] == 4:
+        if seen[0] == 2:
             return Reply(429, "1", "")
         return Reply(200, None, ack(*[event["eventId"] for event in events]))
 
     transport = FakeTransport(handoff)
     lsquare = client(transport, _max_attempts=4)
     lsquare.capture(turn(0))
-    time.sleep(1.2)
     lsquare.capture(turn(1))
     result = lsquare.flush(timeout_ms=6_000)
-    assert result.pending == 0
+    assert result.pending == 0 and result.sent == 2
+    assert seen[0] == 3
     lsquare.shutdown(timeout_ms=0)

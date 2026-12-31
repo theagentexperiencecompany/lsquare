@@ -65,7 +65,7 @@ def test_a_redirect_is_refused_and_retried_as_a_network_error(ingestion: Ingesti
     for _ in range(3):
         ingestion.script.append((307, {"location": "https://elsewhere.example.com/v1/turns"}, b""))
     recorder = Recorder()
-    lsquare = LSquare(api_key=KEY, endpoint=ingestion.url, logger=recorder, on_error=recorder.on_error, _random=lambda: 0.0)
+    lsquare = LSquare(api_key=KEY, endpoint=ingestion.url, logger=recorder, on_error=recorder.on_error, _random=lambda: 0.0, _max_attempts=3)
     lsquare.capture({"conversationId": "c", "turnId": 1})
     lsquare.flush(timeout_ms=5_000)
     assert len(ingestion.requests) == 3

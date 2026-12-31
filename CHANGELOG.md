@@ -5,6 +5,11 @@ the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Ru
 
 ## Unreleased
 
+The TypeScript, Python, Go and Rust clients now pause after the first network error or HTTP
+5xx response and try one queued event at a time before resuming normal batches. Each event
+gets up to five attempts by default, including the first send. This can delay delivery after
+a brief error. HTTP 429 retry limits and shutdown deadlines are unchanged.
+
 The TypeScript, Python, Go and Rust clients now group ready events for up to five seconds.
 A full batch goes out earlier. Flush or shut down the client before a short-lived process
 exits. An abrupt stop can lose events still in memory.

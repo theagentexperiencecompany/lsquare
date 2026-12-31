@@ -680,7 +680,7 @@ def test_a_batch_no_thread_can_send_stays_queued_its_attempt_unspent_and_the_exi
 
 
 def test_the_exit_flush_sends_a_retry_due_before_its_deadline_itself(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Answered 503: its retry's timer, 50 ms on, has no scheduler thread to fire it. The exiting
+    # Answered 503: its outage timer, 600 ms on, has no scheduler thread to fire it. The exiting
     # thread, which took the scheduler's place, does.
     refuse_starts(monkeypatch)
     transport = answers(503)
@@ -769,7 +769,7 @@ def test_the_exit_flush_sends_batch_after_batch_in_order_without_nesting_deeper(
 
 def test_a_clock_that_stands_still_does_not_hold_a_shutdown_no_thread_can_help(monkeypatch: pytest.MonkeyPatch) -> None:
     # The client's clock decides when timers come due, and stands still here: the exiting thread's
-    # wait is bounded on the monotonic clock as well. The retry, 125 ms on, never comes due.
+    # wait is bounded on the monotonic clock as well. The probe, 750 ms on, never comes due.
     refuse_starts(monkeypatch)
     transport = FakeTransport(lambda events: Reply(503, None, "{}"))
     lsquare = LSquare(api_key="lsq_test", endpoint="http://localhost:1", logger=Recorder(), _clock=lambda: 1_000.0,

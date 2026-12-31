@@ -2215,7 +2215,9 @@ describe('a clock that goes back, as an app\'s fake timers set performance.now()
     pass(1)
     for (let i = 0; i < 10 && !flushed; i++) await tick()
     expect(flushed).toEqual({ sent: 0, skipped: 0, failed: 0, pending: 2 })
-    // The request's own timeout ends it, and nothing else is left to run.
+    // The request times out. Its outage pause expires without sending a second attempt.
+    pass(1000)
+    await tick()
     pass(1000)
     await tick()
     expect(vi.getTimerCount()).toBe(0)
@@ -2274,7 +2276,8 @@ describe('a clock that goes back, as an app\'s fake timers set performance.now()
 
   it.each(['before it was sent', 'after'])("on Workers, a request whose timeout went with its request gives its slot back at its deadline, not once the old clock's time comes round again (the clock going back %s)", async (when) => {
     workers()
-    // The first never answers.
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    // The first never answers. The first outage pause lasts 500 ms.
     const { sent, fetch } = sender((n, init) => (n === 1 ? new Promise<Response>(() => {}) : ackFor(init)))
     const client = new LSquare({ apiKey: 'k', endpoint: 'https://x.test', maxConcurrentRequests: 1, requestTimeoutMs: 1000, fetch, onError() {} })
     const capture = (conversationId: string) => void client.capture({ ...base, conversationId })
@@ -2298,7 +2301,14 @@ describe('a clock that goes back, as an app\'s fake timers set performance.now()
     pass(1)
     capture('later')
     await tick()
-    expect(sent.slice(1).flat().sort()).toEqual(when === 'after' ? ['early', 'later', 'sees the clock go back'] : ['early', 'later'])
+    expect(sent).toEqual([['stuck']])
+    pass(499)
+    await tick()
+    expect(sent).toEqual([['stuck']])
+    pass(1)
+    await tick()
+    expect(sent[1]).toEqual(['stuck'])
+    expect(sent.slice(2).flat().sort()).toEqual(when === 'after' ? ['early', 'later', 'sees the clock go back'] : ['early', 'later'])
   })
 
   it.each(['before it was scheduled', 'after'])('on Workers, a retry whose timer went with its request goes once its time has come, neither at once nor once the old clock\'s time comes round again (the clock going back %s)', async (when) => {
@@ -2332,6 +2342,7 @@ describe('a clock that goes back, as an app\'s fake timers set performance.now()
 
   it.each(['before the wait', 'as it waits'])("on Workers, the wrapper's wait for a call's event watches until its time is up, sending the event once the request holding the only slot is taken back (the clock going back %s)", async (when) => {
     workers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
     // The first never answers.
     const { sent, fetch } = sender((n, init) => (n === 1 ? new Promise<Response>(() => {}) : ackFor(init)))
     const client = new LSquare({ apiKey: 'k', endpoint: 'https://x.test', maxConcurrentRequests: 1, requestTimeoutMs: 1000, fetch, onError() {} })
@@ -2350,8 +2361,12 @@ describe('a clock that goes back, as an app\'s fake timers set performance.now()
     if (when === 'as it waits') clock = 0
     // A step for each of the watch's checks (every 50 ms), so each reads the clock as it is then.
     pass(1100, 50)
+    await tick()
+    expect(sent).toEqual([['stuck']])
+    // The first 500 ms pause ends, the probe succeeds and the queued event follows.
+    pass(450, 50)
     for (let i = 0; i < 10 && !settled; i++) await tick()
-    expect(sent.slice(0, 2)).toEqual([['stuck'], ['waited']])
+    expect(sent).toEqual([['stuck'], ['stuck'], ['waited']])
     expect(settled).toBe(true)
   })
 

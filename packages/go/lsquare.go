@@ -143,7 +143,7 @@ type Options struct {
 	// and never more. An event of limited diagnostics, which is a few hundred bytes, is sent
 	// whatever this says.
 	MaxEventBytes int
-	// MaxAttempts is how many times an event is sent before it fails: 3 by default.
+	// MaxAttempts counts the initial send and retries after network errors or 5xx responses. Defaults to 5.
 	MaxAttempts int
 	// RequestTimeout is how long one request may take: 10 seconds by default.
 	RequestTimeout time.Duration

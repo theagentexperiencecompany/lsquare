@@ -621,9 +621,14 @@ The first ready event starts the batch timer. Later events join without resettin
 batch, `flush()`, `shutdown()` or a wrapper waiting for delivery sends it earlier. Await
 `shutdown()` before stopping the runtime so events still in memory can be sent.
 
-A network error or a 5xx is retried up to `max_attempts` times (3 by default) after a random share
-of a delay that doubles (250 ms, 500 ms, capped at 5 s), or after `Retry-After`, up to 30 s. A 429
-pauses sending across the client for `Retry-After` plus up to 50% jitter (capped at 30 s), or a
+After the first network error or HTTP 5xx response, the client pauses new requests and
+tries one queued event at a time until the service responds successfully. The first pause
+lasts 0.5–1 second. The delay doubles with each failed check, with some randomness and a
+30-second cap. The client respects a longer `Retry-After` up to that cap. By default, each
+event gets up to five attempts (`max_attempts`), including the initial send. A shutdown deadline
+can end retries sooner.
+
+A 429 pauses sending across the client for `Retry-After` plus up to 50% jitter (capped at 30 s), or a
 short backoff without one, so queued events coalesce into larger batches; 429s have their own retry
 limit (10 retries by default when `max_attempts` is above 1, never counted against `max_attempts`).
 Any other status isn't retried, and a redirect is never followed, so the key can't go elsewhere.

@@ -34,7 +34,7 @@ const (
 	defaultMaxConcurrentRequests = 4
 	defaultMaxQueueEvents        = 10_000
 	defaultMaxQueueBytes         = 10 * 1024 * 1024
-	defaultMaxAttempts           = 3
+	defaultMaxAttempts           = 5
 	defaultRequestTimeout        = 10 * time.Second
 
 	// The most of an acknowledgement that is read.
@@ -49,7 +49,8 @@ const (
 	retryAfterCap       = 30 * time.Second
 	maxRateLimitRetries = 10
 	rateLimitJitter     = 0.5
-	outageTripFailures  = 3
+	// Probe after the first failure so retries do not exhaust a whole batch.
+	outageTripFailures = 1
 )
 
 var outageBackoffSteps = [...]time.Duration{
@@ -1930,7 +1931,7 @@ func outageDelay(level int, retryAfter time.Duration, hasRetryAfter bool, random
 }
 
 // outageOrRetry handles 5xx and network failures with a single-probe outage circuit breaker that
-// shares pausedUntil with 429 pauses. Failures below the trip threshold keep normal retry behavior.
+// shares pausedUntil with 429 pauses. Only the trial sends while the breaker is open.
 func (c *Client) outageOrRetry(entries []*entry, status int, retryAfter time.Duration, hasRetryAfter, isTrial bool) {
 	requeueOrFail := func(front bool) {
 		var retrying []*entry

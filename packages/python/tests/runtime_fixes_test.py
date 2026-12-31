@@ -692,9 +692,9 @@ def test_a_retry_after_too_large_for_a_double_waits_the_cap_as_in_typescript(ret
     recorder = Recorder()
     lsquare = client(transport, recorder, _clock=lambda: now[0], batch_interval_ms=0)
     lsquare.capture(turn(1))
-    assert eventually(lambda: [entry.stage for entry in list(lsquare._live.values())] == ["retry"])
+    assert eventually(lambda: lsquare._paused_until == now[0] + RETRY_AFTER_CAP_MS / 1000)
     (entry,) = lsquare._live.values()
-    assert entry.retry_at == now[0] + RETRY_AFTER_CAP_MS / 1000
+    assert entry.stage == "queued"
     assert len(transport.requests) == 1
     # The client's clock reaches the cap: its scheduler, woken, sends the retry.
     now[0] += RETRY_AFTER_CAP_MS / 1000

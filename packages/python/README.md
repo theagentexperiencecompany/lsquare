@@ -407,6 +407,13 @@ only to the recorded copy. The tool's caller receives the full reply.
 | `on_error` | logs codes, once a minute | `(error, event=None)`. Receives a redacted copy, or `None` while earlier reports' copies hold `max_queue_bytes`; may be async |
 | `logger` | standard error | A `logging.Logger`, or any object with `info` and `warn` or `warning`. Never stdout |
 
+After the first network error or HTTP 5xx response, the client pauses new requests and
+tries one queued event at a time until the service responds successfully. The first pause
+lasts 0.5–1 second. The delay doubles with each failed check, with some randomness and a
+30-second cap. The client respects a longer `Retry-After` up to that cap. By default, each
+event gets up to five attempts, including the initial send. A shutdown deadline
+can end retries sooner. HTTP 429 responses have a separate retry limit.
+
 Errors given to `on_error` are an `LSquareError` with `code`, `message`, `event_id`, `paths`,
 `status`, `resets_at` and `suppressed`. `flush()` returns a `FlushResult` with `sent`, `skipped`,
 `failed` and `pending`. Its counts cover the work still outstanding when it starts: events already

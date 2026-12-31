@@ -304,7 +304,7 @@ func TestRetriesAndGivesUp(t *testing.T) {
 				return status, test.header, "no"
 			}
 			var reported problems
-			c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: reported.onError})
+			c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 3, OnError: reported.onError})
 			record(c, "q", "ok")
 			if result := flush(t, c); result.Pending != 0 || (test.sent && result.Failed != 0) || (!test.sent && result.Sent != 0) {
 				t.Errorf("flush gave %+v", result)
@@ -783,7 +783,10 @@ func TestManyGoroutinesRecordAtOnce(t *testing.T) {
 	failed := map[string]bool{}
 	reported.mu.Lock()
 	for _, err := range reported.errors {
-		failed[err.EventID] = true
+		// A short concurrent Flush can return during an outage pause. Its events are still queued.
+		if err.Code != CodePendingAfterFlush {
+			failed[err.EventID] = true
+		}
 	}
 	reported.mu.Unlock()
 	// Each event was accepted once, or else reported or dropped by the hook.
@@ -1407,30 +1410,30 @@ func TestACallBeingBuiltTakesRoomInTheQueue(t *testing.T) {
 	}
 }
 
-// A retry's timer is stopped once none of its events waits for it.
-func TestARetrysTimerEndsWithItsEvents(t *testing.T) {
+// Shutdown cancels the outage timer even when the server asked for a longer pause.
+func TestShutdownStopsTheOutageTimer(t *testing.T) {
 	in := newIngestion(t)
 	in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
 		return 503, http.Header{"Retry-After": {"30"}}, "busy"
 	}
 	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, OnError: func(*Error, *Event) {}})
 	record(c, "q", "ok")
-	var group *retryGroup
-	for group == nil {
-		time.Sleep(time.Millisecond)
-		c.mu.Lock()
-		if e := c.live.Front(); e != nil {
-			group = e.Value.(*entry).retry
-		}
-		c.mu.Unlock()
+	if result := flush(t, c); result.Pending != 1 {
+		t.Fatalf("got %+v", result)
+	}
+	c.mu.Lock()
+	timer := c.pauseTimer
+	c.mu.Unlock()
+	if timer == nil {
+		t.Fatal("expected an outage timer")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	c.Shutdown(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if group.waiting != 0 || group.timer.Stop() {
-		t.Errorf("%d events still wait for the retry, or its timer still ran", group.waiting)
+	if c.pauseTimer != nil || timer.Stop() {
+		t.Error("outage timer still running after shutdown")
 	}
 }
 
@@ -2051,7 +2054,49 @@ func TestShutdownDuring429PauseAndLate429(t *testing.T) {
 	})
 }
 
+func TestDefaultAttemptsAllowFifthSend(t *testing.T) {
+	t.Parallel()
+	in := newIngestion(t)
+	in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+		if n < 5 {
+			return 503, nil, "down"
+		}
+		return 200, nil, accept(events)
+	}
+	c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff})
+	record(c, "alone", "ok")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if got := c.Shutdown(ctx); got.Sent != 1 || len(in.received()) != 5 {
+		t.Fatalf("got %+v after %d requests", got, len(in.received()))
+	}
+}
+
 func TestOutageCircuitBreaker(t *testing.T) {
+	t.Run("probes with one event after the first failed batch", func(t *testing.T) {
+		in := newIngestion(t)
+		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
+			if n == 1 {
+				return 503, nil, "down"
+			}
+			return 200, nil, accept(events)
+		}
+		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff})
+		for i := 0; i < 4; i++ {
+			record(c, fmt.Sprint(i), "ok")
+		}
+		if got := flush(t, c); got.Sent != 4 {
+			t.Fatalf("got %+v", got)
+		}
+		requests := in.received()
+		if len(requests) != 3 || len(requests[0].events) != 4 || len(requests[1].events) != 1 || len(requests[2].events) != 3 {
+			t.Fatalf("expected request sizes 4, 1, 3, got %v", requests)
+		}
+		if requests[1].events[0]["eventId"] != requests[0].events[0]["eventId"] {
+			t.Fatal("probe changed the event ID")
+		}
+	})
+
 	t.Run("protects queued events and recovers on trial 200", func(t *testing.T) {
 		in := newIngestion(t)
 		var down atomic.Bool
@@ -2063,17 +2108,16 @@ func TestOutageCircuitBreaker(t *testing.T) {
 			return 200, nil, accept(events)
 		}
 		c := New(Options{BatchInterval: -1, APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 1})
-		for i := 0; i < 3; i++ {
-			record(c, "f"+fmt.Sprintf("%d", i), "ok")
-			time.Sleep(50 * time.Millisecond)
+		record(c, "first", "ok")
+		if got := flush(t, c); got.Pending != 0 {
+			t.Fatalf("got %+v", got)
 		}
-		time.Sleep(100 * time.Millisecond)
-		if got := len(in.received()); got != 3 {
-			t.Fatalf("got %d requests before recovery, want 3", got)
+		if got := len(in.received()); got != 1 {
+			t.Fatalf("got %d requests before recovery, want 1", got)
 		}
 		record(c, "saved", "ok")
 		time.Sleep(150 * time.Millisecond)
-		if got := len(in.received()); got != 3 {
+		if got := len(in.received()); got != 1 {
 			t.Fatalf("breaker did not hold saved event: got %d requests", got)
 		}
 		down.Store(false)
@@ -2096,18 +2140,19 @@ func TestOutageCircuitBreaker(t *testing.T) {
 					return 500, http.Header{"Retry-After": {"0"}}, "boom"
 				}
 			}
-			healthySent.Store(true)
+			healthySent.Store(poisonHits.Load() == 2)
 			return 200, nil, accept(events)
 		}
 		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 4})
 		defer c.Shutdown(context.Background())
-		record(c, "p1", "poison")
-		time.Sleep(1200 * time.Millisecond)
+		poison := call("p1", "poison")
+		poison.Set("toolName", "poison")
+		bridge.Of(c).Record(poison, nil)
 		record(c, "h1", "healthy")
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		c.Flush(ctx)
-		if !healthySent.Load() {
+		if !healthySent.Load() || poisonHits.Load() != 4 {
 			t.Fatalf("healthy event blocked by poison event (poisonHits=%d)", poisonHits.Load())
 		}
 	})
@@ -2115,10 +2160,10 @@ func TestOutageCircuitBreaker(t *testing.T) {
 	t.Run("trial receiving 429 closes breaker and hands off to 429 pause", func(t *testing.T) {
 		in := newIngestion(t)
 		in.answer = func(n int, events []map[string]any) (int, http.Header, string) {
-			if n <= 3 {
+			if n == 1 {
 				return 503, http.Header{"Retry-After": {"0"}}, "down"
 			}
-			if n == 4 {
+			if n == 2 {
 				return 429, http.Header{"Retry-After": {"1"}}, "rate"
 			}
 			return 200, nil, accept(events)
@@ -2126,7 +2171,6 @@ func TestOutageCircuitBreaker(t *testing.T) {
 		c := New(Options{APIKey: "k", Endpoint: in.URL, DryRun: DryRunOff, MaxAttempts: 4})
 		defer c.Shutdown(context.Background())
 		record(c, "t1", "ok")
-		time.Sleep(1200 * time.Millisecond)
 		record(c, "t2", "ok")
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()

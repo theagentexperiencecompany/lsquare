@@ -742,8 +742,15 @@ The first ready event starts the batch timer. Later events join without resettin
 batch, `Flush`, `Shutdown` or a wrapper waiting for delivery sends it earlier. Call `Shutdown`
 before exiting so events still in memory can be sent.
 
-Events go to LSquare in batches of at most 100. A network error or a 5xx is sent again, three times
-in all (`MaxAttempts`). A 429 pauses sending across the client for `Retry-After` plus up to 50%
+Events go to LSquare in batches of at most 100.
+After the first network error or HTTP 5xx response, the client pauses new requests and
+tries one queued event at a time until the service responds successfully. The first pause
+lasts 0.5–1 second. The delay doubles with each failed check, with some randomness and a
+30-second cap. The client respects a longer `Retry-After` up to that cap. By default, each
+event gets up to five attempts (`MaxAttempts`), including the initial send. A shutdown deadline
+can end retries sooner.
+
+A 429 pauses sending across the client for `Retry-After` plus up to 50%
 jitter (capped at 30 seconds), or a short backoff without one, so queued events coalesce into
 larger batches; 429s have their own retry limit (10 retries by default when `MaxAttempts` is above
 1, never counted against `MaxAttempts`). Call `client.Shutdown(ctx)` before your process exits: it

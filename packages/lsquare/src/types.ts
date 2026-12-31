@@ -295,6 +295,7 @@ export interface LSquareOptions {
 
   // Limits, mostly for tests.
   maxEventBytes?: number | undefined
+  /** Total attempts per event for network errors and 5xx responses, including the initial send (5 by default). */
   maxAttempts?: number | undefined
   requestTimeoutMs?: number | undefined
   fetch?: typeof fetch | undefined

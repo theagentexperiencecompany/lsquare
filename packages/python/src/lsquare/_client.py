@@ -62,7 +62,7 @@ DEFAULTS = {
     "max_queue_events": 10_000,
     "max_queue_bytes": 10 * 1024 * 1024,
     "max_event_bytes": 256 * 1024,
-    "max_attempts": 3,
+    "max_attempts": 5,
     "request_timeout_ms": 10_000,
 }
 #: The ingestion's limits for one request.
@@ -81,7 +81,8 @@ RETRY_CAP_MS = 5_000
 RETRY_AFTER_CAP_MS = 30_000
 MAX_RATE_LIMIT_RETRIES = 10
 RATE_LIMIT_JITTER = 0.5
-OUTAGE_TRIP_FAILURES = 3
+# Probe after the first failure so retries do not exhaust a whole batch.
+OUTAGE_TRIP_FAILURES = 1
 OUTAGE_BACKOFF_STEPS_MS = (1_000, 2_000, 4_000, 8_000, 16_000, 30_000)
 ERROR_LOG_INTERVAL_MS = 60_000
 MAX_CALLBACK_DEPTH = 2
@@ -2836,7 +2837,7 @@ class LSquare:
 
     def _outage_or_retry(self, entries: list[_Entry], status: int | None, retry_after_ms: float | None, is_trial: bool) -> None:
         """Handles 5xx and network failures with a single-probe outage circuit breaker that shares
-        `_paused_until` with 429 pauses. Failures below the trip threshold keep normal retry behavior."""
+        `_paused_until` with 429 pauses. Only the trial sends while the breaker is open."""
 
         def requeue_or_fail(front: bool) -> None:
             retrying: list[_Entry] = []

@@ -62,7 +62,7 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
 pub(crate) const DEFAULT_MAX_QUEUE_EVENTS: usize = 10_000;
 pub(crate) const DEFAULT_MAX_QUEUE_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const DEFAULT_MAX_EVENT_BYTES: usize = 256 * 1024;
-pub(crate) const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+pub(crate) const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(10_000);
 /// The ingestion's limits for one request.
 pub(crate) const MAX_BATCH_EVENTS: usize = 100;
@@ -78,7 +78,8 @@ pub(crate) const RETRY_CAP_MS: u64 = 5_000;
 pub(crate) const RETRY_AFTER_CAP_MS: u64 = 30_000;
 pub(crate) const MAX_RATE_LIMIT_RETRIES: u32 = 10;
 pub(crate) const RATE_LIMIT_JITTER: f64 = 0.5;
-pub(crate) const OUTAGE_TRIP_FAILURES: u32 = 3;
+// Probe after the first failure so retries do not exhaust a whole batch.
+pub(crate) const OUTAGE_TRIP_FAILURES: u32 = 1;
 pub(crate) const OUTAGE_BACKOFF_STEPS_MS: [u64; 6] = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// How many reports can wait for `on_error` at once, as many as TypeScript holds callbacks: one
@@ -470,7 +471,7 @@ impl Options {
         self
     }
 
-    /// How many times an event is sent before it is given up (3). Mostly for tests.
+    /// How many times an event is sent before it is given up (5). Mostly for tests.
     pub fn max_attempts(mut self, attempts: u32) -> Options {
         self.max_attempts = Some(attempts);
         self
@@ -2963,7 +2964,7 @@ impl Inner {
     }
 
     /// Handles 5xx and network failures with a single-probe outage circuit breaker that shares
-    /// `paused_until` with 429 pauses. Failures below the trip threshold keep normal retry behavior.
+    /// `paused_until` with 429 pauses. Only the trial sends while the breaker is open.
     #[allow(clippy::type_complexity)]
     fn outage_or_retry(
         &self,

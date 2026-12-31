@@ -375,6 +375,13 @@ only to the recorded copy. The tool's caller receives the full reply.
 | `onError` | logs codes, once a minute | `(error, event?) => void`. Receives a redacted copy, or none while earlier reports' copies hold `maxQueueBytes` |
 | `logger` | standard error | `{ info, warn }`. Don't pass `console` on a stdio server: its `info` writes to stdout |
 
+After the first network error or HTTP 5xx response, the client pauses new requests and
+tries one queued event at a time until the service responds successfully. The first pause
+lasts 0.5–1 second. The delay doubles with each failed check, with some randomness and a
+30-second cap. The client respects a longer `Retry-After` up to that cap. By default, each
+event gets up to five attempts (`maxAttempts`), including the initial send. A shutdown deadline
+can end retries sooner. HTTP 429 responses have a separate retry limit.
+
 In a script or a test, call `await lsquare.shutdown()` before exiting. It sends what's queued,
 waiting up to 5 s by default (`shutdown({ timeoutMs })` to change that).
 

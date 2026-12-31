@@ -159,7 +159,7 @@ const DEFAULTS = {
   maxQueueEvents: 10_000,
   maxQueueBytes: 10 * 1024 * 1024,
   maxEventBytes: 256 * 1024,
-  maxAttempts: 3,
+  maxAttempts: 5,
   requestTimeoutMs: 10_000,
 }
 /** Every option, so the compiler fails if one is added to LSquareOptions but never read. */
@@ -230,7 +230,8 @@ const RETRY_CAP_MS = 5_000
 const RETRY_AFTER_CAP_MS = 30_000
 const MAX_RATE_LIMIT_RETRIES = 10
 const RATE_LIMIT_JITTER = 0.5
-const OUTAGE_TRIP_FAILURES = 3
+// Probe after the first failure so retries do not exhaust a whole batch.
+const OUTAGE_TRIP_FAILURES = 1
 const OUTAGE_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000]
 const ERROR_LOG_INTERVAL_MS = 60_000
 /**
@@ -1567,9 +1568,8 @@ export class LSquare {
   }
 
   /**
-   * Starts a request for a queued event whose context can be entered from here (the first, except
-   * on Workers: see candidates()), carrying the other events queued (or just the first when `trial`
-   * is true). False when none can.
+   * Starts a request in a queued event's context (on Workers, see candidates()). A trial sends
+   * just the oldest queued event. Returns false when no context can be entered.
    */
   private startBatch(scope?: Scope, trial = false): boolean {
     if (!trial && this.waitForBatch()) return false
@@ -1579,8 +1579,15 @@ export class LSquare {
     for (const first of order) {
       if (
         enter(first.context, () => {
-          const entries = trial ? (this.#queued.delete(first), [first]) : this.takeBatch(first)
-          this.sendBatch(entries, false, trial)
+          if (!trial) {
+            this.sendBatch(this.takeBatch(first), false)
+            return
+          }
+          // On Workers the failed request may have ended. Use a live request for the probe,
+          // keeping its own event queued so it can start the next batch when the probe succeeds.
+          const check = this.#queued.values().next().value!
+          this.#queued.delete(check)
+          this.sendBatch([check], false, true, first.context)
         })
       ) {
         return true
@@ -1697,11 +1704,11 @@ export class LSquare {
   }
 
   /**
-   * One request for the batch, called in the async context of its first event, which the request
-   * runs in. Every attempt ends by the request timeout, so the slot always returns: by its own
+   * One request for the batch, in the context of the event that started it.
+   * Every attempt ends by the request timeout, so the slot always returns: by its own
    * timer, or by reclaim() where that timer went with a request that ended (Workers).
    */
-  private sendBatch(entries: Entry[], probe: boolean, trial = false): void {
+  private sendBatch(entries: Entry[], probe: boolean, trial = false, context = entries[0]?.context): void {
     const batch: Batch = {
       live: entries.length,
       controller: new AbortController(),
@@ -1709,7 +1716,7 @@ export class LSquare {
       trial,
       holdback: probe ? this.#holdback : undefined,
       entries,
-      context: entries[0]?.context,
+      context,
       deadline: this.#clock.now() + this.#requestTimeoutMs,
       ended: false,
     }
@@ -1916,7 +1923,7 @@ export class LSquare {
 
   /**
    * Handles 5xx and network failures with a single-probe outage circuit breaker that shares
-   * `pausedUntil` with 429 pauses. Failures below the trip threshold keep normal retry behavior.
+   * `pausedUntil` with 429 pauses. Only the trial sends while the breaker is open.
    */
   private outageOrRetry(entries: Entry[], status: number | undefined, retryAfterMs: number | undefined, isTrial: boolean): void {
     const requeueOrFail = (front: boolean) => {
@@ -2288,11 +2295,12 @@ export class LSquare {
     if (this.#pausedUntil !== undefined && now >= this.#pausedUntil) this.clearPause()
     for (const batch of [...this.#batches]) {
       if (now < batch.deadline || !this.endBatch(batch)) continue
-      if (this.#trial === batch) this.#trial = undefined
+      const isTrial = this.#trial === batch
+      if (isTrial) this.#trial = undefined
       abortIn(batch.context, batch.controller)
       const live = batch.entries.filter((entry) => entry.batch === batch && !entry.outcome)
       for (const entry of live) entry.batch = undefined
-      this.retryOrFail(live, undefined, undefined)
+      if (live.length > 0) this.outageOrRetry(live, undefined, undefined, isTrial)
     }
     for (const entry of [...this.#retrying]) {
       if (entry.retryToken !== undefined && entry.retryAt !== undefined && entry.retryAt <= now) this.retryNow(entry, entry.retryToken)

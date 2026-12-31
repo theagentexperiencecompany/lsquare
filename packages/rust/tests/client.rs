@@ -197,7 +197,7 @@ async fn no_more_requests_are_in_flight_than_the_limit() {
 #[tokio::test]
 async fn a_server_error_is_retried_and_then_given_up() {
     let ingestion = Ingestion::start(|count, received| {
-        if count < 2 {
+        if count < 4 {
             Reply::status(503)
         } else {
             Reply::accept(received)
@@ -212,8 +212,8 @@ async fn a_server_error_is_retried_and_then_given_up() {
     ))
     .await;
     echo(&mcp, 1).await;
-    assert_eq!(lsquare.flush().await.sent, 1);
-    assert_eq!(ingestion.requests().len(), 3);
+    assert_eq!(lsquare.flush_within(Duration::from_secs(20)).await.sent, 1);
+    assert_eq!(ingestion.requests().len(), 5);
     // The same event each time, by its ID: a retry can't be stored twice.
     assert!(ingestion
         .requests()
@@ -222,7 +222,7 @@ async fn a_server_error_is_retried_and_then_given_up() {
     assert!(seen.codes().is_empty());
 
     let down = Ingestion::start(|_, _| Reply::status(500)).await;
-    let (lsquare, seen) = client(&down, |options| options);
+    let (lsquare, seen) = client(&down, |options| options.max_attempts(3));
     let mcp = connect(instrument(
         Tools::default(),
         &lsquare,
@@ -230,7 +230,7 @@ async fn a_server_error_is_retried_and_then_given_up() {
     ))
     .await;
     echo(&mcp, 1).await;
-    assert_eq!(lsquare.flush().await.failed, 1);
+    assert_eq!(lsquare.flush_within(Duration::from_secs(5)).await.failed, 1);
     assert_eq!(down.requests().len(), 3);
     assert_eq!(
         seen.errors()[0].message,
@@ -1119,6 +1119,36 @@ async fn shutdown_waits_out_429_pause_and_late_429_honors_retry_after() {
 }
 
 #[tokio::test]
+async fn first_failed_batch_is_followed_by_a_single_event_probe() {
+    let ingestion = Ingestion::start(|count, received| {
+        if count == 0 {
+            Reply::status(503)
+        } else {
+            Reply::accept(received)
+        }
+    })
+    .await;
+    let (lsquare, _) = client(&ingestion, |options| {
+        options.batch_interval(Duration::from_secs(5))
+    });
+    for i in 0..4 {
+        lsquare.capture(
+            lsquare::Turn::new()
+                .conversation_id("c1")
+                .turn_id(i.to_string())
+                .question("ok"),
+        );
+    }
+    assert_eq!(lsquare.flush_within(Duration::from_secs(5)).await.sent, 4);
+    let requests = ingestion.requests();
+    assert_eq!(
+        requests.iter().map(|r| r.events.len()).collect::<Vec<_>>(),
+        [4, 1, 3]
+    );
+    assert_eq!(requests[1].ids()[0], requests[0].ids()[0]);
+}
+
+#[tokio::test]
 async fn outage_breaker_protects_queue_and_recovers() {
     let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let down_clone = down.clone();
@@ -1137,15 +1167,12 @@ async fn outage_breaker_protects_queue_and_recovers() {
         InstrumentOptions::new(),
     ))
     .await;
-    for _ in 0..3 {
-        echo(&mcp, 1).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(ingestion.requests().len(), 3);
+    echo(&mcp, 1).await;
+    assert_eq!(lsquare.flush().await.pending, 0);
+    assert_eq!(ingestion.requests().len(), 1);
     echo(&mcp, 1).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(ingestion.requests().len(), 3);
+    assert_eq!(ingestion.requests().len(), 1);
     down.store(false, std::sync::atomic::Ordering::SeqCst);
     let result = lsquare.shutdown_within(Duration::from_secs(4)).await;
     assert_eq!(result.sent, 1);
@@ -1195,9 +1222,9 @@ async fn outage_trial_rotates_poison_event_and_handles_429_handoff() {
     lsquare.shutdown_within(Duration::from_secs(1)).await;
 
     let handoff = Ingestion::start(|count, received| {
-        if count < 3 {
+        if count == 0 {
             Reply::status(503).header("retry-after", "0")
-        } else if count == 3 {
+        } else if count == 1 {
             Reply::status(429).header("retry-after", "1")
         } else {
             Reply::accept(received)
