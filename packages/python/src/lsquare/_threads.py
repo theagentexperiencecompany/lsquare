@@ -358,6 +358,13 @@ class Pool:
         #: job.
         self._at_exit = False
 
+    def prepare(self) -> None:
+        """Start an idle worker while thread starts are still allowed."""
+        with self._lock:
+            if self._workers or self._starting or self._stopping:
+                return
+        self.submit(lambda: None)
+
     def submit(self, job: Callable[[], None]) -> bool:
         """Queues `job`. False, with the job not queued, when no worker runs and none can start
         (interpreter exit), once the pool refuses jobs, or when it's full: the caller decides what

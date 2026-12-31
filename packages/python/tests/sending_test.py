@@ -88,6 +88,42 @@ def test_a_stalled_body_is_cut_at_the_request_deadline(ingestion: Ingestion) -> 
     stall.set()
 
 
+def test_resolver_stays_ready_for_an_unsent_batch_without_looking_up_early(
+    monkeypatch: pytest.MonkeyPatch, ingestion: Ingestion
+) -> None:
+    monkeypatch.setattr(_sending, "IDLE_S", 0.02)
+    client = LSquare(api_key=KEY, endpoint=f"http://localhost:{ingestion.port}", batch_interval_ms=30_000)
+    resolver = client._resolver
+    assert not resolver._owner
+    client.capture({"conversationId": "c", "turnId": 1})
+    assert resolver._owner
+    # Let several idle intervals pass. The queued event still needs this worker.
+    time.sleep(0.1)
+    assert resolver._owner
+    assert resolver.cached("localhost", ingestion.port) is None
+    assert not ingestion.requests
+    assert client.flush(timeout_ms=5_000).sent == 1
+    assert eventually(lambda: not resolver._owner)
+    client.shutdown()
+
+
+def test_a_refused_resolver_start_is_retried_at_send(ingestion: Ingestion) -> None:
+    client = LSquare(api_key=KEY, endpoint=f"http://localhost:{ingestion.port}", _max_attempts=1)
+    starts: list[str] = []
+
+    def refuse_once(target: Callable[[], None], name: str) -> None:
+        starts.append(name)
+        if len(starts) == 1:
+            raise RuntimeError("temporarily unavailable")
+        start_thread(target, name)
+
+    client._resolver._start_thread = refuse_once
+    client.capture({"conversationId": "c", "turnId": 1})
+    assert client.shutdown(timeout_ms=5_000).sent == 1
+    assert starts == ["lsquare-resolver", "lsquare-resolver"]
+    assert len(ingestion.events()) == 1
+
+
 def test_a_hung_resolver_costs_one_thread_and_fails_each_request_at_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     hang = threading.Event()
     calls: list[str] = []

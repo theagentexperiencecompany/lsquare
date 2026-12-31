@@ -134,9 +134,13 @@ class Resolver:
     returns, so a hung resolver never costs more than this one thread.
     """
 
-    def __init__(self, start_thread: StartThread, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, start_thread: StartThread, clock: Callable[[], float] = time.monotonic,
+        pending: Callable[[], bool] | None = None,
+    ) -> None:
         self._start_thread = start_thread
         self._clock = clock
+        self._pending = pending
         #: Reentrant: shutdown() from a signal handler can stop it on a thread inside resolve().
         self._lock = threading.RLock()
         self._cache: dict[tuple[str, int], tuple[float, list[Address]]] = {}
@@ -152,6 +156,17 @@ class Resolver:
             hit = self._cache.get((host, port))
             return hit[1] if hit is not None and hit[0] > self._clock() else None
 
+    def prepare(self) -> None:
+        """Have a worker ready before Python can refuse thread starts at exit. No lookup yet."""
+        with self._lock:
+            if self._stopping or self._owner:
+                return
+        try:
+            self._ensure_thread()
+        except NetworkError:
+            # A temporary refusal needn't fail capture. The send will try again.
+            pass
+
     def resolve(self, host: str, port: int, timeout: float) -> list[Address]:
         if _is_ip(host):
             return _getaddrinfo(host, port)
@@ -166,6 +181,14 @@ class Resolver:
                 self._waiting[key] = lookup
                 self._queue.append(key)
                 self._wake.notify()
+        self._ensure_thread()
+        if not lookup.done.wait(max(0.0, timeout)):
+            raise NetworkError("Resolving the host took longer than the request's deadline.")
+        if lookup.error is not None or lookup.addresses is None:
+            raise NetworkError("The host could not be resolved.")
+        return lookup.addresses
+
+    def _ensure_thread(self) -> None:
         token = object()
         try:
             if self._owner.setdefault("thread", token) is token:
@@ -179,11 +202,6 @@ class Resolver:
             if not isinstance(error, Exception):
                 raise
             raise NetworkError("The resolver thread could not start.") from None
-        if not lookup.done.wait(max(0.0, timeout)):
-            raise NetworkError("Resolving the host took longer than the request's deadline.")
-        if lookup.error is not None or lookup.addresses is None:
-            raise NetworkError("The host could not be resolved.")
-        return lookup.addresses
 
     def reset(self) -> None:
         """After a fork: the child has none of the parent's threads."""
@@ -212,7 +230,10 @@ class Resolver:
         while True:
             with self._lock:
                 while not self._queue:
-                    if self._stopping or (not self._wake.wait(IDLE_S) and not self._queue):
+                    if self._stopping or (
+                        not self._wake.wait(IDLE_S) and not self._queue
+                        and not (self._pending and self._pending())
+                    ):
                         self._owner.pop("thread", None)
                         return
                 key = self._queue.pop(0)
@@ -397,6 +418,7 @@ class Exchange:
         parts = urlsplit(url)
         self._https = parts.scheme == "https"
         self._host = parts.hostname or ""
+        self._needs_dns = not _is_ip(self._host)
         # Port 0 is the one written, as fetch reads it (which then can't connect), not the default.
         self._port = parts.port if parts.port is not None else (443 if self._https else 80)
         self._path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
@@ -412,6 +434,10 @@ class Exchange:
         self._idle: list[tuple[float, socket.socket]] = []
         self._max_idle = max(0, max_idle)
         self._closed = False
+
+    def prepare(self) -> None:
+        if self._needs_dns:
+            self._resolver.prepare()
 
     def _acquire(self) -> socket.socket | None:
         while True:

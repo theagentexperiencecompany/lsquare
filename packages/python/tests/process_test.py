@@ -73,6 +73,53 @@ def test_a_script_exiting_right_after_its_first_capture_still_sends_it(ingestion
 REFUSED = "can't create new thread at interpreter shutdown"
 
 
+@pytest.mark.parametrize("count", [1, 36, 136])
+def test_exit_can_resolve_a_hostname_without_starting_threads(ingestion: Ingestion, count: int) -> None:
+    # A numeric endpoint skips the resolver. With a hostname the first lookup may be at exit,
+    # when Python can no longer start a resolver thread. Exercise that on every Python version.
+    done = run(
+        f"""
+        import threading
+        from lsquare import LSquare
+
+        start = threading.Thread.start
+
+        def refusing(thread):
+            if not threading.main_thread().is_alive():
+                raise RuntimeError("{REFUSED}")
+            start(thread)
+
+        threading.Thread.start = refusing
+        client = LSquare(api_key="lsq_test", endpoint="http://localhost:{ingestion.port}", flush_timeout_ms=2_000)
+        for n in range({count}):
+            client.capture({{"conversationId": "exit", "turnId": n}})
+        """
+    )
+    assert done.returncode == 0, done.stderr
+    assert sorted(int(event["turnId"]) for event in ingestion.events()) == list(range(count))
+
+
+def test_a_stalled_hostname_lookup_does_not_hold_up_exit() -> None:
+    done = run(
+        """
+        import os, socket, threading
+        from lsquare import LSquare
+
+        def stalled(*args, **kwargs):
+            os.write(1, b"resolving")
+            threading.Event().wait(15)
+            raise socket.gaierror()
+
+        socket.getaddrinfo = stalled
+        client = LSquare(api_key="lsq_test", endpoint="http://localhost:1", flush_timeout_ms=300)
+        client.capture({"conversationId": "exit", "turnId": 1})
+        """,
+        timeout=5,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "resolving"
+
+
 @pytest.mark.parametrize("mode", ["thread", "atexit", "retry", "busy", "shutdown"])
 def test_a_capture_once_the_main_thread_has_finished_is_sent(ingestion: Ingestion, mode: str) -> None:
     # From a non-daemon thread, and from an app's atexit handler (it runs before the client's);

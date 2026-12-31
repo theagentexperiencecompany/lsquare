@@ -5,6 +5,11 @@ the 0.1 SDK, on npm. The Go and Rust SDKs are here from Go's 0.1.0-beta.2 and Ru
 
 ## Unreleased
 
+The Python SDK now prepares its DNS worker when it queues the first event. This fixes a
+case where a short script could exit normally and lose its first batch because Python
+would no longer start a thread to look up the server. On Python 3.12 the SDK also prepares
+the worker that reports events still pending at exit.
+
 The TypeScript, Python, Go and Rust clients now pause after the first network error or HTTP
 5xx response and try one queued event at a time before resuming normal batches. Each event
 gets up to five attempts by default, including the first send. This can delay delivery after

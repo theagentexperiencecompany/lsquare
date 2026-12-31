@@ -549,6 +549,10 @@ gives cleanup at shutdown at most 500 ms, so there it's `wait_until`, not the li
 - **A script ending with `asyncio.run()`**: `await lsquare.ashutdown()` before it returns, after
   `await lsquare.aflush()` if you set `before_send`: `ashutdown()` drops an event still waiting for
   the hook, and pending async hooks are cancelled once the loop ends.
+- When the first event is queued for a server addressed by hostname, the client starts its
+  DNS worker. The lookup waits until the client sends. On Python 3.12 the client also starts
+  its reporting worker early so it can report a timeout during shutdown. An unused client
+  starts neither worker.
 - At interpreter exit, an `atexit` handler sends what's still queued, within 5 s (so an exit with
   events queued can take 5 s), or within `flush_timeout_ms` if you set it above `0`, then waits
   up to half a second more for the SDK's own log lines to be written. On a Python that

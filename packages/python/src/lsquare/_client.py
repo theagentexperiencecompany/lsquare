@@ -1214,8 +1214,15 @@ class LSquare:
         #: many as aborting every hook of both hook pools at once makes), and at least 100.
         self._signals = Pool("signal", 1, max(CALLBACKS_PER_SECOND, 2 * self._max_concurrent_hooks))
         # Held weakly: its thread stops the loop once the client is collected (see PrivateLoop).
-        self._private_loop = PrivateLoop(weakref.ref(self))
-        self._resolver = Resolver(start_thread, self._clock)
+        reference = weakref.ref(self)
+        self._private_loop = PrivateLoop(reference)
+
+        def pending() -> bool:
+            # Only an idle check. Never take the client lock from the resolver thread.
+            client = reference()
+            return client is not None and bool(client._live)
+
+        self._resolver = Resolver(start_thread, self._clock, pending)
 
     def _arm_exit(self) -> None:
         reference = weakref.ref(self)
@@ -2039,6 +2046,14 @@ class LSquare:
                 if hook:
                     self._waiting[entry] = None
                 self._live_bytes += size
+                # The first batch may go out only at interpreter exit. Prepare its DNS worker
+                # before capture returns, while thread starts are still allowed.
+                if len(self._live) == 1 and self._exchange is not None and self._transport is None:
+                    self._exchange.prepare()
+                    # Python 3.12 can also refuse the callback thread needed to report a
+                    # pending event at exit. Never run the app's logger on the exiting thread.
+                    if sys.version_info[:2] == (3, 12):
+                        self._callbacks.prepare()
                 if kind == "tool_call":
                     call = self._finishing_calls.get(entry.event_id)
                     if call is not None:
